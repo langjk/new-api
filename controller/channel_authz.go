@@ -3,6 +3,7 @@ package controller
 import (
 	"slices"
 	"strconv"
+	"strings"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
@@ -142,9 +143,11 @@ var channelReadOnlyFields = map[string]struct{}{
 	"dispatch_info":        {}, // written by the external dispatcher, never by client
 	"azure_meta":           {}, // written by manual channel tests, never by client
 	"creator_id":           {}, // set at creation time, immutable
+	"key_duplicate":        {}, // computed for responses, never persisted
 }
 
 func clearChannelReadOnlyFields(channel *PatchChannel, requestData map[string]any) {
+	channel.KeyDuplicate = false
 	if _, ok := requestData["created_time"]; ok {
 		channel.CreatedTime = 0
 	}
@@ -172,6 +175,44 @@ func clearChannelReadOnlyFields(channel *PatchChannel, requestData map[string]an
 	}
 	if _, ok := requestData["creator_id"]; ok {
 		channel.CreatorId = 0
+	}
+}
+
+// redactChannelDispatchInfo exposes only structured operational information to
+// non-root callers. Names, free-form diagnostics and future fields may contain
+// downstream channel identities, so they are deliberately not part of this DTO.
+func redactChannelDispatchInfo(c *gin.Context, channel *model.Channel) {
+	if channel == nil || c.GetInt("role") >= common.RoleRootUser || channel.DispatchInfo == "" {
+		return
+	}
+	info := strings.TrimSpace(channel.DispatchInfo)
+	statuses := []string{"waiting", "pending", "paused", "ok", "dead", "failed", "blocked", "orphan", "accepted"}
+	if slices.Contains(statuses, info) {
+		channel.DispatchInfo = info
+		return
+	}
+	var entries []struct {
+		Downstream string   `json:"ds,omitempty"`
+		Group      string   `json:"g,omitempty"`
+		Status     string   `json:"st,omitempty"`
+		USD        *float64 `json:"usd,omitempty"`
+		RemoteID   *int     `json:"rid,omitempty"`
+		Time       *int64   `json:"t,omitempty"`
+		Old        int      `json:"old,omitempty"`
+		Off        int      `json:"off,omitempty"`
+	}
+	channel.DispatchInfo = ""
+	if err := common.UnmarshalJsonStr(info, &entries); err != nil {
+		return
+	}
+	for i := range entries {
+		if !slices.Contains(statuses, entries[i].Status) {
+			entries[i].Status = ""
+		}
+	}
+	encoded, err := common.Marshal(entries)
+	if err == nil {
+		channel.DispatchInfo = string(encoded)
 	}
 }
 

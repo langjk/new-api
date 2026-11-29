@@ -1,5 +1,7 @@
 {
   "translation": {
+    "Duplicate key": "キーの重複",
+    "This channel shares a key with another channel in the database.": "このチャネルのキーは、データベース内の別のチャネルのキーと重複しています。",
     "Downstream statistics are not available yet": "Downstream statistics are not available yet",
     "Downstream statistics sync failed": "Downstream statistics sync failed",
     "Downstream site totals, synchronized on the server every 5 minutes. Last 30 days; root only.": "Downstream site totals, synchronized on the server every 5 minutes. Last 30 days; root only.",

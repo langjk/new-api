@@ -48,7 +48,10 @@ export function parseDispatchInfo(raw: string): DispatchEntry[] | null {
 }
 
 /** Badge label: downstream/group #id:status $usd */
-export function formatDispatchLabel(entry: DispatchEntry): string {
+export function formatDispatchLabel(
+  entry: DispatchEntry,
+  showName = false
+): string {
   const st = String(entry.st ?? '')
   if (!entry.ds) return st
   let label = entry.ds
@@ -56,7 +59,7 @@ export function formatDispatchLabel(entry: DispatchEntry): string {
   if (entry.rid != null) label += ` #${entry.rid}`
   label += `:${st}`
   if (entry.usd != null) label += ` $${entry.usd}`
-  if (entry.name) label += ` · ${entry.name}`
+  if (showName && entry.name) label += ` · ${entry.name}`
   return label
 }
 

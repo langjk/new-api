@@ -275,8 +275,13 @@ func GetAllChannels(c *gin.Context) {
 		}
 	}
 
+	if err := model.AnnotateChannelKeyDuplicates(channelData); err != nil {
+		common.ApiError(c, err)
+		return
+	}
 	for _, datum := range channelData {
 		clearChannelInfo(datum)
+		redactChannelDispatchInfo(c, datum)
 	}
 
 	countQuery := applyChannelOwnerFilter(buildChannelListQuery(groupFilter, statusFilter, -1), callerRole, callerId)
@@ -536,8 +541,13 @@ func SearchChannels(c *gin.Context) {
 
 	pagedData := channelData[startIdx:endIdx]
 
+	if err := model.AnnotateChannelKeyDuplicates(pagedData); err != nil {
+		common.ApiError(c, err)
+		return
+	}
 	for _, datum := range pagedData {
 		clearChannelInfo(datum)
+		redactChannelDispatchInfo(c, datum)
 	}
 
 	c.JSON(http.StatusOK, gin.H{
@@ -570,7 +580,12 @@ func GetChannel(c *gin.Context) {
 		return
 	}
 	if channel != nil {
+		if err := model.AnnotateChannelKeyDuplicates([]*model.Channel{channel}); err != nil {
+			common.ApiError(c, err)
+			return
+		}
 		clearChannelInfo(channel)
+		redactChannelDispatchInfo(c, channel)
 	}
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
@@ -1387,8 +1402,13 @@ func UpdateChannel(c *gin.Context) {
 		updateAudit["base_url_source"] = "plugin_default"
 	}
 	recordManageAudit(c, "channel.update", updateAudit)
+	if err := model.AnnotateChannelKeyDuplicates([]*model.Channel{&channel.Channel}); err != nil {
+		common.ApiError(c, err)
+		return
+	}
 	channel.Key = ""
 	clearChannelInfo(&channel.Channel)
+	redactChannelDispatchInfo(c, &channel.Channel)
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"message": "",

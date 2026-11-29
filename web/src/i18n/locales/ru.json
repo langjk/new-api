@@ -1,5 +1,7 @@
 {
   "translation": {
+    "Duplicate key": "Дубликат ключа",
+    "This channel shares a key with another channel in the database.": "Ключ этого канала совпадает с ключом другого канала в базе данных.",
     "Downstream statistics are not available yet": "Downstream statistics are not available yet",
     "Downstream statistics sync failed": "Downstream statistics sync failed",
     "Downstream site totals, synchronized on the server every 5 minutes. Last 30 days; root only.": "Downstream site totals, synchronized on the server every 5 minutes. Last 30 days; root only.",

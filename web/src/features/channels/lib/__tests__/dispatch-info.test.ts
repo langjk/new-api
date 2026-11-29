@@ -67,5 +67,8 @@ test('anonymous downstream name is shown beside its own id, including archived e
     name: 'mang-aabbcc',
     old: 1,
   }
-  expect(formatDispatchLabel(entry)).toBe('noahgrape #123:ok · mang-aabbcc')
+  expect(formatDispatchLabel(entry)).toBe('noahgrape #123:ok')
+  expect(formatDispatchLabel(entry, true)).toBe(
+    'noahgrape #123:ok · mang-aabbcc'
+  )
 })

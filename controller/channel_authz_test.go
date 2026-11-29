@@ -268,3 +268,80 @@ func TestChannelKeyRootOnlyAndOwnerReadIsolation(t *testing.T) {
 		}
 	}
 }
+
+func TestChannelDispatchNamesVisibleOnlyToRoot(t *testing.T) {
+	db := setupModelListControllerTestDB(t)
+	dispatchInfo := `[{"ds":"noahgrape","g":"azure","st":"ok","rid":305366,"name":"mang-private-name","usd":12.5,"err":"mang-private-name failed","rsn":"mang-private-name disabled","t":123,"old":1,"off":1,"future_name":"mang-private-name"}]`
+	tag := "dispatch-privacy"
+	channel := model.Channel{Name: "own-dispatch", Key: "private-key", CreatorId: 2, DispatchInfo: dispatchInfo, Tag: &tag}
+	foreign := model.Channel{Name: "foreign-dispatch", Key: "foreign-key", CreatorId: 3, DispatchInfo: dispatchInfo, Tag: &tag}
+	require.NoError(t, db.Create(&channel).Error)
+	require.NoError(t, db.Create(&foreign).Error)
+	for _, role := range []int{common.RoleCommonUser, common.RoleAdminUser, common.RoleRootUser} {
+		for _, route := range []struct {
+			path    string
+			handler gin.HandlerFunc
+		}{
+			{"/api/channel/", GetAllChannels},
+			{"/api/channel/?tag_mode=true", GetAllChannels},
+			{"/api/channel/search?keyword=dispatch", SearchChannels},
+			{"/api/channel/search?keyword=dispatch&tag_mode=true", SearchChannels},
+			{"/api/channel/1", GetChannel},
+		} {
+			t.Run(fmt.Sprintf("role_%d_%s", role, route.path), func(t *testing.T) {
+				recorder := httptest.NewRecorder()
+				ctx, _ := gin.CreateTestContext(recorder)
+				ctx.Set("id", 2)
+				ctx.Set("role", role)
+				ctx.Params = gin.Params{{Key: "id", Value: fmt.Sprint(channel.Id)}}
+				ctx.Request = httptest.NewRequest(http.MethodGet, route.path, nil)
+				route.handler(ctx)
+				body := recorder.Body.String()
+				require.Contains(t, body, `"success":true`)
+				assert.NotContains(t, body, "private-key")
+				assert.Contains(t, body, "noahgrape")
+				assert.Contains(t, body, "305366")
+				assert.Contains(t, body, "12.5")
+				if role < common.RoleRootUser {
+					assert.NotContains(t, body, "mang-private-name")
+					assert.NotContains(t, body, "future_name")
+					assert.NotContains(t, body, "foreign-dispatch")
+				} else {
+					assert.Contains(t, body, "mang-private-name")
+				}
+			})
+		}
+	}
+	var saved model.Channel
+	require.NoError(t, db.First(&saved, channel.Id).Error)
+	assert.Equal(t, dispatchInfo, saved.DispatchInfo, "response redaction must not change stored worker data")
+	require.NoError(t, db.AutoMigrate(&model.Log{}, &model.AuditLog{}))
+	updated := putUpdateChannel(t, 2, common.RoleAdminUser, fmt.Sprintf(`{"id":%d,"name":"own-dispatch-edited"}`, channel.Id))
+	require.Contains(t, updated.Body.String(), `"success":true`)
+	assert.NotContains(t, updated.Body.String(), "mang-private-name")
+	require.NoError(t, db.First(&saved, channel.Id).Error)
+	assert.Equal(t, dispatchInfo, saved.DispatchInfo, "editing must preserve worker data")
+}
+
+func TestChannelDispatchRedactionRejectsUnstructuredIdentityData(t *testing.T) {
+	for _, info := range []string{
+		"mang-private-name",
+		`[{"name":"mang-private-name"`,
+		`{"name":"mang-private-name"}`,
+		`[{"st":"mang-private-name","err":"mang-private-name"}]`,
+		`[{"rid":{"name":"mang-private-name"}}]`,
+	} {
+		ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+		ctx.Set("role", common.RoleAdminUser)
+		channel := model.Channel{DispatchInfo: info}
+		redactChannelDispatchInfo(ctx, &channel)
+		assert.NotContains(t, channel.DispatchInfo, "mang-private-name")
+	}
+	for _, role := range []int{common.RoleCommonUser, common.RoleAdminUser, common.RoleRootUser} {
+		ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+		ctx.Set("role", role)
+		channel := model.Channel{DispatchInfo: "waiting"}
+		redactChannelDispatchInfo(ctx, &channel)
+		assert.Equal(t, "waiting", channel.DispatchInfo)
+	}
+}

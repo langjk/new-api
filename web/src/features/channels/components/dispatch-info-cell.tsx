@@ -26,6 +26,8 @@ import {
   TooltipTrigger,
 } from '@/components/ui/tooltip'
 import { formatTimestampToDate } from '@/lib/format'
+import { ROLE } from '@/lib/roles'
+import { useAuthStore } from '@/stores/auth-store'
 
 import {
   dispatchBadgeVariant,
@@ -38,12 +40,21 @@ export function DispatchInfoCell(props: {
   raw?: string | null
 }) {
   const { t } = useTranslation()
+  const isRoot = useAuthStore(
+    (state) => state.auth.user?.role === ROLE.SUPER_ADMIN
+  )
   if (!props.raw) {
     return <span className='text-muted-foreground text-xs'>-</span>
   }
   const entries = parseDispatchInfo(props.raw)
   if (!entries) {
-    return <span className='text-xs'>{props.raw}</span>
+    const legacyStatus = props.raw.trim()
+    const canShowLegacy =
+      isRoot ||
+      ['waiting', 'pending', 'paused', 'ok', 'dead', 'failed'].includes(
+        legacyStatus
+      )
+    return <span className='text-xs'>{canShowLegacy ? props.raw : '-'}</span>
   }
 
   return (
@@ -51,10 +62,11 @@ export function DispatchInfoCell(props: {
       {entries.map((e) => {
         const st = String(e.st ?? '')
         const key = `${e.ds ?? ''}/${e.g ?? ''}/${e.rid ?? ''}/${st}`
-        const hasDetail = e.rid != null || !!e.rsn || e.t != null || !!e.err
+        const hasDetail =
+          e.rid != null || e.t != null || (isRoot && (!!e.rsn || !!e.err))
         const badge = (
           <StatusBadge
-            label={formatDispatchLabel(e)}
+            label={formatDispatchLabel(e, isRoot)}
             variant={dispatchBadgeVariant(st)}
             size='sm'
             copyable={false}
@@ -80,12 +92,12 @@ export function DispatchInfoCell(props: {
                           {t('Disabled at')}: {formatTimestampToDate(e.t)}
                         </div>
                       )}
-                      {e.rsn && (
+                      {isRoot && e.rsn && (
                         <div>
                           {t('Reason')}: {e.rsn}
                         </div>
                       )}
-                      {e.err && (
+                      {isRoot && e.err && (
                         <div>
                           {t('Error')}: {e.err}
                         </div>

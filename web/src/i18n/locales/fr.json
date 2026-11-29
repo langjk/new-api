@@ -1,5 +1,7 @@
 {
   "translation": {
+    "Duplicate key": "Clé en double",
+    "This channel shares a key with another channel in the database.": "Ce canal partage une clé avec un autre canal de la base de données.",
     "Downstream statistics are not available yet": "Downstream statistics are not available yet",
     "Downstream statistics sync failed": "Downstream statistics sync failed",
     "Downstream site totals, synchronized on the server every 5 minutes. Last 30 days; root only.": "Downstream site totals, synchronized on the server every 5 minutes. Last 30 days; root only.",

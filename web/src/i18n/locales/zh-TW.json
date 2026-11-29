@@ -1,5 +1,7 @@
 {
   "translation": {
+    "Duplicate key": "金鑰重複",
+    "This channel shares a key with another channel in the database.": "此渠道的金鑰與資料庫中其他渠道的金鑰重複。",
     "Downstream statistics are not available yet": "下游统计数据暂未就绪",
     "Downstream statistics sync failed": "下游统计同步失败",
     "Downstream site totals, synchronized on the server every 5 minutes. Last 30 days; root only.": "下游全站消耗：服务器每 5 分钟同步，保留最近 30 天；仅 root 可见。",

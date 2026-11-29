@@ -773,6 +773,29 @@ export function useChannelsColumns(
                   )}
                   <UpstreamUpdateTags channel={channel} />
                 </div>
+                {channel.key_duplicate && (
+                  <TooltipProvider delay={100}>
+                    <Tooltip>
+                      <TooltipTrigger
+                        render={
+                          <StatusBadge
+                            label={t('Duplicate key')}
+                            variant='warning'
+                            size='sm'
+                            copyable={false}
+                            tabIndex={0}
+                            className='cursor-help'
+                          />
+                        }
+                      />
+                      <TooltipContent side='top'>
+                        {t(
+                          'This channel shares a key with another channel in the database.'
+                        )}
+                      </TooltipContent>
+                    </Tooltip>
+                  </TooltipProvider>
+                )}
                 {channel.remark && (
                   <TooltipProvider delay={200}>
                     <Tooltip>
