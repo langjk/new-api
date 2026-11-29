@@ -66,6 +66,8 @@ func assertChannelRoutePermission(t *testing.T, method string, path string, perm
 }
 
 func TestManualDispatchBindingRoutes(t *testing.T) {
+	assertChannelRoutePermission(t, http.MethodPost, "/:id/repush", authz.ChannelOperate, controller.RepushChannelDispatch)
+	assert.Contains(t, rootOnlyChannelRoutes, http.MethodPost+" /:id/repush")
 	assertChannelRoutePermission(t, http.MethodGet, "/:id/dispatch-bindings", authz.ChannelRead, controller.GetChannelDispatchBindings)
 	assertChannelRoutePermission(t, http.MethodPost, "/:id/dispatch-bindings", authz.ChannelSensitiveWrite, controller.BindChannelDispatch)
 	for _, method := range []string{http.MethodGet, http.MethodPost} {

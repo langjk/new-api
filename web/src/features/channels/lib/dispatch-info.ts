@@ -16,7 +16,6 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-
 /**
  * One dispatch target written by the external dispatcher into dispatch_info:
  * ds=downstream, g=downstream group, st=status, rid=downstream channel id,
@@ -36,7 +35,7 @@ export type DispatchEntry = {
   old?: number
 }
 
-const REPUSHABLE_STATUSES = new Set(['ok', 'dead', 'failed'])
+const REPUSHABLE_STATUSES = new Set(['ok', 'dead', 'failed', 'paused'])
 
 export function parseDispatchInfo(raw: string): DispatchEntry[] | null {
   try {
@@ -63,7 +62,7 @@ export function formatDispatchLabel(
   return label
 }
 
-/** ok/dead/failed targets can be re-pushed (adds one more downstream channel) */
+/** Confirmed targets create another channel; unfinished targets resume safely. */
 export function isRepushable(entry: DispatchEntry): boolean {
   return !!entry.ds && REPUSHABLE_STATUSES.has(String(entry.st ?? ''))
 }

@@ -252,6 +252,7 @@
     "Re-push": "Re-push",
     "Confirm Re-push": "Confirm Re-push",
     "Re-push this channel to {{target}}? A new downstream channel will be created with the same key; the old one is kept. A disabled channel is re-enabled.": "Re-push this channel to {{target}}? A new downstream channel will be created with the same key; the old one is kept. A disabled channel is re-enabled.",
+    "Re-push this channel to {{target}}? Confirmed downstream channels and their usage are kept; a new channel uses the same key. Unfinished requests resume with their existing identity. A disabled channel is re-enabled.": "Re-push this channel to {{target}}? Confirmed downstream channels and their usage are kept; a new channel uses the same key. Unfinished requests resume with their existing identity. A disabled channel is re-enabled.",
     "Re-push requested, the dispatcher will process it shortly": "Re-push requested, the dispatcher will process it shortly",
     "Failed to request re-push": "Failed to request re-push",
     "Actions for {{name}}": "Actions for {{name}}",

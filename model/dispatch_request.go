@@ -19,23 +19,45 @@ type DispatchRequest struct {
 
 // CreateDispatchRequest 写入一条重推请求；同一落点已有未消费的请求时不重复写。
 func CreateDispatchRequest(channelId int, downstream string, downstreamGroup string, userId int) error {
-	var count int64
-	err := DB.Model(&DispatchRequest{}).
-		Where("channel_id = ? AND downstream = ? AND downstream_group = ?", channelId, downstream, downstreamGroup).
-		Count(&count).Error
-	if err != nil {
-		return err
-	}
-	if count > 0 {
-		return nil
-	}
-	return DB.Create(&DispatchRequest{
-		ChannelId:       channelId,
-		Downstream:      downstream,
-		DownstreamGroup: downstreamGroup,
-		UserId:          userId,
-		CreatedTime:     common.GetTimestamp(),
-	}).Error
+	return DB.Transaction(func(tx *gorm.DB) error {
+		// Serialize requests per channel so double clicks cannot enqueue two rows.
+		var channel Channel
+		if err := lockForUpdate(tx).Select("id", "dispatch_info").First(&channel, channelId).Error; err != nil {
+			return err
+		}
+		var count int64
+		if err := tx.Model(&DispatchRequest{}).
+			Where("channel_id = ? AND downstream = ? AND downstream_group = ?", channelId, downstream, downstreamGroup).
+			Count(&count).Error; err != nil {
+			return err
+		}
+		if count > 0 {
+			return nil
+		}
+		var entries []struct {
+			Downstream string `json:"ds"`
+			Group      string `json:"g"`
+			Status     string `json:"st"`
+		}
+		if err := common.UnmarshalJsonStr(channel.DispatchInfo, &entries); err != nil {
+			return common.NewMessage("Invalid parameters")
+		}
+		eligible := false
+		for _, entry := range entries {
+			if entry.Downstream == downstream && entry.Group == downstreamGroup &&
+				(entry.Status == "ok" || entry.Status == "dead" || entry.Status == "failed" || entry.Status == "paused") {
+				eligible = true
+				break
+			}
+		}
+		if !eligible {
+			return common.NewMessage("Invalid parameters")
+		}
+		return tx.Create(&DispatchRequest{
+			ChannelId: channelId, Downstream: downstream, DownstreamGroup: downstreamGroup,
+			UserId: userId, CreatedTime: common.GetTimestamp(),
+		}).Error
+	})
 }
 
 // DispatchBindingRequest asks the dispatcher to verify and adopt an existing ID.

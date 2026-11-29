@@ -252,6 +252,7 @@
     "Re-push": "再プッシュ",
     "Confirm Re-push": "再プッシュの確認",
     "Re-push this channel to {{target}}? A new downstream channel will be created with the same key; the old one is kept. A disabled channel is re-enabled.": "このチャネルを {{target}} に再プッシュしますか？同じキーで下流に新しいチャネルが作成され、古いチャネルは残ります。無効化されたチャネルは再度有効化されます。",
+    "Re-push this channel to {{target}}? Confirmed downstream channels and their usage are kept; a new channel uses the same key. Unfinished requests resume with their existing identity. A disabled channel is re-enabled.": "{{target}} に再送信しますか？作成済みの下流チャネルと使用量を保持し、同じキーで新規チャネルを作成します。未完了のリクエストは既存の識別情報で再開します。無効なマスターチャネルは再有効化されます。",
     "Re-push requested, the dispatcher will process it shortly": "再プッシュを受け付けました。ディスパッチャーがまもなく処理します",
     "Failed to request re-push": "再プッシュのリクエストに失敗しました",
     "Actions for {{name}}": "{{name}} の操作",

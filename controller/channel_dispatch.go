@@ -11,9 +11,46 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-// RepushChannelDispatch retains the legacy endpoint without creating work.
+type ChannelRepushRequest struct {
+	Downstream      string `json:"downstream"`
+	DownstreamGroup string `json:"downstream_group"`
+}
+
+// RepushChannelDispatch queues a manual re-push for root operators. The
+// dispatcher validates the live target before creating a downstream channel.
 func RepushChannelDispatch(c *gin.Context) {
-	common.ApiErrorT(c, "Change channel groups to start dispatch")
+	if c.GetInt("role") < common.RoleRootUser {
+		common.ApiErrorT(c, "Unauthorized, insufficient privileges")
+		return
+	}
+	id, err := strconv.Atoi(c.Param("id"))
+	if err != nil || id <= 0 {
+		common.ApiErrorT(c, "Invalid parameters")
+		return
+	}
+	var req ChannelRepushRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		common.ApiErrorT(c, "Invalid parameters")
+		return
+	}
+	req.Downstream = strings.TrimSpace(req.Downstream)
+	req.DownstreamGroup = strings.TrimSpace(req.DownstreamGroup)
+	if req.Downstream == "" || len(req.Downstream) > 64 || req.DownstreamGroup == "" || len(req.DownstreamGroup) > 255 {
+		common.ApiErrorT(c, "Invalid parameters")
+		return
+	}
+	if _, err := model.GetChannelById(id, false); err != nil {
+		common.ApiErrorT(c, "Channel not found")
+		return
+	}
+	if err := model.CreateDispatchRequest(id, req.Downstream, req.DownstreamGroup, c.GetInt("id")); err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	recordManageAudit(c, "channel.dispatch_repush", map[string]any{
+		"id": id, "downstream": req.Downstream, "downstream_group": req.DownstreamGroup,
+	})
+	common.ApiSuccess(c, nil)
 }
 
 func BindChannelDispatch(c *gin.Context) {

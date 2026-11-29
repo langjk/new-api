@@ -252,6 +252,7 @@
     "Re-push": "重新推送",
     "Confirm Re-push": "确认重新推送",
     "Re-push this channel to {{target}}? A new downstream channel will be created with the same key; the old one is kept. A disabled channel is re-enabled.": "确认把该渠道重新推送到 {{target}}？将用相同的 key 在下游新建一条渠道，旧渠道保留。已禁用的渠道会被重新启用。",
+    "Re-push this channel to {{target}}? Confirmed downstream channels and their usage are kept; a new channel uses the same key. Unfinished requests resume with their existing identity. A disabled channel is re-enabled.": "确认将该渠道重新推送到 {{target}}？已创建的下游渠道及其用量会保留，并用相同密钥新建渠道；未完成的请求会沿用原身份继续处理。已禁用的主站渠道会重新启用。",
     "Re-push requested, the dispatcher will process it shortly": "已提交重新推送，中转同步器将在几秒内处理",
     "Failed to request re-push": "提交重新推送失败",
     "Region": "区域",

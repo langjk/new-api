@@ -252,6 +252,7 @@
     "Re-push": "Repousser",
     "Confirm Re-push": "Confirmer le repoussage",
     "Re-push this channel to {{target}}? A new downstream channel will be created with the same key; the old one is kept. A disabled channel is re-enabled.": "Repousser ce canal vers {{target}} ? Un nouveau canal aval sera créé avec la même clé ; l'ancien est conservé. Un canal désactivé est réactivé.",
+    "Re-push this channel to {{target}}? Confirmed downstream channels and their usage are kept; a new channel uses the same key. Unfinished requests resume with their existing identity. A disabled channel is re-enabled.": "Relancer vers {{target}} ? Les canaux confirmés et leur consommation sont conservés, puis un nouveau canal est créé avec la même clé. Les demandes inachevées reprennent avec leur identité existante. Le canal principal désactivé sera réactivé.",
     "Re-push requested, the dispatcher will process it shortly": "Repoussage demandé, le répartiteur va le traiter sous peu",
     "Failed to request re-push": "Échec de la demande de repoussage",
     "Actions for {{name}}": "Actions pour {{name}}",

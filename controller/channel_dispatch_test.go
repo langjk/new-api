@@ -18,12 +18,13 @@ import (
 
 func TestManualDispatchBindingRequiresRoot(t *testing.T) {
 	for _, role := range []int{0, common.RoleCommonUser, common.RoleAdminUser} {
-		for _, handler := range []gin.HandlerFunc{BindChannelDispatch, GetChannelDispatchBindings} {
+		for _, handler := range []gin.HandlerFunc{BindChannelDispatch, GetChannelDispatchBindings, RepushChannelDispatch} {
 			recorder := httptest.NewRecorder()
 			ctx, _ := gin.CreateTestContext(recorder)
 			ctx.Set("role", role)
 			handler(ctx)
 			require.Contains(t, recorder.Body.String(), `"success":false`)
+			require.Contains(t, recorder.Body.String(), "Unauthorized, insufficient privileges")
 		}
 	}
 }
@@ -70,6 +71,33 @@ func TestManualDispatchDatabase(t *testing.T) {
 	require.NoError(t, db.First(&saved, legacy.Id).Error)
 	require.Equal(t, legacy.Group, saved.Group)
 	require.Equal(t, legacy.DispatchInfo, saved.DispatchInfo)
+	t.Run("root repush validates target and coalesces queued requests", func(t *testing.T) {
+		require.NoError(t, db.Model(&legacy).Update("dispatch_info", `[{"ds":"noahgrape","g":"azure","st":"ok","rid":777}]`).Error)
+		for _, tc := range []struct {
+			body    string
+			success bool
+		}{
+			{`{"downstream":"noahgrape","downstream_group":"azure"}`, true},
+			{`{"downstream":"noahgrape","downstream_group":"azure"}`, true},
+			{`{"downstream":"unknown","downstream_group":"azure"}`, false},
+			{`{"downstream":"","downstream_group":"azure"}`, false},
+		} {
+			recorder := httptest.NewRecorder()
+			ctx, _ := gin.CreateTestContext(recorder)
+			ctx.Set("role", common.RoleRootUser)
+			ctx.Set("id", 1)
+			ctx.Params = gin.Params{{Key: "id", Value: fmt.Sprint(legacy.Id)}}
+			ctx.Request = httptest.NewRequest("POST", "/api/channel/1/repush", strings.NewReader(tc.body))
+			ctx.Request.Header.Set("Content-Type", "application/json")
+			RepushChannelDispatch(ctx)
+			require.Contains(t, recorder.Body.String(), fmt.Sprintf(`"success":%t`, tc.success))
+		}
+		var requests []model.DispatchRequest
+		require.NoError(t, db.Find(&requests).Error)
+		require.Len(t, requests, 1)
+		require.Equal(t, legacy.Id, requests[0].ChannelId)
+		require.Equal(t, 1, requests[0].UserId)
+	})
 	for _, mode := range []string{"single", "batch"} {
 		body := fmt.Sprintf(`{"mode":%q,"channel":{"type":1,"name":"new","key":"test-key","group":"noahgrape-azure","models":"gpt"}}`, mode)
 		response := postAddChannel(t, 1, common.RoleRootUser, body)

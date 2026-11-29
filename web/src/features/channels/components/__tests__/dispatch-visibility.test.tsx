@@ -16,10 +16,13 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { act, render, screen } from '@testing-library/react'
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { act, render as renderUI, screen, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { afterEach, beforeEach, expect, test } from 'vitest'
+import type { ReactNode } from 'react'
+import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 
+import { api } from '@/lib/api'
 import { ROLE } from '@/lib/roles'
 import { useAuthStore } from '@/stores/auth-store'
 
@@ -40,8 +43,20 @@ const raw = JSON.stringify([
   },
 ])
 
-beforeEach(() => useAuthStore.getState().auth.reset())
-afterEach(() => useAuthStore.getState().auth.reset())
+let queryClient: QueryClient
+const render = (ui: ReactNode) =>
+  renderUI(<QueryClientProvider client={queryClient}>{ui}</QueryClientProvider>)
+beforeEach(() => {
+  queryClient = new QueryClient({
+    defaultOptions: { mutations: { retry: false } },
+  })
+  useAuthStore.getState().auth.reset()
+})
+afterEach(() => {
+  queryClient.clear()
+  vi.restoreAllMocks()
+  useAuthStore.getState().auth.reset()
+})
 
 test.each([ROLE.USER, ROLE.ADMIN])(
   'role %s sees dispatch status and IDs without current or historical names',
@@ -51,6 +66,9 @@ test.each([ROLE.USER, ROLE.ADMIN])(
     expect(screen.getByText('noahgrape/azure #123:ok $1.5')).toBeVisible()
     expect(document.body).not.toHaveTextContent(name)
     expect(screen.queryByTitle(new RegExp(name))).not.toBeInTheDocument()
+    expect(
+      screen.queryByRole('button', { name: 'Re-push' })
+    ).not.toBeInTheDocument()
     await userEvent
       .setup()
       .hover(screen.getByText('noahgrape/openai #122:dead'))
@@ -77,6 +95,65 @@ test('root sees names and changing to admin removes names from an already mounte
   )
   expect(document.body).not.toHaveTextContent(name)
   expect(screen.queryByTitle(new RegExp(name))).not.toBeInTheDocument()
+  expect(
+    screen.queryByRole('button', { name: 'Re-push' })
+  ).not.toBeInTheDocument()
+})
+
+test('root confirms one re-push and cannot submit again while the request is pending', async () => {
+  useAuthStore
+    .getState()
+    .auth.setUser({ id: 1, username: 'root', role: ROLE.SUPER_ADMIN })
+  let finish!: (value: { data: { success: boolean } }) => void
+  const post = vi.spyOn(api, 'post').mockImplementation(
+    () =>
+      new Promise((resolve) => {
+        finish = resolve
+      })
+  )
+  const user = userEvent.setup()
+  render(<DispatchInfoCell channelId={42} raw={raw} />)
+  const repush = screen.getAllByRole('button', { name: 'Re-push' })[0]
+  expect(repush).toHaveClass('shrink-0')
+  expect(repush.parentElement).toHaveClass('max-w-full', 'min-w-0')
+  await user.click(screen.getAllByRole('button', { name: 'Re-push' })[0])
+  const dialog = await screen.findByRole('alertdialog')
+  expect(dialog).toHaveTextContent('noahgrape')
+  expect(dialog).toHaveTextContent('azure')
+  expect(post).not.toHaveBeenCalled()
+  await user.click(within(dialog).getByRole('button', { name: 'Re-push' }))
+  expect(within(dialog).getByRole('button', { name: 'Re-push' })).toBeDisabled()
+  expect(within(dialog).getByRole('button', { name: 'Cancel' })).toBeDisabled()
+  expect(post).toHaveBeenCalledOnce()
+  expect(post).toHaveBeenCalledWith(
+    '/api/channel/42/repush',
+    { downstream: 'noahgrape', downstream_group: 'azure' },
+    expect.any(Object)
+  )
+  await act(async () => finish({ data: { success: true } }))
+  expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument()
+})
+
+test('root can retry a failed re-push without losing the selected target', async () => {
+  useAuthStore
+    .getState()
+    .auth.setUser({ id: 1, username: 'root', role: ROLE.SUPER_ADMIN })
+  const post = vi
+    .spyOn(api, 'post')
+    .mockResolvedValueOnce({
+      data: { success: false, message: 'Invalid parameters' },
+    })
+    .mockResolvedValueOnce({ data: { success: true } })
+  const user = userEvent.setup()
+  render(<DispatchInfoCell channelId={42} raw={raw} />)
+  await user.click(screen.getAllByRole('button', { name: 'Re-push' })[0])
+  const dialog = await screen.findByRole('alertdialog')
+  await user.click(within(dialog).getByRole('button', { name: 'Re-push' }))
+  expect(dialog).toBeVisible()
+  expect(within(dialog).getByRole('button', { name: 'Re-push' })).toBeEnabled()
+  await user.click(within(dialog).getByRole('button', { name: 'Re-push' }))
+  expect(post).toHaveBeenCalledTimes(2)
+  expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument()
 })
 
 test('unknown user cannot see names from a legacy unstructured dispatch value', () => {

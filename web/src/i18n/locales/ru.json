@@ -252,6 +252,7 @@
     "Re-push": "Отправить повторно",
     "Confirm Re-push": "Подтвердить повторную отправку",
     "Re-push this channel to {{target}}? A new downstream channel will be created with the same key; the old one is kept. A disabled channel is re-enabled.": "Повторно отправить канал в {{target}}? В нижестоящем узле будет создан новый канал с тем же ключом, старый сохранится. Отключённый канал будет снова включён.",
+    "Re-push this channel to {{target}}? Confirmed downstream channels and their usage are kept; a new channel uses the same key. Unfinished requests resume with their existing identity. A disabled channel is re-enabled.": "Повторить отправку в {{target}}? Подтверждённые каналы и их расход сохраняются, новый канал создаётся с тем же ключом. Незавершённые запросы продолжаются с прежним идентификатором. Отключённый основной канал будет включён.",
     "Re-push requested, the dispatcher will process it shortly": "Запрос на повторную отправку принят, диспетчер скоро его обработает",
     "Failed to request re-push": "Не удалось запросить повторную отправку",
     "Actions for {{name}}": "Действия для {{name}}",

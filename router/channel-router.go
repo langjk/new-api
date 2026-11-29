@@ -68,6 +68,7 @@ func registerChannelRoutes(apiRouter *gin.RouterGroup) {
 var rootOnlyChannelRoutes = []string{
 	http.MethodPost + " /:id/dispatch-bindings",
 	http.MethodGet + " /:id/dispatch-bindings",
+	http.MethodPost + " /:id/repush",
 	http.MethodPost + " /:id/preflight",
 	http.MethodGet + " /priority/order",
 	http.MethodGet + " /test",
