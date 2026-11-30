@@ -773,29 +773,37 @@ export function useChannelsColumns(
                   )}
                   <UpstreamUpdateTags channel={channel} />
                 </div>
-                {channel.key_duplicate && (
-                  <TooltipProvider delay={100}>
-                    <Tooltip>
-                      <TooltipTrigger
-                        render={
-                          <StatusBadge
-                            label={t('Duplicate key')}
-                            variant='warning'
-                            size='sm'
-                            copyable={false}
-                            tabIndex={0}
-                            className='cursor-help'
-                          />
-                        }
-                      />
-                      <TooltipContent side='top'>
-                        {t(
-                          'This channel shares a key with another channel in the database.'
-                        )}
-                      </TooltipContent>
-                    </Tooltip>
-                  </TooltipProvider>
-                )}
+                <div className='flex max-w-full flex-wrap items-center gap-1.5'>
+                  <StatusBadge
+                    label={t(getChannelTypeLabel(channel.type))}
+                    variant='blue'
+                    size='sm'
+                    copyable={false}
+                  />
+                  {channel.key_duplicate && (
+                    <TooltipProvider delay={100}>
+                      <Tooltip>
+                        <TooltipTrigger
+                          render={
+                            <StatusBadge
+                              label={t('Duplicate key')}
+                              variant='warning'
+                              size='sm'
+                              copyable={false}
+                              tabIndex={0}
+                              className='cursor-help'
+                            />
+                          }
+                        />
+                        <TooltipContent side='top'>
+                          {t(
+                            'This channel shares a key with another channel in the database.'
+                          )}
+                        </TooltipContent>
+                      </Tooltip>
+                    </TooltipProvider>
+                  )}
+                </div>
                 {channel.remark && (
                   <TooltipProvider delay={200}>
                     <Tooltip>
