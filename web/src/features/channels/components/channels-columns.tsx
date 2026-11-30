@@ -786,12 +786,20 @@ export function useChannelsColumns(
                         <TooltipTrigger
                           render={
                             <StatusBadge
-                              label={t('Duplicate key')}
+                              label={
+                                channel.key_duplicate_ids?.length
+                                  ? t('Duplicate key: {{ids}}', {
+                                      ids: sensitiveVisible
+                                        ? channel.key_duplicate_ids.join(', ')
+                                        : SENSITIVE_MASK,
+                                    })
+                                  : t('Duplicate key')
+                              }
                               variant='warning'
                               size='sm'
                               copyable={false}
                               tabIndex={0}
-                              className='cursor-help'
+                              className='h-auto max-w-full cursor-help [&>span]:overflow-visible [&>span]:whitespace-normal'
                             />
                           }
                         />

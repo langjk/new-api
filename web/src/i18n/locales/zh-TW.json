@@ -1,5 +1,6 @@
 {
   "translation": {
+    "Duplicate key: {{ids}}": "金鑰重複：{{ids}}",
     "Duplicate key": "金鑰重複",
     "This channel shares a key with another channel in the database.": "此渠道的金鑰與資料庫中其他渠道的金鑰重複。",
     "Downstream statistics are not available yet": "下游统计数据暂未就绪",

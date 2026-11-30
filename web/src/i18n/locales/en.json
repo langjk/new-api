@@ -1,5 +1,6 @@
 {
   "translation": {
+    "Duplicate key: {{ids}}": "Duplicate key: {{ids}}",
     "Duplicate key": "Duplicate key",
     "This channel shares a key with another channel in the database.": "This channel shares a key with another channel in the database.",
     "Downstream statistics are not available yet": "Downstream statistics are not available yet",

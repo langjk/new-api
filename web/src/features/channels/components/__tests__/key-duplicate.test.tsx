@@ -43,7 +43,7 @@ function ChannelName(props: { channel: Channel }) {
   return cell ? flexRender(cell.column.columnDef.cell, cell.getContext()) : null
 }
 
-function renderName(duplicate?: boolean) {
+function renderName(duplicate?: boolean, ids?: number[]) {
   const channel = channelSchema.parse({
     id: 1,
     type: 1,
@@ -55,6 +55,7 @@ function renderName(duplicate?: boolean) {
     response_time: 0,
     balance_updated_time: 0,
     key_duplicate: duplicate,
+    key_duplicate_ids: ids,
   })
   const client = new QueryClient()
   return render(
@@ -67,6 +68,12 @@ function renderName(duplicate?: boolean) {
 }
 
 afterEach(() => localStorage.clear())
+
+test('duplicate channel numbers are displayed with the type next to the name', () => {
+  renderName(true, [39842, 39843])
+  expect(screen.getByText('OpenAI')).toBeVisible()
+  expect(screen.getByText('Duplicate key: 39842, 39843')).toBeVisible()
+})
 
 test('a duplicate key shows a warning next to the channel and explains the match by keyboard', async () => {
   renderName(true)

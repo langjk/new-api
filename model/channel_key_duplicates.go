@@ -3,6 +3,7 @@ package model
 import (
 	"crypto/sha256"
 	"database/sql"
+	"slices"
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
@@ -10,25 +11,36 @@ import (
 
 // AnnotateChannelKeyDuplicates compares against all saved channels, including
 // other owners and disabled channels. It only annotates the caller's visible
-// records; neither matching channel identities nor key fingerprints leave here.
+// records. Matching IDs obey the same owner boundary as channel reads; key
+// fingerprints never leave this function.
 // No persisted index or cache is used, so edits and deletes are reflected on the
 // next read without a schema migration or stale markers.
-func AnnotateChannelKeyDuplicates(channels []*Channel) error {
+func AnnotateChannelKeyDuplicates(channels []*Channel, callerID int, isRoot bool) error {
 	if len(channels) == 0 {
 		return nil
 	}
-	rows, err := DB.Model(&Channel{}).Select([]string{"id", "key", "channel_info"}).Rows()
+	rows, err := DB.Model(&Channel{}).Select([]string{"id", "key", "channel_info", "creator_id"}).Rows()
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
-	firstChannel := make(map[[sha256.Size]byte]int)
-	duplicates := make(map[int]bool)
+	type match struct {
+		id, owner int
+	}
+	matches := make(map[[sha256.Size]byte][]match)
+	wanted := make(map[int]bool, len(channels))
+	fingerprints := make(map[int][][sha256.Size]byte, len(channels))
+	for _, channel := range channels {
+		if channel != nil {
+			wanted[channel.Id] = true
+		}
+	}
 	for rows.Next() {
 		var id int
 		var key string
 		var info sql.NullString
-		if err := rows.Scan(&id, &key, &info); err != nil {
+		var owner sql.NullInt64
+		if err := rows.Scan(&id, &key, &info, &owner); err != nil {
 			return err
 		}
 		var keyInfo struct {
@@ -44,20 +56,20 @@ func AnnotateChannelKeyDuplicates(channels []*Channel) error {
 			channel := Channel{Key: key}
 			keys = channel.GetKeys()
 		}
+		seen := make(map[[sha256.Size]byte]bool, len(keys))
 		for _, candidate := range keys {
 			candidate = strings.TrimSpace(candidate)
 			if candidate == "" {
 				continue
 			}
 			fingerprint := sha256.Sum256([]byte(candidate))
-			otherID, exists := firstChannel[fingerprint]
-			if !exists {
-				firstChannel[fingerprint] = id
+			if seen[fingerprint] {
 				continue
 			}
-			if otherID != id {
-				duplicates[id] = true
-				duplicates[otherID] = true
+			seen[fingerprint] = true
+			matches[fingerprint] = append(matches[fingerprint], match{id: id, owner: int(owner.Int64)})
+			if wanted[id] {
+				fingerprints[id] = append(fingerprints[id], fingerprint)
 			}
 		}
 	}
@@ -66,7 +78,24 @@ func AnnotateChannelKeyDuplicates(channels []*Channel) error {
 	}
 	for _, channel := range channels {
 		if channel != nil {
-			channel.KeyDuplicate = duplicates[channel.Id]
+			channel.KeyDuplicate = false
+			channel.KeyDuplicateIDs = []int{}
+			ids := make(map[int]bool)
+			for _, fingerprint := range fingerprints[channel.Id] {
+				for _, other := range matches[fingerprint] {
+					if other.id == channel.Id {
+						continue
+					}
+					channel.KeyDuplicate = true
+					if isRoot || (callerID > 0 && other.owner == callerID) {
+						ids[other.id] = true
+					}
+				}
+			}
+			for id := range ids {
+				channel.KeyDuplicateIDs = append(channel.KeyDuplicateIDs, id)
+			}
+			slices.Sort(channel.KeyDuplicateIDs)
 		}
 	}
 	return nil

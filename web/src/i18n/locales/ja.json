@@ -1,5 +1,6 @@
 {
   "translation": {
+    "Duplicate key: {{ids}}": "重複キー：{{ids}}",
     "Duplicate key": "キーの重複",
     "This channel shares a key with another channel in the database.": "このチャネルのキーは、データベース内の別のチャネルのキーと重複しています。",
     "Downstream statistics are not available yet": "Downstream statistics are not available yet",

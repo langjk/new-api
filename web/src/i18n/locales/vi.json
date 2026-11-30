@@ -1,5 +1,6 @@
 {
   "translation": {
+    "Duplicate key: {{ids}}": "Khóa trùng lặp: {{ids}}",
     "Duplicate key": "Khóa trùng lặp",
     "This channel shares a key with another channel in the database.": "Kênh này dùng chung khóa với một kênh khác trong cơ sở dữ liệu.",
     "Downstream statistics are not available yet": "Downstream statistics are not available yet",

@@ -84,9 +84,10 @@ func TestChannelKeyDuplicatesDatabase(t *testing.T) {
 				Success bool `json:"success"`
 				Data    struct {
 					Items []struct {
-						ID        int    `json:"id"`
-						Key       string `json:"key"`
-						Duplicate *bool  `json:"key_duplicate"`
+						ID           int    `json:"id"`
+						Key          string `json:"key"`
+						Duplicate    *bool  `json:"key_duplicate"`
+						DuplicateIDs []int  `json:"key_duplicate_ids"`
 					} `json:"items"`
 				} `json:"data"`
 			}
@@ -98,6 +99,13 @@ func TestChannelKeyDuplicatesDatabase(t *testing.T) {
 				require.NotNil(t, item.Duplicate, "duplicate result must be explicit")
 				want := item.ID == channels[0].Id || item.ID == channels[1].Id || item.ID == channels[5].Id || item.ID == channels[6].Id
 				require.Equal(t, want, *item.Duplicate, "channel %d", item.ID)
+				if tc.role < common.RoleRootUser {
+					require.Empty(t, item.DuplicateIDs, "foreign matching IDs must remain hidden")
+				} else if item.ID == channels[0].Id {
+					require.Equal(t, []int{channels[1].Id}, item.DuplicateIDs)
+				} else if item.ID == channels[1].Id {
+					require.Equal(t, []int{channels[0].Id}, item.DuplicateIDs)
+				}
 			}
 			require.NotContains(t, recorder.Body.String(), "duplicate-secret")
 			require.NotContains(t, recorder.Body.String(), "legacy-shared")
@@ -128,6 +136,47 @@ func TestChannelKeyDuplicatesDatabase(t *testing.T) {
 		require.NotContains(t, recorder.Body.String(), "duplicate-secret")
 		return *response.Data.Duplicate
 	}
+
+	t.Run("matching IDs are unique ordered owner scoped and cannot be forged", func(t *testing.T) {
+		own := []model.Channel{
+			{Name: "own-match-one", Key: "duplicate-secret", CreatorId: 2},
+			{Name: "own-match-two", Key: "duplicate-secret\nduplicate-secret", CreatorId: 2, ChannelInfo: model.ChannelInfo{IsMultiKey: true}},
+		}
+		require.NoError(t, db.Create(&own).Error)
+		defer func() { require.NoError(t, db.Delete(&own).Error) }()
+		for _, role := range []int{common.RoleCommonUser, common.RoleAdminUser, common.RoleRootUser} {
+			response := httptest.NewRecorder()
+			ctx, _ := gin.CreateTestContext(response)
+			ctx.Request = httptest.NewRequest("GET", fmt.Sprintf("/api/channel/%d", channels[0].Id), nil)
+			ctx.Params = gin.Params{{Key: "id", Value: fmt.Sprint(channels[0].Id)}}
+			ctx.Set("id", 2)
+			ctx.Set("role", role)
+			GetChannel(ctx)
+			var body struct {
+				Success bool          `json:"success"`
+				Data    model.Channel `json:"data"`
+			}
+			require.NoError(t, common.Unmarshal(response.Body.Bytes(), &body))
+			require.True(t, body.Success)
+			want := []int{own[0].Id, own[1].Id}
+			if role == common.RoleRootUser {
+				want = append([]int{channels[1].Id}, want...)
+			}
+			require.Equal(t, want, body.Data.KeyDuplicateIDs)
+		}
+		response := putUpdateChannel(t, 1, common.RoleRootUser,
+			fmt.Sprintf(`{"id":%d,"key_duplicate_ids":[999999]}`, channels[0].Id))
+		var body struct {
+			Success bool          `json:"success"`
+			Data    model.Channel `json:"data"`
+		}
+		require.NoError(t, common.Unmarshal(response.Body.Bytes(), &body))
+		require.True(t, body.Success, response.Body.String())
+		require.Equal(t, []int{channels[1].Id, own[0].Id, own[1].Id}, body.Data.KeyDuplicateIDs)
+		require.NoError(t, db.Model(&own[0]).Update("key", "no-longer-shared").Error)
+		require.NoError(t, model.AnnotateChannelKeyDuplicates([]*model.Channel{&channels[0]}, 2, false))
+		require.Equal(t, []int{own[1].Id}, channels[0].KeyDuplicateIDs)
+	})
 
 	t.Run("legacy JSON array members match whole single credentials", func(t *testing.T) {
 		legacy := model.Channel{Name: "legacy-json-array", Key: "[" + channels[8].Key + "]", CreatorId: 3, ChannelInfo: model.ChannelInfo{IsMultiKey: true}}

@@ -25,6 +25,7 @@ type Channel struct {
 	Type               int     `json:"type" gorm:"default:0"`
 	Key                string  `json:"key" gorm:"not null"`
 	KeyDuplicate       bool    `json:"key_duplicate" gorm:"-"`
+	KeyDuplicateIDs    []int   `json:"key_duplicate_ids" gorm:"-"`
 	OpenAIOrganization *string `json:"openai_organization"`
 	TestModel          *string `json:"test_model"`
 	Status             int     `json:"status" gorm:"default:1"`

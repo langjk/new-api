@@ -144,10 +144,12 @@ var channelReadOnlyFields = map[string]struct{}{
 	"azure_meta":           {}, // written by manual channel tests, never by client
 	"creator_id":           {}, // set at creation time, immutable
 	"key_duplicate":        {}, // computed for responses, never persisted
+	"key_duplicate_ids":    {}, // visible matching IDs, computed for responses
 }
 
 func clearChannelReadOnlyFields(channel *PatchChannel, requestData map[string]any) {
 	channel.KeyDuplicate = false
+	channel.KeyDuplicateIDs = nil
 	if _, ok := requestData["created_time"]; ok {
 		channel.CreatedTime = 0
 	}
