@@ -43,7 +43,7 @@ function ChannelName(props: { channel: Channel }) {
     .find((item) => item.column.id === 'name')
   return (
     <>
-      <button type="button" onClick={() => setSensitiveVisible(false)}>
+      <button type='button' onClick={() => setSensitiveVisible(false)}>
         Hide sensitive details
       </button>
       {cell ? flexRender(cell.column.columnDef.cell, cell.getContext()) : null}
