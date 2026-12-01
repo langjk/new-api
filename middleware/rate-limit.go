@@ -181,10 +181,33 @@ func GlobalWebRateLimit(frontendFS static.ServeFileSystem) func(c *gin.Context) 
 }
 
 func GlobalAPIRateLimit() func(c *gin.Context) {
-	if common.GlobalApiRateLimitEnable {
-		return rateLimitFactory(common.GlobalApiRateLimitNum, common.GlobalApiRateLimitDuration, "GA")
+	if !common.GlobalApiRateLimitEnable {
+		return defNext
 	}
-	return defNext
+	anonymousLimit := rateLimitFactory(common.GlobalApiRateLimitNum, common.GlobalApiRateLimitDuration, "GA")
+	inMemoryRateLimiter.Init(common.RateLimitKeyExpirationDuration)
+	return func(c *gin.Context) {
+		// Resolve credentials through the same validator as dashboard auth. Headers
+		// claiming a user ID/role are never trusted. This selects a quota only;
+		// downstream authentication and token scope checks still authorize the route.
+		user, _, _, err := authenticateDashboardRequest(c)
+		if err != nil || user == nil || user.Id <= 0 || user.Status != common.UserStatusEnabled || !validUserInfo(user.Username, user.Role) {
+			anonymousLimit(c)
+			return
+		}
+		limit, duration := 2000, int64(180)
+		if user.Role == common.RoleRootUser {
+			limit, duration = 5000, 60
+		}
+		c.Header("X-RateLimit-Limit", strconv.Itoa(limit))
+		c.Header("X-RateLimit-Window", strconv.FormatInt(duration, 10))
+		key := redisUserRateLimitKey("GA", user.Id)
+		if common.RedisEnabled {
+			userRedisRateLimiter(c, limit, duration, key)
+		} else if !inMemoryRateLimiter.Request(key, limit, duration) {
+			writeRateLimited(c, duration)
+		}
+	}
 }
 
 func CriticalRateLimit() func(c *gin.Context) {
