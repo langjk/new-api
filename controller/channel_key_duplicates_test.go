@@ -44,6 +44,10 @@ func TestChannelKeyDuplicatesDatabase(t *testing.T) {
 	require.NoError(t, db.Raw(versionQuery).Scan(&version).Error)
 	t.Logf("database=%s version=%s", common.MainDatabaseType(), version)
 
+	users := []model.User{{Id: 2, Username: "uploader-alice", AffCode: "alice", DisplayName: "Not the username", Email: "private-alice@example.test", Password: "secret-hash"}, {Id: 3, Username: "uploader-bob", AffCode: "bob"}}
+	require.NoError(t, db.Create(&users).Error)
+	t.Cleanup(func() { require.NoError(t, db.Unscoped().Delete(&users).Error) })
+
 	tag, otherURL := "duplicate-test", "https://different.example"
 	channels := []model.Channel{
 		{Name: "own-shared", Key: "duplicate-secret", CreatorId: 2, Type: 1, Tag: &tag},
@@ -84,10 +88,11 @@ func TestChannelKeyDuplicatesDatabase(t *testing.T) {
 				Success bool `json:"success"`
 				Data    struct {
 					Items []struct {
-						ID           int    `json:"id"`
-						Key          string `json:"key"`
-						Duplicate    *bool  `json:"key_duplicate"`
-						DuplicateIDs []int  `json:"key_duplicate_ids"`
+						ID              int    `json:"id"`
+						CreatorUsername string `json:"creator_username"`
+						Key             string `json:"key"`
+						Duplicate       *bool  `json:"key_duplicate"`
+						DuplicateIDs    []int  `json:"key_duplicate_ids"`
 					} `json:"items"`
 				} `json:"data"`
 			}
@@ -95,6 +100,11 @@ func TestChannelKeyDuplicatesDatabase(t *testing.T) {
 			require.True(t, response.Success, recorder.Body.String())
 			require.Len(t, response.Data.Items, tc.count)
 			for _, item := range response.Data.Items {
+				wantUsername := "uploader-alice"
+				if item.ID == channels[1].Id || item.ID == channels[6].Id || item.ID == channels[9].Id {
+					wantUsername = "uploader-bob"
+				}
+				require.Equal(t, wantUsername, item.CreatorUsername)
 				require.Empty(t, item.Key)
 				require.NotNil(t, item.Duplicate, "duplicate result must be explicit")
 				want := item.ID == channels[0].Id || item.ID == channels[1].Id || item.ID == channels[5].Id || item.ID == channels[6].Id
@@ -107,13 +117,52 @@ func TestChannelKeyDuplicatesDatabase(t *testing.T) {
 					require.Equal(t, []int{channels[0].Id}, item.DuplicateIDs)
 				}
 			}
+			require.NotContains(t, recorder.Body.String(), "private-alice@example.test")
+			require.NotContains(t, recorder.Body.String(), "secret-hash")
+			require.NotContains(t, recorder.Body.String(), "Not the username")
 			require.NotContains(t, recorder.Body.String(), "duplicate-secret")
 			require.NotContains(t, recorder.Body.String(), "legacy-shared")
 			if tc.role < common.RoleRootUser {
+				require.NotContains(t, recorder.Body.String(), "uploader-bob")
 				require.NotContains(t, recorder.Body.String(), "foreign-private-name")
 			}
 		})
 	}
+
+	t.Run("creator username is live read only and absent for missing or deleted users", func(t *testing.T) {
+		response := putUpdateChannel(t, 1, common.RoleRootUser,
+			fmt.Sprintf(`{"id":%d,"creator_username":"forged","creator_id":3}`, channels[0].Id))
+		var body struct {
+			Success bool          `json:"success"`
+			Data    model.Channel `json:"data"`
+		}
+		require.NoError(t, common.Unmarshal(response.Body.Bytes(), &body))
+		require.True(t, body.Success, response.Body.String())
+		require.Equal(t, 2, body.Data.CreatorId)
+		require.Equal(t, "uploader-alice", body.Data.CreatorUsername)
+		require.False(t, db.Migrator().HasColumn(&model.Channel{}, "creator_username"))
+		require.NoError(t, db.Model(&users[0]).Update("username", "renamed-uploader").Error)
+		defer func() { require.NoError(t, db.Model(&users[0]).Update("username", "uploader-alice").Error) }()
+		recorder := httptest.NewRecorder()
+		ctx, _ := gin.CreateTestContext(recorder)
+		ctx.Request = httptest.NewRequest("GET", fmt.Sprintf("/api/channel/%d", channels[0].Id), nil)
+		ctx.Params = gin.Params{{Key: "id", Value: fmt.Sprint(channels[0].Id)}}
+		ctx.Set("id", 2)
+		ctx.Set("role", common.RoleCommonUser)
+		GetChannel(ctx)
+		require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &body))
+		require.True(t, body.Success)
+		require.Equal(t, "renamed-uploader", body.Data.CreatorUsername)
+		deleted := model.User{Username: "deleted-uploader", AffCode: "deleted"}
+		require.NoError(t, db.Create(&deleted).Error)
+		require.NoError(t, db.Delete(&deleted).Error)
+		defer func() { require.NoError(t, db.Unscoped().Delete(&deleted).Error) }()
+		rows := []*model.Channel{nil, {CreatorId: 0, CreatorUsername: "stale"}, {CreatorId: 999999, CreatorUsername: "stale"}, {CreatorId: deleted.Id, CreatorUsername: "stale"}}
+		require.NoError(t, model.AnnotateChannelCreators(rows))
+		for _, row := range rows[1:] {
+			require.Empty(t, row.CreatorUsername)
+		}
+	})
 
 	readDuplicate := func(t *testing.T, id int) bool {
 		t.Helper()

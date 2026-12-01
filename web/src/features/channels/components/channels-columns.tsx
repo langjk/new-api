@@ -775,7 +775,12 @@ export function useChannelsColumns(
                 </div>
                 <div className='flex max-w-full flex-wrap items-center gap-1.5'>
                   <StatusBadge
-                    label={t(getChannelTypeLabel(channel.type))}
+                    label={
+                      sensitiveVisible
+                        ? channel.creator_username || t('Unknown')
+                        : SENSITIVE_MASK
+                    }
+                    className='max-w-full'
                     variant='blue'
                     size='sm'
                     copyable={false}

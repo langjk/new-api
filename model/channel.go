@@ -67,10 +67,45 @@ type Channel struct {
 
 	// CreatorId is the user id who created this channel.
 	// Root users (role >= RoleRootUser) see all channels; others see only their own.
-	CreatorId int `json:"creator_id" gorm:"default:0;index"`
+	CreatorId       int    `json:"creator_id" gorm:"default:0;index"`
+	CreatorUsername string `json:"creator_username" gorm:"-"`
 
 	// cache info
 	Keys []string `json:"-" gorm:"-"`
+}
+
+// AnnotateChannelCreators resolves only the creators of already-authorized
+// response rows. Fetch only usernames, in one batch, without exposing user data.
+func AnnotateChannelCreators(channels []*Channel) error {
+	ids := make([]int, 0, len(channels))
+	seen := make(map[int]bool)
+	for _, channel := range channels {
+		if channel == nil {
+			continue
+		}
+		channel.CreatorUsername = ""
+		if channel.CreatorId > 0 && !seen[channel.CreatorId] {
+			ids = append(ids, channel.CreatorId)
+			seen[channel.CreatorId] = true
+		}
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	var users []User
+	if err := DB.Select("id", "username").Where("id IN ?", ids).Find(&users).Error; err != nil {
+		return err
+	}
+	names := make(map[int]string, len(users))
+	for _, user := range users {
+		names[user.Id] = user.Username
+	}
+	for _, channel := range channels {
+		if channel != nil {
+			channel.CreatorUsername = names[channel.CreatorId]
+		}
+	}
+	return nil
 }
 
 const ChannelStatusReasonAllKeysDisabled = "All keys are disabled"

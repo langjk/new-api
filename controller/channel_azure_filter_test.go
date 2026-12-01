@@ -58,7 +58,7 @@ func TestChannelAzureFiltersDatabase(t *testing.T) {
 	sqlDB, err := db.DB()
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, sqlDB.Close()) })
-	require.NoError(t, db.AutoMigrate(&model.Channel{}))
+	require.NoError(t, db.AutoMigrate(&model.Channel{}, &model.User{}))
 	versionQuery := "SELECT VERSION()"
 	if common.UsingMainDatabase(common.DatabaseTypeSQLite) {
 		versionQuery = "SELECT sqlite_version()"

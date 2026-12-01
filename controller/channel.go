@@ -275,6 +275,10 @@ func GetAllChannels(c *gin.Context) {
 		}
 	}
 
+	if err := model.AnnotateChannelCreators(channelData); err != nil {
+		common.ApiError(c, err)
+		return
+	}
 	if err := model.AnnotateChannelKeyDuplicates(channelData, c.GetInt("id"), c.GetInt("role") >= common.RoleRootUser); err != nil {
 		common.ApiError(c, err)
 		return
@@ -541,6 +545,10 @@ func SearchChannels(c *gin.Context) {
 
 	pagedData := channelData[startIdx:endIdx]
 
+	if err := model.AnnotateChannelCreators(pagedData); err != nil {
+		common.ApiError(c, err)
+		return
+	}
 	if err := model.AnnotateChannelKeyDuplicates(pagedData, c.GetInt("id"), c.GetInt("role") >= common.RoleRootUser); err != nil {
 		common.ApiError(c, err)
 		return
@@ -580,6 +588,10 @@ func GetChannel(c *gin.Context) {
 		return
 	}
 	if channel != nil {
+		if err := model.AnnotateChannelCreators([]*model.Channel{channel}); err != nil {
+			common.ApiError(c, err)
+			return
+		}
 		if err := model.AnnotateChannelKeyDuplicates([]*model.Channel{channel}, c.GetInt("id"), c.GetInt("role") >= common.RoleRootUser); err != nil {
 			common.ApiError(c, err)
 			return
@@ -1402,6 +1414,10 @@ func UpdateChannel(c *gin.Context) {
 		updateAudit["base_url_source"] = "plugin_default"
 	}
 	recordManageAudit(c, "channel.update", updateAudit)
+	if err := model.AnnotateChannelCreators([]*model.Channel{&channel.Channel}); err != nil {
+		common.ApiError(c, err)
+		return
+	}
 	if err := model.AnnotateChannelKeyDuplicates([]*model.Channel{&channel.Channel}, c.GetInt("id"), c.GetInt("role") >= common.RoleRootUser); err != nil {
 		common.ApiError(c, err)
 		return

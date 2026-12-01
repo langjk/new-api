@@ -40,6 +40,7 @@ export const channelSchema = z.object({
   key: z.string(),
   key_duplicate: z.boolean().optional(),
   key_duplicate_ids: z.array(z.number().int().positive()).nullish(),
+  creator_username: z.string().nullish(),
   openai_organization: z.string().nullish(),
   test_model: z.string().nullish(),
   status: z.number(), // 1: enabled, 0: manual disabled, 2: auto disabled

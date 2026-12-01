@@ -143,11 +143,13 @@ var channelReadOnlyFields = map[string]struct{}{
 	"dispatch_info":        {}, // written by the external dispatcher, never by client
 	"azure_meta":           {}, // written by manual channel tests, never by client
 	"creator_id":           {}, // set at creation time, immutable
+	"creator_username":     {}, // computed from the uploader's user record
 	"key_duplicate":        {}, // computed for responses, never persisted
 	"key_duplicate_ids":    {}, // visible matching IDs, computed for responses
 }
 
 func clearChannelReadOnlyFields(channel *PatchChannel, requestData map[string]any) {
+	channel.CreatorUsername = ""
 	channel.KeyDuplicate = false
 	channel.KeyDuplicateIDs = nil
 	if _, ok := requestData["created_time"]; ok {
