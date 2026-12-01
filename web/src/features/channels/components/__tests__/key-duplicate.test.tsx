@@ -134,4 +134,3 @@ test('a long uploader username is preserved in the label tooltip', () => {
   renderName(false, undefined, username)
   expect(screen.getByTitle(username)).toBeVisible()
 })
-
