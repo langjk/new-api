@@ -1,5 +1,6 @@
 {
   "translation": {
+    "Base URL cannot be changed after channel creation": "Không thể thay đổi Base URL sau khi tạo kênh",
     "Duplicate key: {{ids}}": "Khóa trùng lặp: {{ids}}",
     "Duplicate key": "Khóa trùng lặp",
     "This channel shares a key with another channel in the database.": "Kênh này dùng chung khóa với một kênh khác trong cơ sở dữ liệu.",

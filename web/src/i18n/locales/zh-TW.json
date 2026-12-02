@@ -1,5 +1,6 @@
 {
   "translation": {
+    "Base URL cannot be changed after channel creation": "渠道建立後不可修改 Base URL",
     "Duplicate key: {{ids}}": "金鑰重複：{{ids}}",
     "Duplicate key": "金鑰重複",
     "This channel shares a key with another channel in the database.": "此渠道的金鑰與資料庫中其他渠道的金鑰重複。",

@@ -615,7 +615,7 @@ export function ChannelMutateDrawer({
     reset: resetDoubaoApiUnlock,
   } = useHiddenClickUnlock({
     requiredClicks: 10,
-    disabled: currentType !== 45 || sensitiveLocked,
+    disabled: isEditing || currentType !== 45 || sensitiveLocked,
     onUnlock: () => {
       toast.info(t('Doubao custom API address editing unlocked'))
     },
@@ -633,14 +633,16 @@ export function ChannelMutateDrawer({
         shouldDirty: true,
         shouldValidate: true,
       })
-      form.setValue('base_url', connectionInfo.url, {
-        shouldDirty: true,
-        shouldValidate: true,
-      })
+      if (!isEditing) {
+        form.setValue('base_url', connectionInfo.url, {
+          shouldDirty: true,
+          shouldValidate: true,
+        })
+      }
       setClipboardConnectionInfo(null)
       toast.success(t('Connection info filled in'))
     },
-    [form, t]
+    [form, isEditing, t]
   )
 
   const pasteConnectionInfoFromClipboard = useCallback(async () => {
@@ -830,7 +832,7 @@ export function ChannelMutateDrawer({
           previousPlugin?.baseUrl,
           plugin.baseUrl
         )
-        if (baseUrl !== null) {
+        if (!isEditing && baseUrl !== null) {
           form.setValue('base_url', baseUrl, {
             shouldDirty: true,
             shouldValidate: true,
@@ -1098,13 +1100,19 @@ export function ChannelMutateDrawer({
   }, [currentType, isEditing, form])
 
   useEffect(() => {
-    if (currentType !== 45 || currentBaseUrl !== 'doubao-coding-plan') return
+    if (
+      isEditing ||
+      currentType !== 45 ||
+      currentBaseUrl !== 'doubao-coding-plan'
+    ) {
+      return
+    }
 
     form.setValue('base_url', 'https://ark.cn-beijing.volces.com', {
       shouldDirty: false,
       shouldValidate: true,
     })
-  }, [currentBaseUrl, currentType, form])
+  }, [currentBaseUrl, currentType, form, isEditing])
 
   useEffect(() => {
     if (isEditing || supportsBatchAdd) return
@@ -3599,6 +3607,14 @@ export function ChannelMutateDrawer({
           </Alert>
         )}
 
+        {isEditing && (
+          <Alert>
+            <AlertDescription>
+              {t('Base URL cannot be changed after channel creation')}
+            </AlertDescription>
+          </Alert>
+        )}
+
         <div className='border-border/60 bg-muted/10 rounded-lg border p-4'>
           <fieldset
             disabled={sensitiveLocked}
@@ -3617,6 +3633,7 @@ export function ChannelMutateDrawer({
                       </FormLabel>
                       <FormControl>
                         <Input
+                          readOnly={isEditing}
                           placeholder={t(
                             'e.g., https://docs-test-001.openai.azure.com'
                           )}
@@ -3684,6 +3701,7 @@ export function ChannelMutateDrawer({
                     </FormLabel>
                     <FormControl>
                       <Input
+                        readOnly={isEditing}
                         placeholder={t(
                           'e.g., https://api.openai.com/v1/chat/completions'
                         )}
@@ -3877,7 +3895,11 @@ export function ChannelMutateDrawer({
                   <FormItem>
                     <FormLabel>{t('Private Deployment URL')}</FormLabel>
                     <FormControl>
-                      <Input placeholder={baseUrlPlaceholder} {...field} />
+                      <Input
+                        readOnly={isEditing}
+                        placeholder={baseUrlPlaceholder}
+                        {...field}
+                      />
                     </FormControl>
                     <FormDescription>
                       {t(
@@ -3902,6 +3924,7 @@ export function ChannelMutateDrawer({
                     </FormLabel>
                     <FormControl>
                       <Input
+                        readOnly={isEditing}
                         placeholder={t(
                           'e.g., https://api.example.com (path before /suno)'
                         )}
@@ -4120,7 +4143,7 @@ export function ChannelMutateDrawer({
             )}
 
             {/* VolcEngine (type 45) */}
-            {currentType === 45 && !doubaoApiEditUnlocked && (
+            {currentType === 45 && !isEditing && !doubaoApiEditUnlocked && (
               <FormField
                 control={form.control}
                 name='base_url'
@@ -4177,8 +4200,8 @@ export function ChannelMutateDrawer({
               />
             )}
 
-            {/* VolcEngine (type 45) - Custom API URL (unlocked) */}
-            {currentType === 45 && doubaoApiEditUnlocked && (
+            {/* VolcEngine (type 45) - saved address or unlocked creation input */}
+            {currentType === 45 && (isEditing || doubaoApiEditUnlocked) && (
               <FormField
                 control={form.control}
                 name='base_url'
@@ -4186,7 +4209,11 @@ export function ChannelMutateDrawer({
                   <FormItem>
                     <FormLabel required>{t('API Base URL')}</FormLabel>
                     <FormControl>
-                      <Input placeholder={baseUrlPlaceholder} {...field} />
+                      <Input
+                        readOnly={isEditing}
+                        placeholder={baseUrlPlaceholder}
+                        {...field}
+                      />
                     </FormControl>
                     <FormDescription>
                       {t('Enter custom API endpoint URL')}
@@ -4237,7 +4264,11 @@ export function ChannelMutateDrawer({
                       {t('Base URL')}
                     </FormLabel>
                     <FormControl>
-                      <Input placeholder={baseUrlPlaceholder} {...field} />
+                      <Input
+                        readOnly={isEditing}
+                        placeholder={baseUrlPlaceholder}
+                        {...field}
+                      />
                     </FormControl>
                     {currentType !== CHANNEL_TYPE_TASK_PLUGIN && (
                       <FormDescription>
@@ -4261,27 +4292,28 @@ export function ChannelMutateDrawer({
                           <span className='font-mono break-all'>
                             {boundTaskPlugin.baseUrl}
                           </span>
-                          {(field.value ?? '').trim().replace(/\/+$/, '') !==
-                            boundTaskPlugin.baseUrl && (
-                            <Button
-                              type='button'
-                              variant='link'
-                              size='xs'
-                              className='h-auto p-0'
-                              onClick={() =>
-                                form.setValue(
-                                  'base_url',
-                                  boundTaskPlugin.baseUrl ?? '',
-                                  {
-                                    shouldDirty: true,
-                                    shouldValidate: true,
-                                  }
-                                )
-                              }
-                            >
-                              {t('Use default')}
-                            </Button>
-                          )}
+                          {!isEditing &&
+                            (field.value ?? '').trim().replace(/\/+$/, '') !==
+                              boundTaskPlugin.baseUrl && (
+                              <Button
+                                type='button'
+                                variant='link'
+                                size='xs'
+                                className='h-auto p-0'
+                                onClick={() =>
+                                  form.setValue(
+                                    'base_url',
+                                    boundTaskPlugin.baseUrl ?? '',
+                                    {
+                                      shouldDirty: true,
+                                      shouldValidate: true,
+                                    }
+                                  )
+                                }
+                              >
+                                {t('Use default')}
+                              </Button>
+                            )}
                         </FormDescription>
                       )}
                     <FormMessage />

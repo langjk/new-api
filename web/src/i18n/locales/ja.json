@@ -1,5 +1,6 @@
 {
   "translation": {
+    "Base URL cannot be changed after channel creation": "チャネル作成後は Base URL を変更できません",
     "Duplicate key: {{ids}}": "重複キー：{{ids}}",
     "Duplicate key": "キーの重複",
     "This channel shares a key with another channel in the database.": "このチャネルのキーは、データベース内の別のチャネルのキーと重複しています。",

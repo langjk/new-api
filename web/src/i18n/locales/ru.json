@@ -1,5 +1,6 @@
 {
   "translation": {
+    "Base URL cannot be changed after channel creation": "Базовый URL нельзя изменить после создания канала",
     "Duplicate key: {{ids}}": "Повторяющийся ключ: {{ids}}",
     "Duplicate key": "Дубликат ключа",
     "This channel shares a key with another channel in the database.": "Ключ этого канала совпадает с ключом другого канала в базе данных.",

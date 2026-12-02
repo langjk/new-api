@@ -1242,13 +1242,6 @@ func UpdateChannel(c *gin.Context) {
 		return
 	}
 
-	baseURLFromPluginDefault := channel.Type == constant.ChannelTypeTaskPlugin &&
-		(channel.BaseURL == nil || strings.TrimSpace(*channel.BaseURL) == "")
-	// 使用统一的校验函数
-	if err := validateChannel(&channel.Channel, false); err != nil {
-		common.ApiError(c, err)
-		return
-	}
 	// Preserve existing ChannelInfo to ensure multi-key channels keep correct state even if the client does not send ChannelInfo in the request.
 	if !callerOwnsChannels(c, channel.Id) {
 		return
@@ -1258,6 +1251,22 @@ func UpdateChannel(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
+	// Match the JSON decoder's case-insensitive field matching. Omitted fields
+	// preserve the stored value; an explicit change is rejected for every role.
+	for field := range requestData {
+		if strings.EqualFold(field, "base_url") && !equalStringPtr(channel.BaseURL, originChannel.BaseURL) {
+			common.ApiErrorT(c, "Base URL cannot be changed after channel creation")
+			return
+		}
+	}
+	channel.BaseURL = originChannel.BaseURL
+	if err := validateChannel(&channel.Channel, false); err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	// Validation may fill a plugin default. Existing channels retain their exact
+	// stored address, including legacy empty values, regardless of that default.
+	channel.BaseURL = originChannel.BaseURL
 	if _, modelsProvided := requestData["models"]; modelsProvided && strings.TrimSpace(channel.Models) == "" {
 		channelType := channel.Type
 		if channelType == 0 {
@@ -1399,9 +1408,6 @@ func UpdateChannel(c *gin.Context) {
 	if channel.Type != originChannel.Type {
 		changedFields = append(changedFields, "type")
 	}
-	if !equalStringPtr(channel.BaseURL, originChannel.BaseURL) {
-		changedFields = append(changedFields, "base_url")
-	}
 	if channel.Key != "" && channel.Key != originChannel.Key {
 		changedFields = append(changedFields, "key")
 	}
@@ -1409,9 +1415,6 @@ func UpdateChannel(c *gin.Context) {
 		"id":             channel.Id,
 		"name":           channel.Name,
 		"changed_fields": changedFields,
-	}
-	if baseURLFromPluginDefault {
-		updateAudit["base_url_source"] = "plugin_default"
 	}
 	recordManageAudit(c, "channel.update", updateAudit)
 	if err := model.AnnotateChannelCreators([]*model.Channel{&channel.Channel}); err != nil {

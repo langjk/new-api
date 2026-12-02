@@ -37,7 +37,6 @@ import { useState } from 'react'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 
 import { api } from '@/lib/api'
-import { createAppQueryClient } from '@/lib/query-client'
 import { ROLE } from '@/lib/roles'
 import { useAuthStore } from '@/stores/auth-store'
 
@@ -262,73 +261,97 @@ test('changing built-in providers updates server-provided URL placeholders witho
 })
 
 test.each([
+  { type: 1, label: /^Base URL$/, savedUrl: 'https://saved.example/path/' },
   {
-    type: 43,
-    label: /^Base URL$/,
-    url: 'https://deepseek.server.example',
-    savedUrl: '',
+    type: 3,
+    label: /AZURE_OPENAI_ENDPOINT/,
+    savedUrl: 'https://azure.example',
   },
   {
-    type: 22,
-    label: /^Private Deployment URL$/,
-    url: 'https://fastgpt.server.example/api/openapi',
-    savedUrl: '',
+    type: 8,
+    label: /Full Base URL/,
+    savedUrl: 'https://custom.example/{model}',
   },
-  {
-    type: 45,
-    label: /^API Base URL/,
-    url: 'https://volcengine.server.example',
-    savedUrl: 'https://custom.example',
-  },
+  { type: 22, label: /Private Deployment URL/, savedUrl: '' },
+  { type: 36, label: /API Base URL/, savedUrl: 'https://suno.example' },
+  { type: 43, label: /^Base URL$/, savedUrl: '' },
+  { type: 45, label: /API Base URL/, savedUrl: 'doubao-coding-plan' },
   {
     type: CHANNEL_TYPE_VLLM,
     label: /^Base URL/,
-    url: 'vLLM server address, without /v1',
     savedUrl: 'http://localhost:8000',
   },
   {
     type: CHANNEL_TYPE_SGLANG,
     label: /^Base URL/,
-    url: 'SGLang server address, without /v1',
     savedUrl: 'http://localhost:30000',
   },
+  { type: 61, label: /^Base URL/, savedUrl: 'https://a.example' },
 ])(
-  'editing type $type keeps the URL placeholder out of the saved address',
-  async ({ type, label, url, savedUrl }) => {
+  'editing type $type locks its exact saved Base URL even for root and still saves other fields',
+  async ({ type, label, savedUrl }) => {
     editingChannel.type = type
+    editingChannel.base_url = savedUrl
+    if (type === 3) editingChannel.other = '2025-04-01-preview'
+    if (type === 61) editingChannel.setting = '{"task_plugin_key":"video-a"}'
     const put = vi
       .spyOn(api, 'put')
       .mockResolvedValue({ data: { success: true } })
     const user = userEvent.setup()
     render(<ConfigurationHarness currentRow={editingChannel} />)
     await screen.findByDisplayValue('Existing channel')
-    if (type === 45) {
-      const addressLabel = screen.getByText('API Base URL')
-      for (let click = 0; click < 10; click++) {
-        fireEvent.click(addressLabel)
-      }
-    }
     const address = screen.getByRole('textbox', { name: label })
-    await waitFor(() => expect(address).toHaveAttribute('placeholder', url))
-    expect(address).toHaveValue('https://saved.example')
-    await user.clear(address)
-    expect(address).toHaveValue('')
-    if (savedUrl) await user.type(address, savedUrl)
+    expect(address).toHaveAttribute('readonly')
+    expect(address).toHaveValue(savedUrl)
+    await user.type(address, 'https://changed.example')
+    expect(address).toHaveValue(savedUrl)
+    expect(
+      screen.getByText('Base URL cannot be changed after channel creation')
+    ).toBeVisible()
+    expect(
+      screen.queryByRole('button', { name: 'Use default' })
+    ).not.toBeInTheDocument()
+    const name = screen.getByRole('textbox', { name: /^Name/ })
+    await user.clear(name)
+    await user.type(name, 'Renamed channel')
     await user.click(screen.getByRole('button', { name: 'Update Channel' }))
     await waitFor(() => expect(put).toHaveBeenCalled())
-    expect(put.mock.calls[0]?.[1]).toMatchObject({ id: 42, base_url: savedUrl })
+    expect(put.mock.calls[0]?.[1]).toMatchObject({
+      id: 42,
+      name: 'Renamed channel',
+    })
+    expect(put.mock.calls[0]?.[1]).not.toHaveProperty('base_url')
   }
 )
 
-test('an unavailable default URL endpoint keeps the fallback placeholder and allows saving a custom address', async () => {
-  const onInternalServerError = vi.fn()
-  client = createAppQueryClient(onInternalServerError)
+test('changing an existing plugin keeps its saved address and hides the default address action', async () => {
+  editingChannel.type = 61
+  editingChannel.base_url = 'https://a.example'
+  editingChannel.setting = '{"task_plugin_key":"video-a"}'
+  const put = vi
+    .spyOn(api, 'put')
+    .mockResolvedValue({ data: { success: true } })
+  const user = userEvent.setup()
+  render(<ConfigurationHarness currentRow={editingChannel} />)
+  await screen.findByDisplayValue('Existing channel')
+  await user.click(screen.getByRole('button', { name: 'Change provider' }))
+  await user.click(await screen.findByRole('option', { name: /Video B/ }))
+  const address = screen.getByRole('textbox', { name: /^Base URL/ })
+  expect(address).toHaveValue('https://a.example')
+  expect(address).toHaveAttribute('readonly')
+  expect(
+    screen.queryByRole('button', { name: 'Use default' })
+  ).not.toBeInTheDocument()
+  await user.click(screen.getByRole('button', { name: 'Update Channel' }))
+  await waitFor(() => expect(put).toHaveBeenCalled())
+  expect(put.mock.calls[0]?.[1]).not.toHaveProperty('base_url')
+})
+
+test('an unavailable default URL endpoint leaves the saved address locked and allows other edits', async () => {
   const originalGet = vi.mocked(api.get).getMockImplementation()
   vi.mocked(api.get).mockImplementation(async (url, config) => {
     if (url === '/api/channel/default_base_urls') {
-      throw Object.assign(new Error('Endpoint unavailable'), {
-        response: { status: 500 },
-      })
+      throw new Error('Endpoint unavailable')
     }
     return originalGet?.(url, config)
   })
@@ -339,18 +362,11 @@ test('an unavailable default URL endpoint keeps the fallback placeholder and all
   render(<ConfigurationHarness currentRow={editingChannel} />)
   await screen.findByDisplayValue('Existing channel')
   const address = screen.getByRole('textbox', { name: 'Base URL' })
-  expect(address).toHaveAttribute('placeholder', 'Leave empty to use default')
+  expect(address).toHaveAttribute('readonly')
   expect(address).toHaveValue('https://saved.example')
-  await user.clear(address)
-  await user.type(address, 'https://custom.example')
   await user.click(screen.getByRole('button', { name: 'Update Channel' }))
   await waitFor(() => expect(put).toHaveBeenCalled())
-  expect(put.mock.calls[0]?.[1]).toMatchObject({
-    id: 42,
-    base_url: 'https://custom.example',
-  })
-  expect(api.get).toHaveBeenCalledWith('/api/channel/default_base_urls')
-  expect(onInternalServerError).not.toHaveBeenCalled()
+  expect(put.mock.calls[0]?.[1]).not.toHaveProperty('base_url')
 })
 
 test('model mapping help opens on click, stays open after pointer exit, and closes without dismissing the channel', async () => {
@@ -806,7 +822,6 @@ test.each(['create', 'edit'])(
           '/api/channel/',
           expect.objectContaining({
             type: 1,
-            base_url: 'https://saved.example',
             models: 'custom-model,sora-2',
             model_mapping: '{"custom-model":"upstream-model"}',
           }),
@@ -814,6 +829,7 @@ test.each(['create', 'edit'])(
         )
       )
       const payload = put.mock.calls[0]?.[1] as { setting: string }
+      expect(payload).not.toHaveProperty('base_url')
       expect(JSON.parse(payload.setting)).not.toHaveProperty('task_plugin_key')
     }
   }
