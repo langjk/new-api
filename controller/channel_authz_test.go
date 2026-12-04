@@ -11,6 +11,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/service/authz"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -97,59 +98,77 @@ func TestChannelHasSensitiveChanges(t *testing.T) {
 	})
 }
 
-func TestClearChannelReadOnlyFields(t *testing.T) {
-	channel := PatchChannel{Channel: model.Channel{
-		CreatedTime:        11,
-		TestTime:           22,
-		ResponseTime:       33,
-		Balance:            44.5,
-		BalanceUpdatedTime: 55,
-		UsedQuota:          66,
-		Models:             "gpt-4o",
-		Group:              "default",
-	}}
-
-	clearChannelReadOnlyFields(&channel, map[string]any{
-		"created_time":         channel.CreatedTime,
-		"test_time":            channel.TestTime,
-		"response_time":        channel.ResponseTime,
-		"balance":              channel.Balance,
-		"balance_updated_time": channel.BalanceUpdatedTime,
-		"used_quota":           channel.UsedQuota,
-		"models":               channel.Models,
-		"group":                channel.Group,
-	})
-
-	assert.Zero(t, channel.CreatedTime)
-	assert.Zero(t, channel.TestTime)
-	assert.Zero(t, channel.ResponseTime)
-	assert.Zero(t, channel.Balance)
-	assert.Zero(t, channel.BalanceUpdatedTime)
-	assert.Zero(t, channel.UsedQuota)
-	assert.Equal(t, "gpt-4o", channel.Models)
-	assert.Equal(t, "default", channel.Group)
+func TestUpdateChannelPreservesReadOnlyFieldsRegardlessOfJSONSpelling(t *testing.T) {
+	setupTaskPluginBindChannelTest(t)
+	require.NoError(t, authz.SetUserPermissions(2, authz.PermissionsMap{authz.ResourceChannel: {authz.ActionSensitiveWrite: true}}))
+	for _, role := range []int{common.RoleAdminUser, common.RoleRootUser} {
+		for _, spelling := range []string{"lowercase", "uppercase", "mixed duplicate"} {
+			t.Run(fmt.Sprintf("%d/%s", role, spelling), func(t *testing.T) {
+				channel := model.Channel{
+					Type: 1, Name: "before", Key: "private-test-key", CreatorId: 2,
+					CreatedTime: 11, TestTime: 22, ResponseTime: 33, Balance: 44.5,
+					BalanceUpdatedTime: 55, UsedQuota: 66, Models: "gpt-4o", Group: "default",
+					DispatchInfo: `[{"ds":"saved","st":"ok","rid":7}]`, AzureMeta: common.GetPointer(`{"region":"saved"}`),
+				}
+				require.NoError(t, model.DB.Create(&channel).Error)
+				fields := map[string]any{
+					"creator_id": 999, "created_time": 901, "test_time": 902, "response_time": 903,
+					"balance": 904.5, "balance_updated_time": 905, "used_quota": 906,
+					"dispatch_info": "forged-dispatch", "azure_meta": "forged-azure", "creator_username": "forged-owner",
+					"balance_detail": map[string]any{"error": "forged-detail"}, "key_duplicate": true, "key_duplicate_ids": []int{999},
+				}
+				if spelling == "uppercase" {
+					upper := make(map[string]any, len(fields))
+					for name, value := range fields {
+						upper[strings.ToUpper(name)] = value
+					}
+					fields = upper
+				}
+				rawFields, err := common.Marshal(fields)
+				require.NoError(t, err)
+				body := fmt.Sprintf(`{"id":%d,"name":"after","models":"gpt-4o,gpt-4.1",%s`, channel.Id, rawFields[1:])
+				if spelling == "mixed duplicate" {
+					body = strings.TrimSuffix(body, "}") + `,"CREATOR_ID":1000,"Dispatch_Info":"forged-again","BALANCE":1000}`
+				}
+				response := putUpdateChannel(t, 2, role, body)
+				require.Contains(t, response.Body.String(), `"success":true`)
+				stored, err := model.GetChannelById(channel.Id, true)
+				require.NoError(t, err)
+				assert.Equal(t, channel.CreatorId, stored.CreatorId)
+				assert.Equal(t, channel.CreatedTime, stored.CreatedTime)
+				assert.Equal(t, channel.TestTime, stored.TestTime)
+				assert.Equal(t, channel.ResponseTime, stored.ResponseTime)
+				assert.Equal(t, channel.Balance, stored.Balance)
+				assert.Equal(t, channel.BalanceUpdatedTime, stored.BalanceUpdatedTime)
+				assert.Equal(t, channel.UsedQuota, stored.UsedQuota)
+				assert.Equal(t, channel.DispatchInfo, stored.DispatchInfo)
+				assert.Equal(t, channel.AzureMeta, stored.AzureMeta)
+				assert.Equal(t, channel.Key, stored.Key)
+				assert.Equal(t, "after", stored.Name)
+				assert.Equal(t, "gpt-4o,gpt-4.1", stored.Models)
+				assert.NotContains(t, response.Body.String(), "forged-")
+			})
+		}
+	}
 }
 
 func TestUpdateChannelRejectsStatusField(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	recorder := httptest.NewRecorder()
-	ctx, _ := gin.CreateTestContext(recorder)
-	ctx.Request = httptest.NewRequest(
-		http.MethodPut,
-		"/api/channel/",
-		bytes.NewBufferString(`{"id":1,"status":2}`),
-	)
-	ctx.Request.Header.Set("Content-Type", "application/json")
-
-	UpdateChannel(ctx)
-
-	require.Equal(t, http.StatusOK, recorder.Code)
-	var response struct {
-		Success bool   `json:"success"`
-		Message string `json:"message"`
+	for _, fields := range []string{`"status":2`, `"STATUS":2`, `"Status":null`, `"status":0,"STATUS":2`} {
+		recorder := httptest.NewRecorder()
+		ctx, _ := gin.CreateTestContext(recorder)
+		ctx.Request = httptest.NewRequest(http.MethodPut, "/api/channel/", bytes.NewBufferString(`{"id":1,`+fields+`}`))
+		ctx.Request.Header.Set("Content-Type", "application/json")
+		UpdateChannel(ctx)
+		require.Equal(t, http.StatusOK, recorder.Code)
+		var response struct {
+			Success bool   `json:"success"`
+			Message string `json:"message"`
+		}
+		require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &response))
+		assert.False(t, response.Success)
+		assert.Equal(t, "Invalid parameters", response.Message)
 	}
-	require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &response))
-	assert.False(t, response.Success)
 }
 
 func TestChannelStatusValidation(t *testing.T) {
@@ -275,6 +294,7 @@ func TestChannelDispatchNamesVisibleOnlyToRoot(t *testing.T) {
 	tag := "dispatch-privacy"
 	channel := model.Channel{Name: "own-dispatch", Key: "private-key", CreatorId: 2, DispatchInfo: dispatchInfo, Tag: &tag}
 	foreign := model.Channel{Name: "foreign-dispatch", Key: "foreign-key", CreatorId: 3, DispatchInfo: dispatchInfo, Tag: &tag}
+	channel.OtherInfo = `{"balance_detail":{"amount":42.75,"currency":"USD","error":"credential-fragment","keys":{"0":{"error":"mang-private-name credential-fragment"}}},"status_time":123}`
 	require.NoError(t, db.Create(&channel).Error)
 	require.NoError(t, db.Create(&foreign).Error)
 	for _, role := range []int{common.RoleCommonUser, common.RoleAdminUser, common.RoleRootUser} {
@@ -302,12 +322,16 @@ func TestChannelDispatchNamesVisibleOnlyToRoot(t *testing.T) {
 				assert.Contains(t, body, "noahgrape")
 				assert.Contains(t, body, "305366")
 				assert.Contains(t, body, "12.5")
+				assert.Contains(t, body, "42.75")
 				if role < common.RoleRootUser {
+					assert.NotContains(t, body, "credential-fragment")
+					assert.Contains(t, body, "Failed to query balance")
 					assert.NotContains(t, body, "mang-private-name")
 					assert.NotContains(t, body, "future_name")
 					assert.NotContains(t, body, "foreign-dispatch")
 				} else {
 					assert.Contains(t, body, "mang-private-name")
+					assert.Contains(t, body, "credential-fragment")
 				}
 			})
 		}
@@ -315,12 +339,46 @@ func TestChannelDispatchNamesVisibleOnlyToRoot(t *testing.T) {
 	var saved model.Channel
 	require.NoError(t, db.First(&saved, channel.Id).Error)
 	assert.Equal(t, dispatchInfo, saved.DispatchInfo, "response redaction must not change stored worker data")
+	assert.Equal(t, channel.OtherInfo, saved.OtherInfo, "response redaction must not change stored balance diagnostics")
 	require.NoError(t, db.AutoMigrate(&model.Log{}, &model.AuditLog{}))
 	updated := putUpdateChannel(t, 2, common.RoleAdminUser, fmt.Sprintf(`{"id":%d,"name":"own-dispatch-edited"}`, channel.Id))
 	require.Contains(t, updated.Body.String(), `"success":true`)
 	assert.NotContains(t, updated.Body.String(), "mang-private-name")
+	assert.NotContains(t, updated.Body.String(), "credential-fragment")
 	require.NoError(t, db.First(&saved, channel.Id).Error)
 	assert.Equal(t, dispatchInfo, saved.DispatchInfo, "editing must preserve worker data")
+	assert.Equal(t, channel.OtherInfo, saved.OtherInfo, "editing must preserve balance diagnostics")
+}
+
+func TestChannelBalanceDiagnosticsRedactedWithoutDispatchInfo(t *testing.T) {
+	for _, role := range []int{common.RoleAdminUser, common.RoleRootUser} {
+		t.Run(fmt.Sprint(role), func(t *testing.T) {
+			ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+			ctx.Set("role", role)
+			channel := model.Channel{OtherInfo: `{"balance_detail":{"amount":42.75,"currency":"USD","error":"credential-fragment","keys":{"0":{"amount":42.75,"currency":"USD"},"1":{"error":"mang-private-name","keys":{"0":{"error":"credential-fragment"}}}}},"status_time":123}`}
+			originalInfo := channel.OtherInfo
+			channel.BalanceDetail = channel.GetBalanceDetail()
+			originalDetail := channel.BalanceDetail
+			redactChannelDispatchInfo(ctx, &channel)
+			body, err := common.Marshal(channel)
+			require.NoError(t, err)
+			if role < common.RoleRootUser {
+				assert.NotContains(t, string(body), "credential-fragment")
+				assert.NotContains(t, string(body), "mang-private-name")
+				assert.Equal(t, "Failed to query balance", channel.BalanceDetail.Error)
+				assert.Equal(t, "Failed to query balance", channel.BalanceDetail.Keys["1"].Keys["0"].Error)
+				assert.Equal(t, "Failed to query balance", channel.GetBalanceDetail().Keys["1"].Error)
+			} else {
+				assert.Equal(t, originalInfo, channel.OtherInfo)
+				assert.Equal(t, "credential-fragment", channel.BalanceDetail.Error)
+			}
+			assert.Equal(t, originalDetail.BalanceResult, channel.BalanceDetail.BalanceResult)
+			assert.Equal(t, originalDetail.Keys["0"], channel.BalanceDetail.Keys["0"])
+			assert.Equal(t, float64(123), channel.GetOtherInfo()["status_time"])
+			assert.Equal(t, "credential-fragment", originalDetail.Error)
+			assert.Equal(t, "mang-private-name", originalDetail.Keys["1"].Error, "response copying must preserve cached diagnostics")
+		})
+	}
 }
 
 func TestChannelDispatchRedactionRejectsUnstructuredIdentityData(t *testing.T) {

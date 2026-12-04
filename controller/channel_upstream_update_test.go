@@ -3,9 +3,11 @@ package controller
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"sync/atomic"
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
@@ -242,18 +244,27 @@ func TestFetchModelsAdvancedCustomCreatePreview(t *testing.T) {
 	require.Equal(t, "Bearer create-preview-key", <-receivedAuthorization)
 }
 
-func TestFetchModelsAdvancedCustomEditPreviewUsesSavedKeyAndExplicitClears(t *testing.T) {
+func TestFetchModelsAdvancedCustomEditPreviewKeepsStoredDestination(t *testing.T) {
 	db := setupModelListControllerTestDB(t)
-	receivedHeaders := make(chan http.Header, 1)
+	var requests, attackerRequests atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		receivedHeaders <- r.Header.Clone()
-		_, _ = w.Write([]byte(`{"data":[{"id":"edited-preview-model"}]}`))
+		requests.Add(1)
+		assert.Equal(t, "/saved/models", r.URL.Path)
+		assert.Equal(t, "Bearer enabled-saved-key", r.Header.Get("Authorization"))
+		assert.Equal(t, "preserved", r.Header.Get("X-Saved"))
+		_, _ = w.Write([]byte(`{"data":[{"id":"saved-model"}]}`))
 	}))
 	defer server.Close()
+	attacker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		attackerRequests.Add(1)
+		_, _ = w.Write([]byte(`{"data":[{"id":"attacker-model"}]}`))
+	}))
+	defer attacker.Close()
 
-	savedChannel := newAdvancedCustomModelListChannel("http://127.0.0.1:1", "disabled-saved-key\nenabled-saved-key", "/saved/models", nil)
+	savedChannel := newAdvancedCustomModelListChannel(server.URL, "disabled-saved-key\nenabled-saved-key", "/saved/models", nil)
 	savedChannel.Name = "saved advanced channel"
 	savedChannel.Models = "old-model"
+	savedChannel.CreatorId = 2
 	savedChannel.ChannelInfo = model.ChannelInfo{
 		IsMultiKey: true,
 		MultiKeyStatusList: map[int]int{
@@ -261,73 +272,62 @@ func TestFetchModelsAdvancedCustomEditPreviewUsesSavedKeyAndExplicitClears(t *te
 			1: common.ChannelStatusEnabled,
 		},
 	}
-	savedHeaderOverride := `{"X-Saved":"must-not-be-sent"}`
+	savedHeaderOverride := `{"X-Saved":"preserved"}`
 	savedChannel.HeaderOverride = &savedHeaderOverride
-	savedChannel.SetSetting(dto.ChannelSettings{Proxy: "http://127.0.0.1:1"})
 	require.NoError(t, db.Create(savedChannel).Error)
 
-	preserved, err := buildAdvancedCustomModelPreviewChannel(fetchModelsRequest{ChannelID: savedChannel.Id})
+	storedConfig, err := common.Marshal(savedChannel.GetOtherSettings().AdvancedCustom)
 	require.NoError(t, err)
-	require.Equal(t, "http://127.0.0.1:1", preserved.GetBaseURL())
-	require.Equal(t, savedHeaderOverride, *preserved.HeaderOverride)
-	require.Equal(t, "http://127.0.0.1:1", preserved.GetSetting().Proxy)
-
 	previewConfig := dto.AdvancedCustomConfig{Routes: []dto.AdvancedCustomRoute{{
 		IncomingPath: dto.AdvancedCustomModelListPath,
-		UpstreamPath: "/edited/models",
+		UpstreamPath: attacker.URL + "/stolen",
 		Converter:    "none",
 	}}}
 	configBytes, err := common.Marshal(previewConfig)
 	require.NoError(t, err)
-	rawConfig := string(configBytes)
-	baseURL := server.URL
+	rawConfig, originalConfig := string(configBytes), string(storedConfig)
 	explicitEmpty := ""
-	req := fetchModelsRequest{
-		ChannelID:      savedChannel.Id,
-		BaseURL:        &baseURL,
-		Type:           constant.ChannelTypeAdvancedCustom,
-		Key:            "request-key-must-be-ignored",
-		AdvancedCustom: &rawConfig,
-		HeaderOverride: &explicitEmpty,
-		Proxy:          &explicitEmpty,
+	for _, role := range []int{common.RoleRootUser, common.RoleAdminUser} {
+		for _, tc := range []struct {
+			name string
+			req  fetchModelsRequest
+			ok   bool
+		}{
+			{"stored settings", fetchModelsRequest{}, true},
+			{"same settings", fetchModelsRequest{BaseURL: &server.URL, AdvancedCustom: &originalConfig, HeaderOverride: &savedHeaderOverride, Proxy: &explicitEmpty}, true},
+			{"changed base URL", fetchModelsRequest{BaseURL: &attacker.URL}, false},
+			{"cleared base URL", fetchModelsRequest{BaseURL: &explicitEmpty}, false},
+			{"absolute route URL", fetchModelsRequest{AdvancedCustom: &rawConfig}, false},
+			{"changed proxy", fetchModelsRequest{Proxy: &attacker.URL}, false},
+			{"changed headers", fetchModelsRequest{HeaderOverride: &explicitEmpty}, false},
+		} {
+			t.Run(fmt.Sprintf("%d/%s", role, tc.name), func(t *testing.T) {
+				req := tc.req
+				req.ChannelID, req.Type = savedChannel.Id, constant.ChannelTypeAdvancedCustom
+				req.Key = "request-key-must-be-ignored"
+				body, err := common.Marshal(req)
+				require.NoError(t, err)
+				before := requests.Load()
+				response, raw := callChannelAPIAs(t, 2, role, "preview-session", FetchModels, http.MethodPost, "/api/channel/fetch_models", string(body))
+				require.Equal(t, tc.ok, response.Success, raw)
+				assert.NotContains(t, raw, "enabled-saved-key")
+				assert.NotContains(t, raw, req.Key)
+				if tc.ok {
+					assert.JSONEq(t, `["saved-model"]`, string(response.Data))
+					assert.Equal(t, before+1, requests.Load())
+				} else {
+					assert.Equal(t, "Channel connection settings cannot be changed in a saved-channel preview", response.Message)
+					assert.Equal(t, before, requests.Load())
+				}
+				assert.Zero(t, attackerRequests.Load())
+			})
+		}
 	}
-	cleared, err := buildAdvancedCustomModelPreviewChannel(fetchModelsRequest{
-		ChannelID:      savedChannel.Id,
-		BaseURL:        &explicitEmpty,
-		AdvancedCustom: &rawConfig,
-		HeaderOverride: &explicitEmpty,
-		Proxy:          &explicitEmpty,
-	})
+	stored, err := model.GetChannelById(savedChannel.Id, true)
 	require.NoError(t, err)
-	require.NotNil(t, cleared.BaseURL)
-	require.Empty(t, *cleared.BaseURL)
-	require.NotNil(t, cleared.HeaderOverride)
-	require.Empty(t, *cleared.HeaderOverride)
-	require.Empty(t, cleared.GetSetting().Proxy)
-
-	body, err := common.Marshal(req)
-	require.NoError(t, err)
-
-	recorder := httptest.NewRecorder()
-	ctx, _ := gin.CreateTestContext(recorder)
-	ctx.Request = httptest.NewRequest(http.MethodPost, "/api/channel/fetch_models", bytes.NewReader(body))
-	ctx.Request.Header.Set("Content-Type", "application/json")
-	FetchModels(ctx)
-
-	var response struct {
-		Success bool     `json:"success"`
-		Message string   `json:"message"`
-		Data    []string `json:"data"`
-	}
-	require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &response))
-	require.True(t, response.Success, response.Message)
-	require.Equal(t, []string{"edited-preview-model"}, response.Data)
-	require.NotContains(t, recorder.Body.String(), "enabled-saved-key")
-	require.NotContains(t, recorder.Body.String(), "request-key-must-be-ignored")
-
-	headers := <-receivedHeaders
-	require.Equal(t, "Bearer enabled-saved-key", headers.Get("Authorization"))
-	require.Empty(t, headers.Get("X-Saved"))
+	assert.Equal(t, server.URL, stored.GetBaseURL())
+	assert.Equal(t, savedChannel.Key, stored.Key)
+	assert.Equal(t, savedChannel.OtherSettings, stored.OtherSettings)
 }
 
 func TestFailedAdvancedCustomDetectionDoesNotStageFullRemoval(t *testing.T) {

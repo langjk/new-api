@@ -140,7 +140,8 @@ func TestChannelBaseURLImmutableDatabase(t *testing.T) {
 		require.NoError(t, channel.Insert())
 		t.Cleanup(func() { require.NoError(t, channel.Delete()) })
 		for _, operation := range []func() error{
-			channel.Update, channel.Save,
+			channel.Update,
+			func() error { return db.Save(&channel).Error },
 			func() error {
 				return db.Model(&channel).Updates(map[string]any{"base_url": "https://changed.example", "name": "after"}).Error
 			},

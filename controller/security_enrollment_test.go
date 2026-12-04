@@ -1467,6 +1467,9 @@ func TestSecurityEnrollmentDatabaseErrorsAreNotReturned(t *testing.T) {
 		{"oauth state", "POST", "/api/oauth/state", `{"provider":"enrollment-oauth","intent":"verify","scope":"2fa.setup"}`, "users", false, GenerateOAuthCode},
 		{"channel key", "POST", "/api/channel/1/key", "", "channels", false, func(c *gin.Context) {
 			c.Params = gin.Params{{Key: "id", Value: "1"}}
+			// Channel key lookup is root-only; exercise its database failure
+			// after that authorization gate, not the earlier access denial.
+			c.Set("role", common.RoleRootUser)
 			GetChannelKey(c)
 		}},
 	} {
@@ -1786,6 +1789,7 @@ func TestSecurityEnrollmentMissingTargetsAreBusinessErrors(t *testing.T) {
 	} {
 		response := securityEnrollmentRequest("POST", target.path, "", "", identity, func(c *gin.Context) {
 			c.Params = gin.Params{{Key: "id", Value: "999"}}
+			c.Set("role", common.RoleRootUser)
 			target.handler(c)
 		})
 		assert.Equal(t, http.StatusOK, response.Code)
@@ -1797,6 +1801,7 @@ func TestSecurityEnrollmentMissingTargetsAreBusinessErrors(t *testing.T) {
 		for _, id := range []string{"invalid", "0", "-1"} {
 			invalid := securityEnrollmentRequest("POST", target.path, "", "", identity, func(c *gin.Context) {
 				c.Params = gin.Params{{Key: "id", Value: id}}
+				c.Set("role", common.RoleRootUser)
 				target.handler(c)
 			})
 			assert.Equal(t, http.StatusOK, invalid.Code)
@@ -1809,6 +1814,7 @@ func TestSecurityEnrollmentMissingTargetsAreBusinessErrors(t *testing.T) {
 		}))
 		failed := securityEnrollmentRequest("POST", target.path, "", "", identity, func(c *gin.Context) {
 			c.Params = gin.Params{{Key: "id", Value: "999"}}
+			c.Set("role", common.RoleRootUser)
 			target.handler(c)
 		})
 		require.NoError(t, model.DB.Callback().Query().Remove("target_query_failure"))

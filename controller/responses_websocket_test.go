@@ -1012,7 +1012,7 @@ func TestResponsesHTTPHealthCountsFinalResult(t *testing.T) {
 			common.RetryTimes = 1
 			t.Cleanup(func() { common.RetryTimes = oldRetries })
 			var attempts atomic.Int64
-			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			fixture.httpUpstream = func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
 				if attempts.Add(1) == 1 {
 					w.WriteHeader(tc.firstStatus)
@@ -1020,9 +1020,7 @@ func TestResponsesHTTPHealthCountsFinalResult(t *testing.T) {
 					return
 				}
 				_, _ = fmt.Fprint(w, `{"id":"completed","status":"completed","usage":{"input_tokens":1000,"output_tokens":1,"total_tokens":1001}}`)
-			}))
-			t.Cleanup(upstream.Close)
-			require.NoError(t, model.DB.Model(&model.Channel{}).Where("name = ?", "responses-ws-upstream").Update("base_url", upstream.URL).Error)
+			}
 			request, err := http.NewRequest(http.MethodPost, fixture.gatewayURL+"/v1/responses", strings.NewReader(`{"model":"ws-billing","input":"hello"}`))
 			require.NoError(t, err)
 			request.Header.Set("Authorization", "Bearer sk-"+fixture.token.Key)

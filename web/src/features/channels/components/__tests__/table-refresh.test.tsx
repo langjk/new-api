@@ -187,8 +187,8 @@ it('sends a target site ID alongside existing search filters and clears it', asy
     expect(
       get.mock.calls
         .filter(([url]) => url === '/api/channel/search')
-        .at(-1)?.[1]?.params.target_id
-    ).toBe('')
+        .at(-1)?.[1]?.params
+    ).toMatchObject({ target_id: '' })
   )
 })
 

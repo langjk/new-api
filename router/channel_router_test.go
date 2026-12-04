@@ -6,7 +6,10 @@ import (
 	"reflect"
 	"testing"
 
+	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/controller"
+	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/service/authz"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
@@ -41,6 +44,66 @@ func TestChannelDeleteRoutesUseSensitiveWritePermission(t *testing.T) {
 	assertChannelRoutePermission(t, http.MethodPut, "/", authz.ChannelWrite, controller.UpdateChannel)
 	assertChannelRoutePermission(t, http.MethodPut, "/tag", authz.ChannelWrite, controller.EditTagChannels)
 	assertChannelRoutePermission(t, http.MethodPost, "/batch/tag", authz.ChannelWrite, controller.BatchSetChannelTag)
+}
+
+func TestPluginLoginRoutesUseExpectedPermissions(t *testing.T) {
+	assertChannelRoutePermission(t, http.MethodPost, "/:id/plugin_login", authz.ChannelSensitiveWrite, controller.StartPluginLogin)
+	assertChannelRoutePermission(t, http.MethodPost, "/:id/plugin_login/continue", authz.ChannelSensitiveWrite, controller.ContinuePluginLogin)
+	assertChannelRoutePermission(t, http.MethodPost, "/plugin_login/callback", authz.ChannelSensitiveWrite, controller.CompletePluginLoginCallback)
+	assertChannelRoutePermission(t, http.MethodGet, "/:id/plugin_credentials", authz.ChannelRead, controller.GetPluginCredentials)
+}
+
+func TestNewPluginRoutesRequireExplicitCredentialsAndBalanceTaskIsRootOnly(t *testing.T) {
+	setupRelayRouterTestDB(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.UserAccessToken{}, &model.AuditLog{}, &model.SystemTask{}))
+	require.NoError(t, model.DB.Create(&model.SystemTask{TaskID: "balance-private", Type: model.SystemTaskTypeChannelBalance,
+		Status: model.SystemTaskStatusFailed, Error: "private balance error"}).Error)
+	engine := gin.New()
+	SetApiRouter(engine)
+	for _, tc := range []struct {
+		name string
+		role int
+		want int
+	}{{"admin", common.RoleAdminUser, http.StatusForbidden}, {"root", common.RoleRootUser, http.StatusOK}} {
+		t.Run(tc.name, func(t *testing.T) {
+			user := model.User{Username: tc.name, AffCode: tc.name, Role: tc.role, Group: "default", Status: common.UserStatusEnabled}
+			require.NoError(t, model.DB.Create(&user).Error)
+			suffix, err := common.GenerateRandomCharsKey(43)
+			require.NoError(t, err)
+			raw := model.AccessTokenPrefix + suffix
+			token := model.UserAccessToken{Name: tc.name, TokenHash: model.AccessTokenFingerprint(raw), TokenHint: model.AccessTokenHint(raw)}
+			require.NoError(t, token.SetScopes([]string{"channel:operate", "channel:read", "channel:sensitive_write"}))
+			require.NoError(t, model.CreateUserAccessToken(user.Id, &token, service.AccessTokenMaxPerUser))
+			for _, route := range []struct{ method, path string }{
+				{http.MethodPost, "/api/channel/42/plugin_login"},
+				{http.MethodPost, "/api/channel/42/plugin_login/continue"},
+				{http.MethodPost, "/api/channel/plugin_login/callback"},
+				{http.MethodGet, "/api/channel/42/plugin_credentials"},
+				{http.MethodGet, "/api/channel/update_balance/task/balance-private"},
+			} {
+				for _, cookie := range []bool{false, true} {
+					req := httptest.NewRequest(route.method, route.path, nil)
+					if cookie {
+						req.AddCookie(&http.Cookie{Name: "access_token", Value: raw})
+					}
+					recorder := httptest.NewRecorder()
+					engine.ServeHTTP(recorder, req)
+					assert.Equal(t, http.StatusUnauthorized, recorder.Code, route.path)
+					assert.NotContains(t, recorder.Body.String(), "private balance error")
+				}
+			}
+			req := httptest.NewRequest(http.MethodGet, "/api/channel/update_balance/task/balance-private", nil)
+			req.Header.Set("Authorization", "Bearer "+raw)
+			recorder := httptest.NewRecorder()
+			engine.ServeHTTP(recorder, req)
+			assert.Equal(t, tc.want, recorder.Code)
+			if tc.role == common.RoleRootUser {
+				assert.Contains(t, recorder.Body.String(), "private balance error")
+			} else {
+				assert.NotContains(t, recorder.Body.String(), "private balance error")
+			}
+		})
+	}
 }
 
 func TestChannelStatusRoutesRegisterWithoutConflict(t *testing.T) {

@@ -140,6 +140,7 @@ var channelReadOnlyFields = map[string]struct{}{
 	"balance":              {},
 	"balance_updated_time": {},
 	"used_quota":           {},
+	"balance_detail":       {},
 	"dispatch_info":        {}, // written by the external dispatcher, never by client
 	"azure_meta":           {}, // written by manual channel tests, never by client
 	"creator_id":           {}, // set at creation time, immutable
@@ -148,45 +149,59 @@ var channelReadOnlyFields = map[string]struct{}{
 	"key_duplicate_ids":    {}, // visible matching IDs, computed for responses
 }
 
-func clearChannelReadOnlyFields(channel *PatchChannel, requestData map[string]any) {
+func clearChannelReadOnlyFields(channel *PatchChannel) {
+	// The JSON decoder accepts case-insensitive and repeated field names.
+	// Clear decoded values unconditionally so no spelling of a server-owned
+	// field can reach the general update. GORM omits these zero values.
 	channel.CreatorUsername = ""
 	channel.KeyDuplicate = false
 	channel.KeyDuplicateIDs = nil
-	if _, ok := requestData["created_time"]; ok {
-		channel.CreatedTime = 0
+	channel.CreatedTime = 0
+	channel.TestTime = 0
+	channel.ResponseTime = 0
+	channel.Balance = 0
+	channel.BalanceUpdatedTime = 0
+	channel.UsedQuota = 0
+	channel.BalanceDetail = nil
+	channel.DispatchInfo = ""
+	channel.AzureMeta = nil
+	channel.CreatorId = 0
+}
+
+// redactChannelBalanceDetail keeps balances and failure states without exposing
+// provider diagnostics, which may contain downstream identities or credentials.
+// Copy the response so redaction cannot change cached or persisted detail.
+func redactChannelBalanceDetail(c *gin.Context, detail *model.ChannelBalanceDetail) *model.ChannelBalanceDetail {
+	if detail == nil || c.GetInt("role") >= common.RoleRootUser {
+		return detail
 	}
-	if _, ok := requestData["test_time"]; ok {
-		channel.TestTime = 0
+	redacted := *detail
+	if redacted.Error != "" {
+		redacted.Error = "Failed to query balance"
 	}
-	if _, ok := requestData["response_time"]; ok {
-		channel.ResponseTime = 0
+	if detail.Keys != nil {
+		redacted.Keys = make(map[string]model.ChannelBalanceDetail, len(detail.Keys))
+		for key, value := range detail.Keys {
+			redacted.Keys[key] = *redactChannelBalanceDetail(c, &value)
+		}
 	}
-	if _, ok := requestData["balance"]; ok {
-		channel.Balance = 0
-	}
-	if _, ok := requestData["balance_updated_time"]; ok {
-		channel.BalanceUpdatedTime = 0
-	}
-	if _, ok := requestData["used_quota"]; ok {
-		channel.UsedQuota = 0
-	}
-	// dispatch_info, azure_meta and creator_id are server-managed; silently drop any client attempt to set them.
-	if _, ok := requestData["dispatch_info"]; ok {
-		channel.DispatchInfo = ""
-	}
-	if _, ok := requestData["azure_meta"]; ok {
-		channel.AzureMeta = nil
-	}
-	if _, ok := requestData["creator_id"]; ok {
-		channel.CreatorId = 0
-	}
+	return &redacted
 }
 
 // redactChannelDispatchInfo exposes only structured operational information to
 // non-root callers. Names, free-form diagnostics and future fields may contain
 // downstream channel identities, so they are deliberately not part of this DTO.
 func redactChannelDispatchInfo(c *gin.Context, channel *model.Channel) {
-	if channel == nil || c.GetInt("role") >= common.RoleRootUser || channel.DispatchInfo == "" {
+	if channel == nil || c.GetInt("role") >= common.RoleRootUser {
+		return
+	}
+	channel.BalanceDetail = redactChannelBalanceDetail(c, channel.BalanceDetail)
+	infoMap := channel.GetOtherInfo()
+	if _, ok := infoMap["balance_detail"]; ok {
+		infoMap["balance_detail"] = redactChannelBalanceDetail(c, channel.GetBalanceDetail())
+		channel.SetOtherInfo(infoMap)
+	}
+	if channel.DispatchInfo == "" {
 		return
 	}
 	info := strings.TrimSpace(channel.DispatchInfo)

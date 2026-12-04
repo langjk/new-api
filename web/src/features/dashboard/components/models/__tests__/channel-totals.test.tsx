@@ -292,7 +292,10 @@ test('time filter applies a seven-day query and all time removes the query', asy
   )
   await screen.findByRole('table', { name: 'Consumption by user' })
   const calls = vi.mocked(api.get).mock.calls
-  const params = calls.at(-1)?.[1]?.params
+  const params = calls.at(-1)?.[1]?.params as {
+    start_timestamp: number
+    end_timestamp: number
+  }
   expect(params.end_timestamp - params.start_timestamp).toBe(7 * 86400)
   await user.click(screen.getByRole('button', { name: 'All time' }))
   expect(screen.getByRole('button', { name: 'All time' })).toHaveAttribute(
