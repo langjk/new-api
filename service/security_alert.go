@@ -2,13 +2,17 @@ package service
 
 import (
 	"bytes"
+	"crypto/hmac"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -698,8 +702,122 @@ func securityRoleLabel(role int) string {
 	}
 }
 
+func isFeishuBotWebhookURL(rawURL string) bool {
+	parsed, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return false
+	}
+	return strings.Contains(parsed.Path, "/open-apis/bot/v2/hook/")
+}
+
+// generateFeishuBotSignature implements the official Feishu / Lark custom bot
+// HMAC-SHA256 signature: key = "<timestamp>\n<secret>", empty message, Base64.
+func generateFeishuBotSignature(secret string, timestamp int64) string {
+	stringToSign := fmt.Sprintf("%d\n%s", timestamp, secret)
+	mac := hmac.New(sha256.New, []byte(stringToSign))
+	return base64.StdEncoding.EncodeToString(mac.Sum(nil))
+}
+
+func feishuCardHeaderTemplate(severity string) string {
+	switch strings.ToLower(strings.TrimSpace(severity)) {
+	case SecuritySeverityCritical, SecuritySeverityHigh:
+		return "red"
+	case SecuritySeverityMedium:
+		return "orange"
+	default:
+		return "blue"
+	}
+}
+
+func marshalSecurityWebhookPayload(webhookURL, secret string, payload SecurityAlertWebhookPayload) ([]byte, bool, error) {
+	if !isFeishuBotWebhookURL(webhookURL) {
+		data, err := common.Marshal(payload)
+		return data, false, err
+	}
+
+	ts := payload.Timestamp
+	if ts <= 0 {
+		ts = time.Now().Unix()
+	}
+
+	footerParts := []string{
+		fmt.Sprintf("Time: %s", time.Unix(ts, 0).UTC().Format(time.RFC3339)),
+	}
+	if payload.Event.Node != "" {
+		footerParts = append(footerParts, "Node: "+payload.Event.Node)
+	}
+	if payload.Event.EventID != "" {
+		footerParts = append(footerParts, "Event ID: "+payload.Event.EventID)
+	}
+
+	body := map[string]any{
+		"msg_type": "interactive",
+		"card": map[string]any{
+			"config": map[string]any{
+				"wide_screen_mode": true,
+			},
+			"header": map[string]any{
+				"template": feishuCardHeaderTemplate(payload.Event.Severity),
+				"title": map[string]any{
+					"tag":     "plain_text",
+					"content": payload.Title,
+				},
+			},
+			"elements": []any{
+				map[string]any{
+					"tag":     "markdown",
+					"content": payload.Content,
+				},
+				map[string]any{
+					"tag": "note",
+					"elements": []any{
+						map[string]any{
+							"tag":     "plain_text",
+							"content": strings.Join(footerParts, " | "),
+						},
+					},
+				},
+			},
+		},
+	}
+	if secret != "" {
+		body["timestamp"] = strconv.FormatInt(ts, 10)
+		body["sign"] = generateFeishuBotSignature(secret, ts)
+	}
+
+	data, err := common.Marshal(body)
+	return data, true, err
+}
+
+func validateFeishuBotResponse(body io.Reader) error {
+	raw, err := io.ReadAll(io.LimitReader(body, 4096))
+	if err != nil {
+		return fmt.Errorf("failed to read feishu bot response: %w", err)
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return nil
+	}
+	var resp struct {
+		Code          *int   `json:"code"`
+		Msg           string `json:"msg"`
+		StatusCode    *int   `json:"StatusCode"`
+		StatusMessage string `json:"StatusMessage"`
+	}
+	if err := common.Unmarshal(trimmed, &resp); err != nil {
+		return nil
+	}
+	if resp.Code != nil && *resp.Code != 0 {
+		return fmt.Errorf("feishu bot rejected alert (code=%d): %s", *resp.Code, resp.Msg)
+	}
+	if resp.StatusCode != nil && *resp.StatusCode != 0 {
+		return fmt.Errorf("feishu bot rejected alert (status_code=%d): %s", *resp.StatusCode, resp.StatusMessage)
+	}
+	return nil
+}
+
 func sendProtectedSecurityWebhook(webhookURL, secret string, payload SecurityAlertWebhookPayload) error {
-	payloadBytes, err := common.Marshal(payload)
+	payloadBytes, isFeishu, err := marshalSecurityWebhookPayload(webhookURL, secret, payload)
 	if err != nil {
 		return fmt.Errorf("failed to marshal security alert payload: %w", err)
 	}
@@ -713,7 +831,7 @@ func sendProtectedSecurityWebhook(webhookURL, secret string, payload SecurityAle
 			},
 			Body: payloadBytes,
 		}
-		if secret != "" {
+		if secret != "" && !isFeishu {
 			workerReq.Headers["X-Webhook-Signature"] = generateSignature(secret, payloadBytes)
 			workerReq.Headers["Authorization"] = "Bearer " + secret
 		}
@@ -724,6 +842,9 @@ func sendProtectedSecurityWebhook(webhookURL, secret string, payload SecurityAle
 		defer resp.Body.Close()
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 			return fmt.Errorf("security alert webhook failed with status code: %d", resp.StatusCode)
+		}
+		if isFeishu {
+			return validateFeishuBotResponse(resp.Body)
 		}
 		return nil
 	}
@@ -736,7 +857,7 @@ func sendProtectedSecurityWebhook(webhookURL, secret string, payload SecurityAle
 		return fmt.Errorf("failed to create security alert webhook request: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
-	if secret != "" {
+	if secret != "" && !isFeishu {
 		req.Header.Set("X-Webhook-Signature", generateSignature(secret, payloadBytes))
 	}
 	resp, err := GetSSRFProtectedHTTPClient().Do(req)
@@ -747,6 +868,9 @@ func sendProtectedSecurityWebhook(webhookURL, secret string, payload SecurityAle
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return fmt.Errorf("security alert webhook failed with status code: %d", resp.StatusCode)
 	}
+	if isFeishu {
+		return validateFeishuBotResponse(resp.Body)
+	}
 	return nil
 }
 
@@ -754,7 +878,7 @@ func sendProtectedSecurityWebhook(webhookURL, secret string, payload SecurityAle
 // webhook URL without blocking private/VPC SIEM addresses. Redirects are
 // disabled to prevent accidental credential/payload redirection.
 func sendEnvSecurityWebhook(webhookURL, secret string, payload SecurityAlertWebhookPayload) error {
-	payloadBytes, err := common.Marshal(payload)
+	payloadBytes, isFeishu, err := marshalSecurityWebhookPayload(webhookURL, secret, payload)
 	if err != nil {
 		return fmt.Errorf("failed to marshal env security alert payload: %w", err)
 	}
@@ -763,7 +887,7 @@ func sendEnvSecurityWebhook(webhookURL, secret string, payload SecurityAlertWebh
 		return fmt.Errorf("failed to create env security alert request: %w", err)
 	}
 	req.Header.Set("Content-Type", "application/json")
-	if secret != "" {
+	if secret != "" && !isFeishu {
 		req.Header.Set("X-Webhook-Signature", generateSignature(secret, payloadBytes))
 	}
 	client := &http.Client{
@@ -779,6 +903,9 @@ func sendEnvSecurityWebhook(webhookURL, secret string, payload SecurityAlertWebh
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return fmt.Errorf("env security alert webhook failed with status code: %d", resp.StatusCode)
+	}
+	if isFeishu {
+		return validateFeishuBotResponse(resp.Body)
 	}
 	return nil
 }

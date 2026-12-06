@@ -3,7 +3,9 @@ package service
 import (
 	"crypto/hmac"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -337,4 +339,91 @@ func TestValidateSecurityAlertOption(t *testing.T) {
 	require.Error(t, system_setting.ValidateSecurityAlertOption(system_setting.SecurityAlertFailureWindowKey, "2000"))
 	require.Error(t, system_setting.ValidateSecurityAlertOption(system_setting.SecurityAlertQuotaThresholdKey, "-1"))
 	require.NoError(t, system_setting.ValidateSecurityAlertOption(system_setting.SecurityAlertQuotaThresholdKey, "0"))
+}
+
+func TestFeishuBotSecurityWebhookCardSigningAndResponseValidation(t *testing.T) {
+	assert.True(t, isFeishuBotWebhookURL("https://open.feishu.cn/open-apis/bot/v2/hook/abc-123"))
+	assert.True(t, isFeishuBotWebhookURL("https://open.larksuite.com/open-apis/bot/v2/hook/xyz-789"))
+	assert.True(t, isFeishuBotWebhookURL("https://feishu.internal.example.com/open-apis/bot/v2/hook/private-1"))
+	assert.False(t, isFeishuBotWebhookURL("https://hooks.example.com/security"))
+
+	var mu sync.Mutex
+	var gotBody []byte
+	var gotSigHeader string
+	var gotAuthHeader string
+	responseJSON := `{"code":0,"msg":"success","data":{}}`
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		require.NoError(t, err)
+		mu.Lock()
+		gotBody = body
+		gotSigHeader = r.Header.Get("X-Webhook-Signature")
+		gotAuthHeader = r.Header.Get("Authorization")
+		resp := responseJSON
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(resp))
+	}))
+	defer server.Close()
+
+	feishuURL := server.URL + "/open-apis/bot/v2/hook/test-bot-token"
+	secret := "feishu-bot-secret"
+	ts := int64(1700001234)
+	payload := SecurityAlertWebhookPayload{
+		Type:      "security_alert",
+		Title:     "[New API] Security Alert (CRITICAL): channel.key_view",
+		Content:   "Sensitive operation detected.\nAction: channel.key_view",
+		Timestamp: ts,
+		Event: SecurityAlertEvent{
+			EventID:  "evt-feishu-1",
+			Node:     "node-1",
+			Severity: SecuritySeverityCritical,
+			Action:   "channel.key_view",
+		},
+	}
+
+	require.NoError(t, sendEnvSecurityWebhook(feishuURL, secret, payload))
+
+	mu.Lock()
+	bodyCopy := append([]byte(nil), gotBody...)
+	sigHeader := gotSigHeader
+	authHeader := gotAuthHeader
+	mu.Unlock()
+
+	assert.Empty(t, sigHeader, "Feishu webhook must sign in body, not X-Webhook-Signature header")
+	assert.Empty(t, authHeader, "Feishu webhook must not leak signing secret in Authorization header")
+
+	var decoded map[string]any
+	require.NoError(t, common.Unmarshal(bodyCopy, &decoded))
+	assert.Equal(t, "interactive", decoded["msg_type"])
+	assert.Equal(t, "1700001234", decoded["timestamp"])
+
+	// Verify official Feishu signature: base64(HMAC-SHA256(key="<ts>\n<secret>", msg=""))
+	mac := hmac.New(sha256.New, []byte(fmt.Sprintf("%d\n%s", ts, secret)))
+	expectedSign := base64.StdEncoding.EncodeToString(mac.Sum(nil))
+	assert.Equal(t, expectedSign, decoded["sign"])
+
+	card, ok := decoded["card"].(map[string]any)
+	require.True(t, ok)
+	header, ok := card["header"].(map[string]any)
+	require.True(t, ok)
+	assert.Equal(t, "red", header["template"])
+
+	// Feishu HTTP 200 with non-zero code must return an error.
+	mu.Lock()
+	responseJSON = `{"code":19021,"msg":"sign match fail"}`
+	mu.Unlock()
+	err := sendEnvSecurityWebhook(feishuURL, secret, payload)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "code=19021")
+
+	// Feishu HTTP 200 with legacy StatusCode != 0 must also return an error.
+	mu.Lock()
+	responseJSON = `{"StatusCode":19024,"StatusMessage":"Key Words Not Found"}`
+	mu.Unlock()
+	err = sendEnvSecurityWebhook(feishuURL, secret, payload)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "status_code=19024")
 }
