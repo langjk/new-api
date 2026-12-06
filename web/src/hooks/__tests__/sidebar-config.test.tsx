@@ -320,3 +320,49 @@ describe('model pricing badge', () => {
     expect(badgedEntries()).toHaveLength(0)
   })
 })
+
+describe('dashboard sidebar entry', () => {
+  async function dashboardEntryFor(role: number) {
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    })
+    client.setQueryData(['status'], { SidebarModulesAdmin: '' })
+    useAuthStore.getState().auth.setUser({ id: 1, username: 'alice', role })
+    let found: { url?: unknown; activeUrls?: unknown[] } | undefined
+    function Probe() {
+      const { navGroups } = useSidebarView()
+      found = navGroups
+        .flatMap((group) => group.items)
+        .find((item) => item.title === 'Dashboard')
+      return null
+    }
+    const router = createRouter({
+      routeTree: createRootRoute({ component: Probe }),
+      history: createMemoryHistory({ initialEntries: ['/dashboard/overview'] }),
+    })
+    await router.load()
+    render(
+      <QueryClientProvider client={client}>
+        <RouterProvider router={router} />
+      </QueryClientProvider>
+    )
+    return found
+  }
+
+  it('hides Dashboard from regular users', async () => {
+    expect(await dashboardEntryFor(ROLE.USER)).toBeUndefined()
+  })
+
+  it('routes admins directly to the consumption totals dashboard', async () => {
+    const entry = await dashboardEntryFor(ROLE.ADMIN)
+    expect(entry).toMatchObject({ url: '/dashboard/totals' })
+  })
+
+  it('keeps the full analytics dashboard route for super admins', async () => {
+    const entry = await dashboardEntryFor(ROLE.SUPER_ADMIN)
+    expect(entry).toMatchObject({
+      url: '/dashboard/models',
+      activeUrls: ['/dashboard/totals', '/dashboard/flow', '/dashboard/users'],
+    })
+  })
+})

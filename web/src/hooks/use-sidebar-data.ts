@@ -42,6 +42,7 @@ import { useTranslation } from 'react-i18next'
 
 import type { SidebarBadges, SidebarData } from '@/components/layout/types'
 import { ROLE } from '@/lib/roles'
+import { useAuthStore } from '@/stores/auth-store'
 
 /**
  * Root navigation groups for the application sidebar.
@@ -51,6 +52,8 @@ import { ROLE } from '@/lib/roles'
  */
 export function useSidebarData(badges: SidebarBadges = {}): SidebarData {
   const { t } = useTranslation()
+  const userRole = useAuthStore((s) => s.auth.user?.role)
+  const isSuperAdmin = Boolean(userRole && userRole >= ROLE.SUPER_ADMIN)
 
   return {
     navGroups: [
@@ -83,9 +86,12 @@ export function useSidebarData(badges: SidebarBadges = {}): SidebarData {
           },
           {
             title: t('Dashboard'),
-            url: '/dashboard/models',
-            activeUrls: ['/dashboard/totals'],
+            url: isSuperAdmin ? '/dashboard/models' : '/dashboard/totals',
+            activeUrls: isSuperAdmin
+              ? ['/dashboard/totals', '/dashboard/flow', '/dashboard/users']
+              : undefined,
             icon: LayoutDashboard,
+            requiredRole: ROLE.ADMIN,
           },
           {
             title: t('API Keys'),
