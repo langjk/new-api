@@ -28,7 +28,10 @@ import { applyAuthBundle, isAuthBundle } from '@/lib/api'
 import { AuthOperationError } from '@/lib/secure-verification'
 import { useAuthStore, type AuthBundle } from '@/stores/auth-store'
 
-import { isLoginChallenge } from '../secure-verification/api'
+import {
+  isForcePasswordChangeChallenge,
+  isLoginChallenge,
+} from '../secure-verification/api'
 
 /**
  * Hook for handling authentication redirects and user data management
@@ -84,6 +87,21 @@ export function useAuthRedirect() {
       if (isAuthBundle(result)) {
         await handleLoginSuccess(result, redirectTo)
         return true
+      }
+      if (isForcePasswordChangeChallenge(result)) {
+        if (result.expires_at * 1000 <= Date.now()) {
+          throw new AuthOperationError(
+            'Login flow expired. Please sign in again.'
+          )
+        }
+        useAuthStore.getState().auth.setPendingPasswordChange({
+          challenge: result,
+          redirectTo:
+            sanitizeAuthRedirect(redirectTo, window.location.origin) ??
+            undefined,
+        })
+        await navigate({ to: '/change-password', replace: true })
+        return false
       }
       if (!isLoginChallenge(result)) {
         throw new AuthOperationError('Login failed')

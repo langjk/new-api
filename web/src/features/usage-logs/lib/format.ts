@@ -473,6 +473,7 @@ const AUDIT_TEMPLATES: Record<string, string> = {
   'user.2fa_backup_codes': 'Regenerated two-factor backup codes',
   'user.security_verify': 'Completed security verification',
   'user.password_change': 'Account password change',
+  'user.force_password_change': 'Completed mandatory password change',
   'user.binding_start': 'Account binding request',
   'user.binding_bind': 'Account binding',
   'user.binding_unbind': 'Account unlinking',
@@ -576,7 +577,8 @@ const AUDIT_TEMPLATES: Record<string, string> = {
   'authz.denied': 'Denied unauthorized access to {{method}} {{route}}',
   'user.password_reset': 'Account password reset',
   'user.session_revoke': 'Revoked a login session',
-  'user.sessions_revoke_others': 'Revoked {{revoked_count}} other login sessions',
+  'user.sessions_revoke_others':
+    'Revoked {{revoked_count}} other login sessions',
   'payment.webhook_invalid':
     'Rejected invalid {{provider}} payment webhook signature',
   'security_alert.test': 'Triggered security alert delivery test',

@@ -2,6 +2,7 @@ package controller
 
 import (
 	"encoding/json"
+	"net/http"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -31,7 +32,7 @@ func VerifyLogin(c *gin.Context) {
 		writeSecurityOperationError(c, service.ErrProofMethod)
 		return
 	}
-	bundle, migration, err := service.VerifyLoginCode(request.FlowToken, request.Code, c.ClientIP(), c.Request.UserAgent())
+	result, err := service.VerifyLoginCode(request.FlowToken, request.Code, c.ClientIP(), c.Request.UserAgent())
 	if err != nil {
 		writeSecurityOperationError(c, err)
 		recordSecurityFailureAudit(c, 0, 0, "", model.AuditCategoryLogin, "login.failed", c.Writer.Status(), map[string]any{
@@ -40,7 +41,12 @@ func VerifyLogin(c *gin.Context) {
 		})
 		return
 	}
-	completeVerifiedLoginResponse(c, bundle, service.VerificationMethodTwoFA, migration)
+	if result.PasswordChangeChallenge != nil {
+		setAuthNoStore(c)
+		common.ApiSuccess(c, result.PasswordChangeChallenge)
+		return
+	}
+	completeVerifiedLoginResponse(c, result.Bundle, service.VerificationMethodTwoFA, result.Migration)
 }
 
 func LoginPasskeyBegin(c *gin.Context) {
@@ -146,12 +152,90 @@ func LoginPasskeyFinish(c *gin.Context) {
 		writeSecurityOperationError(c, err)
 		return
 	}
-	bundle, migration, err := service.CompleteLoginVerification(request.FlowToken, verification, service.VerificationMethodPasskey, c.ClientIP(), c.Request.UserAgent())
+	result, err := service.CompleteLoginVerification(request.FlowToken, verification, service.VerificationMethodPasskey, c.ClientIP(), c.Request.UserAgent())
 	if err != nil {
 		writeSecurityOperationError(c, err)
 		return
 	}
-	completeVerifiedLoginResponse(c, bundle, service.VerificationMethodPasskey, migration)
+	if result.PasswordChangeChallenge != nil {
+		setAuthNoStore(c)
+		common.ApiSuccess(c, result.PasswordChangeChallenge)
+		return
+	}
+	completeVerifiedLoginResponse(c, result.Bundle, service.VerificationMethodPasskey, result.Migration)
+}
+
+func CompleteForcePasswordChange(c *gin.Context) {
+	var request struct {
+		FlowToken            string `json:"flow_token"`
+		NewPassword          string `json:"new_password"`
+		NewPasswordEncrypted string `json:"new_password_encrypted"`
+		EncryptionKeyID      string `json:"encryption_key_id"`
+	}
+	if common.DecodeJson(c.Request.Body, &request) != nil || request.FlowToken == "" {
+		common.ApiErrorT(c, "Invalid parameters")
+		return
+	}
+	newPassword := request.NewPassword
+	if common.PasswordLoginEncryptionEnabled {
+		if request.NewPasswordEncrypted == "" || request.EncryptionKeyID == "" {
+			common.ApiErrorT(c, "Invalid parameters")
+			return
+		}
+		var err error
+		newPassword, err = common.DecryptPassword(request.NewPasswordEncrypted, request.EncryptionKeyID)
+		if err != nil {
+			recordSecurityFailureAudit(c, 0, 0, "", model.AuditCategorySecurity, "user.force_password_change", http.StatusOK, map[string]any{
+				"failure_reason": "decrypt_failed",
+			})
+			common.ApiErrorT(c, "Invalid parameters")
+			return
+		}
+	}
+	if newPassword == "" {
+		common.ApiErrorT(c, "Invalid parameters")
+		return
+	}
+	result, err := service.CompleteForcePasswordChange(request.FlowToken, newPassword, c.ClientIP(), c.Request.UserAgent())
+	if err != nil {
+		writeSecurityOperationError(c, err)
+		recordSecurityFailureAudit(c, 0, 0, "", model.AuditCategorySecurity, "user.force_password_change", c.Writer.Status(), map[string]any{
+			"failure_reason": "rejected",
+		})
+		return
+	}
+	identity, err := service.ParseAccessToken(result.Bundle.AccessToken)
+	if err != nil {
+		writeAuthSessionError(c, err)
+		return
+	}
+	user, err := model.GetSelfUserById(identity.UserID)
+	if err != nil {
+		writeAuthSessionError(c, err)
+		return
+	}
+	notificationFailed := service.NotifyAccountSecurityChange(service.AccountMailLanguage(c, user.Id), user.Email, i18n.MsgSecurityEventPasswordUpdated) != nil
+	auditParams := map[string]any{
+		"login_method":         result.Bundle.Session.LoginMethod,
+		"notification_warning": notificationFailed,
+	}
+	if result.VerificationMethod != "" {
+		auditParams["verification_method"] = result.VerificationMethod
+	}
+	model.RecordAuditLog(c, model.AuditLog{
+		UserId:    user.Id,
+		Username:  user.Username,
+		ActorRole: user.Role,
+		Category:  model.AuditCategorySecurity,
+		Action:    "user.force_password_change",
+		Content:   auditContentEN("user.force_password_change", auditParams),
+		Status:    http.StatusOK,
+		Success:   true,
+		Other: model.AuditOther{
+			Op: &model.AuditOperation{Action: "user.force_password_change", Params: auditParams},
+		},
+	})
+	completeVerifiedLoginResponse(c, result.Bundle, result.VerificationMethod, result.Migration)
 }
 
 func completeVerifiedLoginResponse(c *gin.Context, bundle *service.AuthBundle, method string, migration *service.LegacyGitHubMigration) {
@@ -165,7 +249,9 @@ func completeVerifiedLoginResponse(c *gin.Context, bundle *service.AuthBundle, m
 		writeAuthSessionError(c, err)
 		return
 	}
-	c.Set("login_verification_method", method)
+	if method != "" {
+		c.Set("login_verification_method", method)
+	}
 	if migration != nil {
 		// The legacy GitHub binding was rewritten together with this session.
 		notificationFailed := service.NotifyAccountSecurityChange(service.AccountMailLanguage(c, user.Id), user.Email, i18n.MsgSecurityEventLoginLinked, map[string]any{"Provider": "GitHub"}) != nil

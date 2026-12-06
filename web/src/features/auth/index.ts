@@ -23,6 +23,7 @@ For commercial licensing, please contact support@quantumnous.com
 export {
   login,
   login2fa,
+  completeForcePasswordChange,
   logout,
   register,
   sendPasswordResetEmail,
@@ -43,6 +44,7 @@ export type {
   LoginResponse,
   Login2FAResponse,
   TwoFAPayload,
+  ForcePasswordChangePayload,
   RegisterPayload,
   PasswordResetPayload,
   EmailVerificationPayload,
@@ -115,3 +117,4 @@ export { SignIn } from './sign-in'
 export { SignUp } from './sign-up'
 export { ForgotPassword } from './forgot-password'
 export { Otp } from './otp'
+export { ForcePasswordChange } from './force-password-change'

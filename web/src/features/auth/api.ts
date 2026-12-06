@@ -34,12 +34,13 @@ import { getAffiliateCode } from './lib/storage'
 import type { TelegramAuthorization } from './lib/telegram-login'
 import type { VerificationOperation } from './secure-verification/types'
 import type {
+  ApiResponse,
+  ForcePasswordChangePayload,
+  Login2FAResponse,
   LoginPayload,
   LoginResponse,
-  Login2FAResponse,
-  TwoFAPayload,
   RegisterPayload,
-  ApiResponse,
+  TwoFAPayload,
 } from './types'
 
 // ============================================================================
@@ -92,6 +93,47 @@ export async function login2fa(payload: TwoFAPayload) {
     skipAuthRefresh: true,
   })
   return res.data
+}
+
+// Complete forced password change before session issuance
+export async function completeForcePasswordChange(
+  payload: ForcePasswordChangePayload
+): Promise<Login2FAResponse> {
+  try {
+    let passwordFields:
+      | { new_password: string }
+      | { new_password_encrypted: string; encryption_key_id: string }
+    if (payload.passwordEncryptionEnabled) {
+      const encrypted = await encryptPassword(payload.new_password)
+      passwordFields = {
+        new_password_encrypted: encrypted.password_encrypted,
+        encryption_key_id: encrypted.encryption_key_id,
+      }
+    } else {
+      passwordFields = { new_password: payload.new_password }
+    }
+    const res = await api.post<Login2FAResponse>(
+      '/api/user/login/change-password',
+      {
+        flow_token: payload.flow_token,
+        ...passwordFields,
+      },
+      {
+        skipAuthRefresh: true,
+        skipBusinessError: true,
+        skipErrorHandler: true,
+      }
+    )
+    if (payload.passwordEncryptionEnabled && !res.data?.success) {
+      clearPasswordEncryptionCache()
+    }
+    return res.data
+  } catch (error: unknown) {
+    if (payload.passwordEncryptionEnabled) {
+      clearPasswordEncryptionCache()
+    }
+    throw error
+  }
 }
 
 interface LogoutRuntime {

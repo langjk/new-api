@@ -47,17 +47,20 @@ function ruleMet(password: string, ruleId: string) {
   )?.met
 }
 
-describe('password length requirement', () => {
+describe('password strong requirement', () => {
   test.each([
-    ['7 ASCII characters', 'a'.repeat(7), false],
-    ['8 ASCII characters', 'a'.repeat(8), true],
-    ['128 ASCII characters', 'a'.repeat(128), true],
-    ['129 ASCII characters', 'a'.repeat(129), false],
-    ['7 emoji', '🔒'.repeat(7), false],
-    ['8 emoji', '🔒'.repeat(8), true],
-    ['128 emoji', '🔒'.repeat(128), true],
-    ['129 emoji', '🔒'.repeat(129), false],
-    ['128 CJK characters', '界'.repeat(128), true],
+    ['14 mixed characters', 'Abcdef1!234567', false],
+    ['15 single-kind characters', 'moonlightharbor', false],
+    ['15 two-kind characters', 'Moonlightharbor', true],
+    ['20 lowercase passphrase', 'correct horse battery staple', true],
+    ['128 mixed ASCII characters', 'Aa1!'.repeat(32), true],
+    ['129 mixed ASCII characters', `${'Aa1!'.repeat(32)}x`, false],
+    ['14 emoji', '🔒🔑'.repeat(7), false],
+    ['20 alternating emoji', '🔒🔑'.repeat(10), true],
+    ['128 alternating emoji', '🔒🔑'.repeat(64), true],
+    ['129 alternating emoji', `${'🔒🔑'.repeat(64)}🔒`, false],
+    ['128 repeated emoji (guessable)', '🔒'.repeat(128), false],
+    ['128 alternating CJK characters', '世界'.repeat(64), true],
   ])(
     '%s: meter and submit validation agree on acceptance (%s)',
     (_name, password, accepted) => {
@@ -69,19 +72,24 @@ describe('password length requirement', () => {
   )
 
   test('counts an emoji as one character, not by UTF-16 units or bytes', () => {
-    const result = evaluatePasswordStrength('🔒'.repeat(128))
+    const result = evaluatePasswordStrength('🔒🔑'.repeat(64))
 
     expect(result.characterCount).toBe(128)
     expect(result.lengthState).toBe('valid')
+    expect(result.meetsRequirements).toBe(true)
   })
 
-  test.each(['alllowercase', 'ALLUPPERCASE', '12345678', 'password123'])(
-    'accepts %s even when composition hints are unmet',
-    (password) => {
-      expect(evaluatePasswordStrength(password).meetsRequirements).toBe(true)
-      expect(accountPasswordSchema.safeParse(password).success).toBe(true)
-    }
-  )
+  test.each([
+    'alllowercase',
+    'ALLUPPERCASE',
+    '12345678',
+    'password123',
+    'password12345678',
+    'moonlightharbor',
+  ])('rejects non-Strong password %s', (password) => {
+    expect(evaluatePasswordStrength(password).meetsRequirements).toBe(false)
+    expect(accountPasswordSchema.safeParse(password).success).toBe(false)
+  })
 })
 
 describe('password strength score', () => {
@@ -139,27 +147,27 @@ describe('password strength score', () => {
   })
 
   test.each([
-    ['a common password', 'password', true],
-    ['a common password with a digit suffix', 'password123', true],
-    ['a capitalised common password with a suffix', 'Password123!', true],
-    ['a keyboard word with a year', 'qwerty2024', true],
-    ['a short common password with a symbol', 'admin!', false],
-    ['one repeated character', 'aaaaaaaa', true],
-    ['16 repeated characters', 'aaaaaaaaaaaaaaaa', true],
-    ['an ascending digit run', '12345678', true],
-    ['a wrapping 16-digit run', '1234567890123456', true],
-    ['a descending digit run', '87654321', true],
-    ['an alphabet run', 'abcdefgh', true],
-    ['a keyboard row run', 'qwertyui', true],
+    ['a common password', 'password'],
+    ['a common password with a digit suffix', 'password123'],
+    ['a capitalised common password with a suffix', 'Password123!'],
+    ['a keyboard word with a year', 'qwerty2024'],
+    ['a short common password with a symbol', 'admin!'],
+    ['one repeated character', 'aaaaaaaa'],
+    ['16 repeated characters', 'aaaaaaaaaaaaaaaa'],
+    ['an ascending digit run', '12345678'],
+    ['a wrapping 16-digit run', '1234567890123456'],
+    ['a descending digit run', '87654321'],
+    ['an alphabet run', 'abcdefgh'],
+    ['a keyboard row run', 'qwertyui'],
   ])(
-    'rates %s (%s) as weak and easy to guess; accepted by length: %s',
-    (_name, password, accepted) => {
+    'rates %s (%s) as weak, easy to guess, and rejected',
+    (_name, password) => {
       const result = evaluatePasswordStrength(password)
 
       expect(result.guessable).toBe(true)
       expect(result.labelKey).toBe('Password strength weak')
-      expect(result.meetsRequirements).toBe(accepted)
-      expect(accountPasswordSchema.safeParse(password).success).toBe(accepted)
+      expect(result.meetsRequirements).toBe(false)
+      expect(accountPasswordSchema.safeParse(password).success).toBe(false)
     }
   )
 
@@ -208,13 +216,13 @@ describe('password strength feedback', () => {
     vi.useRealTimers()
   })
 
-  test('shows the 8–128 character requirement in the empty state without an error', () => {
+  test('shows the 15–128 character requirement in the empty state without an error', () => {
     render(<PasswordStrength value='' />)
 
     expect(
       screen.queryByText('Password requirements not met')
     ).not.toBeInTheDocument()
-    expect(screen.getAllByText('8–128 characters')).toHaveLength(2)
+    expect(screen.getAllByText('15–128 characters')).toHaveLength(2)
     expect(
       screen.getByRole('meter', { name: 'Password strength' })
     ).toHaveAttribute('aria-valuenow', '0')
@@ -223,14 +231,14 @@ describe('password strength feedback', () => {
   test('shows how many characters a short password still needs', () => {
     render(<PasswordStrength value='Ab1!' />)
 
-    expect(screen.getByText('Characters needed: 4')).toBeInTheDocument()
+    expect(screen.getByText('Characters needed: 11')).toBeInTheDocument()
     expect(
       screen.getByText('Password requirements not met')
     ).toBeInTheDocument()
   })
 
   test('shows how far a 129-character password is over the limit', () => {
-    render(<PasswordStrength value={'a'.repeat(129)} />)
+    render(<PasswordStrength value={`${'Aa1!'.repeat(32)}x`} />)
 
     expect(screen.getByText('Characters over limit: 1')).toBeInTheDocument()
     expect(
@@ -238,21 +246,21 @@ describe('password strength feedback', () => {
     ).toBeInTheDocument()
   })
 
-  test('marks a lowercase-only password as meeting the requirement and lists hints separately', () => {
+  test('marks a strong password as meeting the requirement and lists hints separately', () => {
     const rendered = render(
-      <PasswordStrength id='password-strength-help' value='alllowercase' />
+      <PasswordStrength id='password-strength-help' value='Moonlightharbor' />
     )
 
     const feedback = rendered.container.querySelector('#password-strength-help')
     expect(feedback).toHaveTextContent('Password requirements met')
     expect(feedback).toHaveTextContent('For a stronger password')
-    expect(feedback).toHaveTextContent('15 or more characters')
+    expect(feedback).toHaveTextContent('20 or more characters')
     expect(feedback).toHaveTextContent('Uppercase and lowercase letters')
   })
 
   test('announces strength once typing settles and keeps hints as suggestions', () => {
     vi.useFakeTimers()
-    render(<PasswordStrength value='alllowercase' />)
+    render(<PasswordStrength value='Moonlightharbor' />)
 
     act(() => {
       vi.advanceTimersByTime(700)

@@ -27,6 +27,7 @@ import (
 	"github.com/QuantumNous/new-api/oauth"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/service/authz"
 	"github.com/QuantumNous/new-api/setting/system_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/pquerna/otp/totp"
@@ -390,7 +391,7 @@ func TestSecurityAccountPasswordRequiresCurrentPassword(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			user, identity := setupSecurityEnrollmentTest(t)
 			proof := issueSecurityEnrollmentProof(t, identity, service.VerificationOperation{Scope: service.VerificationScopePasswordChange}, service.VerificationMethodPassword)
-			request, err := common.Marshal(map[string]string{"password": "password123", "original_password": test.original})
+			request, err := common.Marshal(map[string]string{"password": "Strong-Account-Pass-2026!", "original_password": test.original})
 			require.NoError(t, err)
 			response := securityEnrollmentRequest(http.MethodPut, "/api/user/self", string(request), proof, identity, UpdateSelf)
 			var result securityEnrollmentResponse
@@ -399,7 +400,7 @@ func TestSecurityAccountPasswordRequiresCurrentPassword(t *testing.T) {
 			stored, err := model.GetUserById(user.Id, true)
 			require.NoError(t, err)
 			if test.success {
-				assert.True(t, common.ValidatePasswordAndHash("password123", stored.Password))
+				assert.True(t, common.ValidatePasswordAndHash("Strong-Account-Pass-2026!", stored.Password))
 				assert.True(t, strings.HasPrefix(stored.Password, "$argon2id$"))
 			} else {
 				assert.Equal(t, "CURRENT_PASSWORD_INVALID", result.Code)
@@ -514,10 +515,18 @@ func TestSecurityAccountPasswordPolicyAndHashCompatibility(t *testing.T) {
 		name, password string
 		valid          bool
 	}{
-		{"common password accepted", "password123", true},
-		{"short", "seven77", false},
-		{"too long", strings.Repeat("界", 129), false},
-		{"long Unicode", strings.Repeat("界🔒 ", 40), true},
+		{"common password rejected", "password123", false},
+		{"long common password with suffix rejected", "Password12345678!", false},
+		{"short rejected", "seven77", false},
+		{"good tier 12 chars rejected", "Forest7!Lake", false},
+		{"15 single-variety rejected", "moonlightharbor", false},
+		{"repeated chars rejected", "aaaaaaaaaaaaaaaa", false},
+		{"straight digit run rejected", "1234567890123456", false},
+		{"too long rejected", strings.Repeat("界", 129), false},
+		{"15 chars two varieties accepted", "Moonlightharbor", true},
+		{"strong mixed password accepted", "xK9#q2345Lm!vT7pRz", true},
+		{"20+ char lowercase passphrase accepted", "correct horse battery staple", true},
+		{"long Unicode accepted", strings.Repeat("界🔒 ", 40), true},
 		{"whitespace preserved", "    phrase with whitespace    ", true},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -532,6 +541,10 @@ func TestSecurityAccountPasswordPolicyAndHashCompatibility(t *testing.T) {
 			assert.False(t, common.ValidatePasswordAndHash(test.password+"x", hash))
 		})
 	}
+	generated, err := common.GenerateStrongAccountPassword()
+	require.NoError(t, err)
+	assert.NoError(t, common.ValidateNewAccountPassword(generated))
+
 	legacy, err := common.Password2Hash("123456")
 	require.NoError(t, err)
 	assert.True(t, common.ValidatePasswordAndHash("123456", legacy), "login preserves historical passwords without applying new policy")
@@ -542,7 +555,7 @@ func TestSecurityAccountPasswordPolicyAndHashCompatibility(t *testing.T) {
 
 func TestSecurityAccountEncryptedLongPasswordLogin(t *testing.T) {
 	user, identity := setupSecurityEnrollmentTest(t)
-	password := strings.Repeat("🔒", 128)
+	password := strings.Repeat("🔒🔑", 64)
 	hash, err := common.HashAccountPassword(password)
 	require.NoError(t, err)
 	require.NoError(t, model.DB.Model(user).Update("password", hash).Error)
@@ -905,4 +918,303 @@ func TestSecurityAccountUnbindPreservesUsableLoginMethod(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestForcePasswordChangeOnRootCreateAndAdminReset(t *testing.T) {
+	postJSON := func(path string, handler gin.HandlerFunc, body string) *httptest.ResponseRecorder {
+		router := gin.New()
+		router.POST(path, handler)
+		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		recorder := httptest.NewRecorder()
+		router.ServeHTTP(recorder, req)
+		return recorder
+	}
+
+	t.Run("root created user must change password to strong tier on first login", func(t *testing.T) {
+		_, rootIdentity, _ := setupAdminUserTest(t)
+		require.NoError(t, model.DB.AutoMigrate(&model.CasbinRule{}, &model.SystemTask{}))
+		require.NoError(t, authz.Init(model.DB))
+		previousPasswordLogin := common.PasswordLoginEnabled
+		previousEncryption := common.PasswordLoginEncryptionEnabled
+		common.PasswordLoginEnabled = true
+		common.PasswordLoginEncryptionEnabled = false
+		t.Cleanup(func() {
+			common.PasswordLoginEnabled = previousPasswordLogin
+			common.PasswordLoginEncryptionEnabled = previousEncryption
+		})
+
+		// Weak initial password is rejected by CreateUser.
+		weakResp := adminUserRequest(http.MethodPost, "/api/user/", `{"username":"weak-created","password":"WeakPass123!","role":1}`, "", rootIdentity, common.RoleRootUser, nil, CreateUser)
+		var weakResult securityEnrollmentResponse
+		require.NoError(t, common.Unmarshal(weakResp.Body.Bytes(), &weakResult))
+		assert.False(t, weakResult.Success)
+
+		// Strong initial password succeeds and sets must_change_password = true.
+		initialPassword := "Initial-Strong-Pass-2026!"
+		createResp := adminUserRequest(http.MethodPost, "/api/user/", `{"username":"first-login-user","password":"`+initialPassword+`","role":1}`, "", rootIdentity, common.RoleRootUser, nil, CreateUser)
+		var createResult securityEnrollmentResponse
+		require.NoError(t, common.Unmarshal(createResp.Body.Bytes(), &createResult))
+		require.True(t, createResult.Success, createResp.Body.String())
+
+		var created model.User
+		require.NoError(t, model.DB.Where("username = ?", "first-login-user").First(&created).Error)
+		assert.True(t, created.MustChangePassword)
+
+		// First login returns a pre-session forced password change challenge with no cookie/token.
+		loginBody, err := common.Marshal(map[string]string{"username": "first-login-user", "password": initialPassword})
+		require.NoError(t, err)
+		loginResp := postJSON("/api/user/login", Login, string(loginBody))
+		assert.Empty(t, loginResp.Result().Cookies(), "no refresh cookie before password change completes")
+
+		var challengeEnvelope struct {
+			Success bool `json:"success"`
+			Data    struct {
+				RequirePasswordChange bool   `json:"require_password_change"`
+				FlowToken             string `json:"flow_token"`
+				ExpiresAt             int64  `json:"expires_at"`
+				AccessToken           string `json:"access_token"`
+			} `json:"data"`
+		}
+		require.NoError(t, common.Unmarshal(loginResp.Body.Bytes(), &challengeEnvelope))
+		require.True(t, challengeEnvelope.Success, loginResp.Body.String())
+		assert.True(t, challengeEnvelope.Data.RequirePasswordChange)
+		assert.NotEmpty(t, challengeEnvelope.Data.FlowToken)
+		assert.Empty(t, challengeEnvelope.Data.AccessToken)
+		assert.Greater(t, challengeEnvelope.Data.ExpiresAt, time.Now().Unix())
+
+		// Weak password is rejected without consuming the flow token.
+		weakChangeBody, err := common.Marshal(map[string]string{"flow_token": challengeEnvelope.Data.FlowToken, "new_password": "password12345678"})
+		require.NoError(t, err)
+		weakChangeResp := postJSON("/api/user/login/change-password", CompleteForcePasswordChange, string(weakChangeBody))
+		var weakChangeResult securityEnrollmentResponse
+		require.NoError(t, common.Unmarshal(weakChangeResp.Body.Bytes(), &weakChangeResult))
+		assert.False(t, weakChangeResult.Success)
+		assert.Equal(t, "PASSWORD_POLICY_REJECTED", weakChangeResult.Code)
+
+		// Reusing the current password is rejected without consuming the flow token.
+		sameChangeBody, err := common.Marshal(map[string]string{"flow_token": challengeEnvelope.Data.FlowToken, "new_password": initialPassword})
+		require.NoError(t, err)
+		sameChangeResp := postJSON("/api/user/login/change-password", CompleteForcePasswordChange, string(sameChangeBody))
+		var sameChangeResult securityEnrollmentResponse
+		require.NoError(t, common.Unmarshal(sameChangeResp.Body.Bytes(), &sameChangeResult))
+		assert.False(t, sameChangeResult.Success)
+		assert.Equal(t, "PASSWORD_POLICY_REJECTED", sameChangeResult.Code)
+
+		// Strong new password succeeds, clears flag, bumps auth_version, and issues session.
+		newPassword := "Updated-Strong-Pass-2026!"
+		strongChangeBody, err := common.Marshal(map[string]string{"flow_token": challengeEnvelope.Data.FlowToken, "new_password": newPassword})
+		require.NoError(t, err)
+		strongChangeResp := postJSON("/api/user/login/change-password", CompleteForcePasswordChange, string(strongChangeBody))
+		assert.NotEmpty(t, strongChangeResp.Result().Cookies(), "refresh cookie must be issued after password change")
+
+		var completedEnvelope struct {
+			Success bool `json:"success"`
+			Data    struct {
+				AccessToken string `json:"access_token"`
+				User        struct {
+					MustChangePassword bool `json:"must_change_password"`
+				} `json:"user"`
+			} `json:"data"`
+		}
+		require.NoError(t, common.Unmarshal(strongChangeResp.Body.Bytes(), &completedEnvelope))
+		require.True(t, completedEnvelope.Success, strongChangeResp.Body.String())
+		assert.NotEmpty(t, completedEnvelope.Data.AccessToken)
+		assert.False(t, completedEnvelope.Data.User.MustChangePassword)
+
+		stored, err := model.GetUserById(created.Id, true)
+		require.NoError(t, err)
+		assert.False(t, stored.MustChangePassword)
+		assert.Greater(t, stored.AuthVersion, created.AuthVersion)
+		assert.True(t, common.ValidatePasswordAndHash(newPassword, stored.Password))
+
+		// Replaying the consumed flow token fails.
+		replayResp := postJSON("/api/user/login/change-password", CompleteForcePasswordChange, string(strongChangeBody))
+		var replayResult securityEnrollmentResponse
+		require.NoError(t, common.Unmarshal(replayResp.Body.Bytes(), &replayResult))
+		assert.False(t, replayResult.Success)
+		assert.Equal(t, "AUTH_FLOW_INVALID", replayResult.Code)
+
+		// Subsequent login with the updated password issues a session directly.
+		nextLoginBody, err := common.Marshal(map[string]string{"username": "first-login-user", "password": newPassword})
+		require.NoError(t, err)
+		nextLoginResp := postJSON("/api/user/login", Login, string(nextLoginBody))
+		var nextLoginEnvelope struct {
+			Success bool `json:"success"`
+			Data    struct {
+				RequirePasswordChange bool   `json:"require_password_change"`
+				AccessToken           string `json:"access_token"`
+			} `json:"data"`
+		}
+		require.NoError(t, common.Unmarshal(nextLoginResp.Body.Bytes(), &nextLoginEnvelope))
+		require.True(t, nextLoginEnvelope.Success, nextLoginResp.Body.String())
+		assert.False(t, nextLoginEnvelope.Data.RequirePasswordChange)
+		assert.NotEmpty(t, nextLoginEnvelope.Data.AccessToken)
+	})
+
+	t.Run("root password reset revokes active sessions and triggers forced password change", func(t *testing.T) {
+		_, rootIdentity, target := setupAdminUserTest(t)
+		require.NoError(t, model.DB.AutoMigrate(&model.CasbinRule{}, &model.SystemTask{}))
+		require.NoError(t, authz.Init(model.DB))
+		previousPasswordLogin := common.PasswordLoginEnabled
+		previousEncryption := common.PasswordLoginEncryptionEnabled
+		common.PasswordLoginEnabled = true
+		common.PasswordLoginEncryptionEnabled = false
+		t.Cleanup(func() {
+			common.PasswordLoginEnabled = previousPasswordLogin
+			common.PasswordLoginEncryptionEnabled = previousEncryption
+		})
+
+		// Routine edit without password does not set must_change_password.
+		routineBody, err := common.Marshal(map[string]any{
+			"id": target.Id, "username": target.Username, "display_name": "Updated Name", "group": "default",
+		})
+		require.NoError(t, err)
+		routineResp := adminUserRequest(http.MethodPut, "/api/user/", string(routineBody), "", rootIdentity, common.RoleRootUser, nil, UpdateUser)
+		var routineResult securityEnrollmentResponse
+		require.NoError(t, common.Unmarshal(routineResp.Body.Bytes(), &routineResult))
+		require.True(t, routineResult.Success, routineResp.Body.String())
+
+		stored, err := model.GetUserById(target.Id, false)
+		require.NoError(t, err)
+		assert.False(t, stored.MustChangePassword)
+
+		// Active session before admin reset.
+		existingSession, err := service.CreateLoginSession(target.Id, "password", "127.0.0.1", "existing-browser")
+		require.NoError(t, err)
+
+		// Reset password with valid step-up proof sets must_change_password and revokes sessions.
+		proofContext, err := common.Marshal(service.AdminUserContext{UserID: target.Id})
+		require.NoError(t, err)
+		proof := issueSecurityEnrollmentProof(t, rootIdentity, service.VerificationOperation{
+			Scope:   service.VerificationScopeAdminUserUpdate,
+			Context: proofContext,
+		}, service.VerificationMethodPassword)
+		resetPassword := "Admin-Reset-Strong-2026!"
+		resetBody, err := common.Marshal(map[string]any{
+			"id": target.Id, "username": target.Username, "display_name": "Updated Name", "group": "default", "password": resetPassword,
+		})
+		require.NoError(t, err)
+		resetResp := adminUserRequest(http.MethodPut, "/api/user/", string(resetBody), proof, rootIdentity, common.RoleRootUser, nil, UpdateUser)
+		var resetResult securityEnrollmentResponse
+		require.NoError(t, common.Unmarshal(resetResp.Body.Bytes(), &resetResult))
+		require.True(t, resetResult.Success, resetResp.Body.String())
+
+		stored, err = model.GetUserById(target.Id, false)
+		require.NoError(t, err)
+		assert.True(t, stored.MustChangePassword)
+
+		revokedSession, err := model.GetUserSessionBySID(existingSession.Session.SID)
+		require.NoError(t, err)
+		assert.Equal(t, model.UserSessionStatusRevoked, revokedSession.Status)
+
+		// Next login requires forced password change.
+		loginBody, err := common.Marshal(map[string]string{"username": target.Username, "password": resetPassword})
+		require.NoError(t, err)
+		loginResp := postJSON("/api/user/login", Login, string(loginBody))
+		var challengeEnvelope struct {
+			Success bool `json:"success"`
+			Data    struct {
+				RequirePasswordChange bool   `json:"require_password_change"`
+				FlowToken             string `json:"flow_token"`
+			} `json:"data"`
+		}
+		require.NoError(t, common.Unmarshal(loginResp.Body.Bytes(), &challengeEnvelope))
+		require.True(t, challengeEnvelope.Success)
+		assert.True(t, challengeEnvelope.Data.RequirePasswordChange)
+		assert.NotEmpty(t, challengeEnvelope.Data.FlowToken)
+
+		// Direct setupLoginAtAuthVersion (e.g. Passkey login) cannot bypass must_change_password.
+		passkeyRecorder := httptest.NewRecorder()
+		passkeyCtx, _ := gin.CreateTestContext(passkeyRecorder)
+		passkeyCtx.Request = httptest.NewRequest(http.MethodPost, "/api/user/passkey/login/finish", nil)
+		passkeyCtx.Set("login_method", "passkey")
+		setupLoginAtAuthVersion(stored, stored.AuthVersion, passkeyCtx)
+		var passkeyEnvelope struct {
+			Success bool `json:"success"`
+			Data    struct {
+				RequirePasswordChange bool   `json:"require_password_change"`
+				AccessToken           string `json:"access_token"`
+			} `json:"data"`
+		}
+		require.NoError(t, common.Unmarshal(passkeyRecorder.Body.Bytes(), &passkeyEnvelope))
+		require.True(t, passkeyEnvelope.Success)
+		assert.True(t, passkeyEnvelope.Data.RequirePasswordChange)
+		assert.Empty(t, passkeyEnvelope.Data.AccessToken)
+	})
+
+	t.Run("2FA login transitions to forced password change before issuing session", func(t *testing.T) {
+		user, _ := setupSecurityEnrollmentTest(t)
+		previousPasswordLogin := common.PasswordLoginEnabled
+		previousEncryption := common.PasswordLoginEncryptionEnabled
+		common.PasswordLoginEnabled = true
+		common.PasswordLoginEncryptionEnabled = false
+		t.Cleanup(func() {
+			common.PasswordLoginEnabled = previousPasswordLogin
+			common.PasswordLoginEncryptionEnabled = previousEncryption
+		})
+
+		secret := "JBSWY3DPEHPK3PXP"
+		require.NoError(t, model.DB.Create(&model.TwoFA{UserId: user.Id, Secret: secret, IsEnabled: true}).Error)
+		require.NoError(t, model.DB.Model(user).Update("must_change_password", true).Error)
+
+		loginBody, err := common.Marshal(map[string]string{"username": user.Username, "password": "enrollment-password"})
+		require.NoError(t, err)
+		loginResp := postJSON("/api/user/login", Login, string(loginBody))
+		var twoFAChallenge struct {
+			Success bool `json:"success"`
+			Data    struct {
+				RequireVerification bool   `json:"require_verification"`
+				FlowToken           string `json:"flow_token"`
+			} `json:"data"`
+		}
+		require.NoError(t, common.Unmarshal(loginResp.Body.Bytes(), &twoFAChallenge))
+		require.True(t, twoFAChallenge.Success, loginResp.Body.String())
+		require.True(t, twoFAChallenge.Data.RequireVerification)
+
+		code, err := totp.GenerateCode(secret, time.Now())
+		require.NoError(t, err)
+		verifyBody, err := common.Marshal(map[string]string{
+			"flow_token": twoFAChallenge.Data.FlowToken,
+			"method":     "2fa",
+			"code":       code,
+		})
+		require.NoError(t, err)
+		verifyResp := postJSON("/api/user/login/verify", VerifyLogin, string(verifyBody))
+		assert.Empty(t, verifyResp.Result().Cookies(), "no session cookie before forced password change")
+
+		var pwChallenge struct {
+			Success bool `json:"success"`
+			Data    struct {
+				RequirePasswordChange bool   `json:"require_password_change"`
+				FlowToken             string `json:"flow_token"`
+				AccessToken           string `json:"access_token"`
+			} `json:"data"`
+		}
+		require.NoError(t, common.Unmarshal(verifyResp.Body.Bytes(), &pwChallenge))
+		require.True(t, pwChallenge.Success, verifyResp.Body.String())
+		assert.True(t, pwChallenge.Data.RequirePasswordChange)
+		assert.NotEmpty(t, pwChallenge.Data.FlowToken)
+		assert.Empty(t, pwChallenge.Data.AccessToken)
+
+		changeBody, err := common.Marshal(map[string]string{
+			"flow_token":   pwChallenge.Data.FlowToken,
+			"new_password": "TwoFA-Strong-Password-2026!",
+		})
+		require.NoError(t, err)
+		changeResp := postJSON("/api/user/login/change-password", CompleteForcePasswordChange, string(changeBody))
+		var finalEnvelope struct {
+			Success bool `json:"success"`
+			Data    struct {
+				AccessToken string `json:"access_token"`
+			} `json:"data"`
+		}
+		require.NoError(t, common.Unmarshal(changeResp.Body.Bytes(), &finalEnvelope))
+		require.True(t, finalEnvelope.Success, changeResp.Body.String())
+		assert.NotEmpty(t, finalEnvelope.Data.AccessToken)
+
+		stored, err := model.GetUserById(user.Id, false)
+		require.NoError(t, err)
+		assert.False(t, stored.MustChangePassword)
+	})
 }

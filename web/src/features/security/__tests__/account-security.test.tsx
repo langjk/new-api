@@ -459,13 +459,32 @@ it('allows a common new password after verifying the current password once', asy
     <ChangePasswordDialog open username='user' onOpenChange={onOpenChange} />
   )
   expect(screen.getByLabelText('New Password')).toHaveAccessibleDescription(
-    expect.stringContaining('8–128 characters')
+    expect.stringContaining('15–128 characters')
   )
   await user.type(screen.getByLabelText('Current Password'), 'current-password')
   await user.type(screen.getByLabelText('New Password'), 'password123')
   await user.type(screen.getByLabelText('Confirm New Password'), 'password123')
   expect(screen.getByText('Easy to guess')).toBeVisible()
   expect(screen.getByRole('status')).toHaveTextContent('Passwords match')
+  await user.click(screen.getByRole('button', { name: 'Change Password' }))
+  await waitFor(() =>
+    expect(screen.getByLabelText('New Password')).toHaveAttribute(
+      'aria-invalid',
+      'true'
+    )
+  )
+  expect(put).not.toHaveBeenCalled()
+
+  await user.clear(screen.getByLabelText('New Password'))
+  await user.clear(screen.getByLabelText('Confirm New Password'))
+  await user.type(
+    screen.getByLabelText('New Password'),
+    'Strong-Account-Pass-2026!'
+  )
+  await user.type(
+    screen.getByLabelText('Confirm New Password'),
+    'Strong-Account-Pass-2026!'
+  )
   await user.click(screen.getByRole('button', { name: 'Change Password' }))
   await waitFor(() => expect(onOpenChange).toHaveBeenCalledWith(false))
   expect(get).toHaveBeenCalledWith(
@@ -485,7 +504,7 @@ it('allows a common new password after verifying the current password once', asy
     '/api/user/self',
     expect.objectContaining({
       original_password: 'current-password',
-      password: 'password123',
+      password: 'Strong-Account-Pass-2026!',
     }),
     expect.objectContaining({
       headers: { 'X-Security-Proof': 'password-proof' },

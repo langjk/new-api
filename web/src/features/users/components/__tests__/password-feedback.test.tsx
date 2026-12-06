@@ -93,11 +93,16 @@ it('editing a user shows password strength only after a new password is typed', 
   )
 })
 
-it('creating a user shows the password requirement before anything is typed', async () => {
+it('creating a user shows the strong password requirement and first-login notice', async () => {
   renderDrawer()
   const password = await screen.findByLabelText('Password')
 
   expect(password).toHaveAccessibleDescription(
-    expect.stringContaining('8–128 characters')
+    expect.stringContaining('15–128 characters')
+  )
+  expect(password).toHaveAccessibleDescription(
+    expect.stringContaining(
+      'The user will be required to set a new strong password on first sign-in.'
+    )
   )
 })

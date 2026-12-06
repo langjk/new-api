@@ -19,50 +19,20 @@ For commercial licensing, please contact support@quantumnous.com
 import {
   ACCOUNT_PASSWORD_MAX_LENGTH,
   ACCOUNT_PASSWORD_MIN_LENGTH,
+  ACCOUNT_PASSWORD_PASSPHRASE_LENGTH,
+  analyzePasswordComposition,
   countPasswordCharacters,
+  isGuessablePassword,
 } from '@/lib/password-policy'
 
-// A password is only guessable as a whole: one of these, ignoring case, with
-// nothing after it but digits, symbols or spaces. 'Password123!' matches;
-// 'administrator forest lake' does not.
-const COMMON_PASSWORDS = [
-  'password',
-  'passw0rd',
-  'qwerty',
-  'letmein',
-  'welcome',
-  'admin',
-  'iloveyou',
-  'monkey',
-  'dragon',
-  'abc123',
-  '111111',
-  '123123',
-  '123456',
-]
-const COMMON_PASSWORD_SUFFIX_PATTERN = /^[\p{N}\p{P}\p{S}\s]*$/u
-// Character runs people type in order; a password that steps through one of
-// them in a single direction (wrapping, as in '1234567890123') is a guess.
-const STRAIGHT_RUNS = [
-  '0123456789',
-  'abcdefghijklmnopqrstuvwxyz',
-  'qwertyuiop',
-  'asdfghjkl',
-  'zxcvbnm',
-]
-const LOWERCASE_PATTERN = /\p{Ll}/u
-const UPPERCASE_PATTERN = /\p{Lu}/u
-const DIGIT_PATTERN = /\p{N}/u
-const SYMBOL_PATTERN = /[\p{P}\p{S}]/u
-
-// Only the account length policy decides whether a password is accepted.
-// The other rules are strength hints and never block a password.
-export const PASSWORD_RECOMMENDED_LENGTH = 15
+const PASSWORD_METER_BASE_LENGTH = 8
+export const PASSWORD_RECOMMENDED_LENGTH = ACCOUNT_PASSWORD_MIN_LENGTH
 const PASSWORD_GOOD_LENGTH = 12
-const PASSPHRASE_LENGTH = 20
+const PASSPHRASE_LENGTH = ACCOUNT_PASSWORD_PASSPHRASE_LENGTH
 
 export type PasswordStrengthRuleId =
   | 'length'
+  | 'strong'
   | 'long'
   | 'case'
   | 'digit'
@@ -100,47 +70,15 @@ const STRENGTH_LABELS: Record<PasswordStrengthScore, PasswordStrengthLabel> = {
   4: 'Password strength strong',
 }
 
-// Only a guess when the whole password is one: a common password with a
-// suffix, one repeated character, or one straight run. Common words or runs
-// inside a longer password do not count.
-function isGuessablePassword(password: string): boolean {
-  const lowercase = password.toLowerCase()
-  const isCommon = COMMON_PASSWORDS.some(
-    (common) =>
-      lowercase.startsWith(common) &&
-      COMMON_PASSWORD_SUFFIX_PATTERN.test(lowercase.slice(common.length))
-  )
-  if (isCommon) return true
-  const characters = [...lowercase]
-  // Below four characters nearly every start of a word is a run or a repeat.
-  if (characters.length < 4) return false
-  if (characters.every((character) => character === characters[0])) {
-    return true
-  }
-
-  for (const run of STRAIGHT_RUNS) {
-    const positions = characters.map((character) => run.indexOf(character))
-    if (positions.includes(-1)) continue
-    for (const step of [1, run.length - 1]) {
-      const straight = positions.every(
-        (position, index) =>
-          index === 0 || position === (positions[index - 1] + step) % run.length
-      )
-      if (straight) return true
-    }
-  }
-  return false
-}
-
 // Length decides most of the score (OWASP ASVS 5.0 6.2.1 recommends 15+
 // characters); mixing character kinds only helps shorter passwords.
 function getPasswordScore(
   characterCount: number,
-  acceptable: boolean,
+  acceptableForMeter: boolean,
   variety: number
 ): PasswordStrengthScore {
   if (characterCount === 0) return 0
-  if (!acceptable) return 1
+  if (!acceptableForMeter) return 1
   if (characterCount < PASSWORD_GOOD_LENGTH) return variety >= 2 ? 2 : 1
   if (characterCount < PASSWORD_RECOMMENDED_LENGTH) {
     return variety >= 3 ? 3 : 2
@@ -160,20 +98,15 @@ export function evaluatePasswordStrength(
   } else if (characterCount > ACCOUNT_PASSWORD_MAX_LENGTH) {
     lengthState = 'too-long'
   }
-  const meetsRequirements = lengthState === 'valid'
-  const hasLowercase = LOWERCASE_PATTERN.test(password)
-  const hasUppercase = UPPERCASE_PATTERN.test(password)
-  const hasDigit = DIGIT_PATTERN.test(password)
-  const hasSymbol = SYMBOL_PATTERN.test(password)
-  const variety = [hasLowercase, hasUppercase, hasDigit, hasSymbol].filter(
-    Boolean
-  ).length
+  const { hasLowercase, hasUppercase, hasDigit, hasSymbol, variety } =
+    analyzePasswordComposition(password)
   const guessable = isGuessablePassword(password)
-  const score = getPasswordScore(
-    characterCount,
-    meetsRequirements && !guessable,
-    variety
-  )
+  const acceptableForMeter =
+    characterCount >= PASSWORD_METER_BASE_LENGTH &&
+    characterCount <= ACCOUNT_PASSWORD_MAX_LENGTH &&
+    !guessable
+  const score = getPasswordScore(characterCount, acceptableForMeter, variety)
+  const meetsRequirements = score === 4
 
   return {
     score,
@@ -183,8 +116,9 @@ export function evaluatePasswordStrength(
     characterCount,
     lengthState,
     rules: [
-      { id: 'length', met: meetsRequirements },
-      { id: 'long', met: characterCount >= PASSWORD_RECOMMENDED_LENGTH },
+      { id: 'length', met: lengthState === 'valid' },
+      { id: 'strong', met: meetsRequirements },
+      { id: 'long', met: characterCount >= PASSPHRASE_LENGTH },
       { id: 'case', met: hasLowercase && hasUppercase },
       { id: 'digit', met: hasDigit },
       { id: 'symbol', met: hasSymbol },

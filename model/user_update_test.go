@@ -2,6 +2,7 @@ package model
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"strconv"
 	"testing"
@@ -456,13 +457,13 @@ func TestResetUserPasswordByEmailRequiresSingleActiveMatch(t *testing.T) {
 		Status:   common.UserStatusEnabled,
 	}).Error)
 
-	require.NoError(t, ResetUserPasswordByEmail("UNIQUE@example.com", "NewPassword123"))
+	require.NoError(t, ResetUserPasswordByEmail("UNIQUE@example.com", "NewStrongPassword123!"))
 
 	var unique User
 	require.NoError(t, DB.Where("username = ?", "unique").First(&unique).Error)
-	assert.True(t, common.ValidatePasswordAndHash("NewPassword123", unique.Password))
+	assert.True(t, common.ValidatePasswordAndHash("NewStrongPassword123!", unique.Password))
 
-	err = ResetUserPasswordByEmail("missing@example.com", "NewPassword123")
+	err = ResetUserPasswordByEmail("missing@example.com", "NewStrongPassword123!")
 	require.True(t, errors.Is(err, ErrEmailNotFound))
 }
 
@@ -681,4 +682,27 @@ func TestValidateAuthSessionWithTxChecksAccessTokenIdentity(t *testing.T) {
 			assert.ErrorIs(t, plainErr, ErrUserSessionInactive)
 		})
 	}
+}
+
+func TestUserMustChangePasswordMigrationIdempotency(t *testing.T) {
+	// Start from a GORM-migrated users table, drop must_change_password to simulate
+	// an upgraded pre-change database, and verify AutoMigrate adds it once and is idempotent.
+	dsn := fmt.Sprintf("file:must_change_pw_mig_%d?mode=memory&cache=shared", time.Now().UnixNano())
+	db, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{})
+	require.NoError(t, err)
+	require.NoError(t, db.AutoMigrate(&User{}))
+	require.NoError(t, db.Migrator().DropColumn(&User{}, "must_change_password"))
+	require.NoError(t, db.Exec(`INSERT INTO users (username, password, role, status, auth_version, aff_code) VALUES ('legacy-user', 'legacy-hash', 1, 1, 1, 'leg1')`).Error)
+
+	// First AutoMigrate adds must_change_password without breaking existing rows.
+	require.NoError(t, db.AutoMigrate(&User{}))
+
+	var legacy User
+	require.NoError(t, db.Where("username = ?", "legacy-user").First(&legacy).Error)
+	assert.False(t, legacy.MustChangePassword)
+
+	// Second AutoMigrate must emit zero DDL schema mutations.
+	recorder := &migrationSQLRecorder{}
+	require.NoError(t, db.Session(&gorm.Session{Logger: recorder}).AutoMigrate(&User{}))
+	assert.Empty(t, recorder.schemaMutations())
 }

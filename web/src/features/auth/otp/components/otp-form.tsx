@@ -43,7 +43,7 @@ export function OtpForm() {
   const sessionID = useAuthStore((state) => state.auth.session?.sid)
   const verification = useSecureVerification()
   const { requestLoginVerification, cancel } = verification
-  const { handleLoginSuccess, redirectToLogin } = useAuthRedirect()
+  const { handleLoginResult, redirectToLogin } = useAuthRedirect()
   const completed = useRef(false)
 
   useEffect(() => {
@@ -62,20 +62,21 @@ export function OtpForm() {
     let active = true
     void (async () => {
       try {
-        const bundle = await requestLoginVerification(pending.challenge)
+        const result = await requestLoginVerification(pending.challenge)
         if (
           !active ||
           useAuthStore.getState().auth.session?.sid !== initialSessionID
         ) {
           return
         }
-        if (!bundle) {
+        if (!result) {
           redirectToLogin()
           return
         }
         completed.current = true
-        await handleLoginSuccess(bundle, pending.redirectTo)
-        toast.success(t('Signed in'))
+        if (await handleLoginResult(result, pending.redirectTo)) {
+          toast.success(t('Signed in'))
+        }
       } catch (error) {
         if (!active) return
         handleServerError(AuthOperationError.from(error))
@@ -92,7 +93,7 @@ export function OtpForm() {
     sessionID,
     requestLoginVerification,
     cancel,
-    handleLoginSuccess,
+    handleLoginResult,
     redirectToLogin,
     t,
   ])

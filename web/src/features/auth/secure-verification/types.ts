@@ -135,6 +135,13 @@ export interface LoginChallenge {
   methods: VerificationRequirements['methods']
 }
 
+export interface ForcePasswordChangeChallenge {
+  require_password_change: true
+  flow_token: string
+  expires_at: number
+  password_encryption_enabled?: boolean
+}
+
 export interface RequestLoginVerificationOptions {
   scope: 'auth.login'
   challenge: LoginChallenge
@@ -145,7 +152,11 @@ export interface RequestLoginVerificationOptions {
 export type VerificationRequest =
   | RequestVerificationOptions
   | RequestLoginVerificationOptions
-export type LoginResult = AuthBundle | LoginChallenge
+export type LoginCompletionResult = AuthBundle | ForcePasswordChangeChallenge
+export type LoginResult =
+  | AuthBundle
+  | LoginChallenge
+  | ForcePasswordChangeChallenge
 
 export type SecureVerificationState =
   | { phase: 'idle' }

@@ -96,7 +96,7 @@ export function AdminStep({ form, rootInitialized }: AdminStepProps) {
             <FormControl describedBy='setup-admin-password-strength'>
               <PasswordInput
                 {...field}
-                placeholder={t('Set a secure password (min. 8 characters)')}
+                placeholder={t('Set a strong password (15–128 characters)')}
                 autoComplete='new-password'
                 onChange={(event) => {
                   form.clearErrors('password')

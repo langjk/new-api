@@ -36,6 +36,12 @@ export interface TwoFAPayload {
   flow_token: string
 }
 
+export interface ForcePasswordChangePayload {
+  flow_token: string
+  new_password: string
+  passwordEncryptionEnabled?: boolean
+}
+
 export interface RegisterPayload {
   username: string
   password: string
@@ -74,6 +80,9 @@ export interface LoginResponse {
 export interface Login2FAResponse {
   success: boolean
   message: string
+  code?: string
+  message_key?: string
+  message_params?: Record<string, unknown>
   data?: AuthBundle
 }
 

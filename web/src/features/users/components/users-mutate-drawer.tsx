@@ -174,10 +174,14 @@ export function UsersMutateDrawer({
 
   const onSubmit = async (data: UserFormValues) => {
     if (!isUpdate || data.password) {
-      if (!accountPasswordSchema.safeParse(data.password ?? '').success) {
+      const parsed = accountPasswordSchema.safeParse(data.password ?? '')
+      if (!parsed.success) {
         form.setError('password', {
           type: 'manual',
-          message: t('Password must contain between 8 and 128 characters.'),
+          message: t(
+            parsed.error.issues[0]?.message ??
+              'Password must contain between 15 and 128 characters.'
+          ),
         })
         return
       }
@@ -409,10 +413,19 @@ export function UsersMutateDrawer({
                           placeholder={
                             isUpdate
                               ? t('Leave empty to keep unchanged')
-                              : t('Enter password (8–128 characters)')
+                              : t('Enter strong password (15–128 characters)')
                           }
                         />
                       </FormControl>
+                      <FormDescription>
+                        {isUpdate
+                          ? t(
+                              'Setting a new password will sign out active sessions and require the user to change it on next sign-in.'
+                            )
+                          : t(
+                              'The user will be required to set a new strong password on first sign-in.'
+                            )}
+                      </FormDescription>
                       <PasswordStrength
                         id='user-password-strength'
                         value={field.value ?? ''}

@@ -224,12 +224,17 @@ export function SetupWizard() {
       return false
     }
 
-    if (!accountPasswordSchema.safeParse(password).success) {
+    const passwordResult = accountPasswordSchema.safeParse(password)
+    if (!passwordResult.success) {
+      const message = t(
+        passwordResult.error.issues[0]?.message ??
+          'Password must contain between 15 and 128 characters.'
+      )
       form.setError('password', {
         type: 'manual',
-        message: t('Password must contain between 8 and 128 characters.'),
+        message,
       })
-      toast.error(t('Password must contain between 8 and 128 characters.'))
+      toast.error(message)
       return false
     }
 

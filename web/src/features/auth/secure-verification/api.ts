@@ -24,7 +24,6 @@ import {
   authRequestOptions,
   authResult,
 } from '@/lib/secure-verification'
-import type { AuthBundle } from '@/stores/auth-store'
 
 import { createOAuthAuthorization } from '../api'
 import { openOAuthPopup } from '../lib/oauth-popup'
@@ -41,8 +40,10 @@ import {
 import type { PasskeyOptionsPayload } from '../passkey/types'
 import type { SystemStatus } from '../types'
 import type {
-  SecurityProof,
+  ForcePasswordChangeChallenge,
   LoginChallenge,
+  LoginCompletionResult,
+  SecurityProof,
   SecurityProofScope,
   VerificationInput,
   VerificationOperation,
@@ -110,6 +111,20 @@ export function isLoginChallenge(value: unknown): value is LoginChallenge {
   )
 }
 
+export function isForcePasswordChangeChallenge(
+  value: unknown
+): value is ForcePasswordChangeChallenge {
+  if (!value || typeof value !== 'object') return false
+  const challenge = value as Partial<ForcePasswordChangeChallenge>
+  return (
+    challenge.require_password_change === true &&
+    typeof challenge.flow_token === 'string' &&
+    challenge.flow_token.length > 0 &&
+    typeof challenge.expires_at === 'number' &&
+    Number.isFinite(challenge.expires_at)
+  )
+}
+
 export async function getLoginVerificationRequirements(
   challenge: LoginChallenge,
   signal: AbortSignal
@@ -138,7 +153,7 @@ export async function verifyLogin(
   challenge: LoginChallenge,
   signal: AbortSignal,
   onDomains?: (domains: PasskeyDomains) => void
-): Promise<AuthBundle> {
+): Promise<LoginCompletionResult> {
   if (challenge.expires_at * 1000 <= Date.now()) {
     throw new AuthOperationError(
       'Login flow expired. Please sign in again.',
@@ -187,7 +202,9 @@ export async function verifyLogin(
       )
     )
     signal.throwIfAborted()
-    if (!isAuthBundle(result)) throw new AuthOperationError('Login failed')
+    if (!isAuthBundle(result) && !isForcePasswordChangeChallenge(result)) {
+      throw new AuthOperationError('Login failed')
+    }
     rememberPasskeyRPID(passkey.rpID)
   } else {
     throw new AuthOperationError(
@@ -195,7 +212,9 @@ export async function verifyLogin(
     )
   }
   signal.throwIfAborted()
-  if (!isAuthBundle(result)) throw new AuthOperationError('Login failed')
+  if (!isAuthBundle(result) && !isForcePasswordChangeChallenge(result)) {
+    throw new AuthOperationError('Login failed')
+  }
   return result
 }
 

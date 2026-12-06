@@ -168,6 +168,16 @@ func setupLogin(user *model.User, migration *service.LegacyGitHubMigration, c *g
 		common.ApiSuccess(c, challenge)
 		return
 	}
+	passwordChallenge, err := service.StartForcePasswordChange(user, loginMethodFromContext(c), "", migration)
+	if err != nil {
+		writeSecurityOperationError(c, err)
+		return
+	}
+	if passwordChallenge != nil {
+		setAuthNoStore(c)
+		common.ApiSuccess(c, passwordChallenge)
+		return
+	}
 	setupLoginAtAuthVersion(user, user.AuthVersion, c)
 }
 
@@ -180,6 +190,22 @@ func setupLoginAtAuthVersion(user *model.User, expectedAuthVersion int64, c *gin
 	if err != nil {
 		common.ApiError(c, err)
 		return
+	}
+	if expectedAuthVersion > 0 && currentUser.AuthVersion != expectedAuthVersion {
+		writeAuthSessionError(c, service.ErrLoginSessionRevoked)
+		return
+	}
+	if currentUser.MustChangePassword {
+		passwordChallenge, err := service.StartForcePasswordChange(currentUser, loginMethodFromContext(c), c.GetString("login_verification_method"), nil)
+		if err != nil {
+			writeSecurityOperationError(c, err)
+			return
+		}
+		if passwordChallenge != nil {
+			setAuthNoStore(c)
+			common.ApiSuccess(c, passwordChallenge)
+			return
+		}
 	}
 	var bundle *service.AuthBundle
 	if expectedAuthVersion > 0 {
@@ -245,8 +271,12 @@ func Register(c *gin.Context) {
 		common.ApiErrorT(c, "Invalid parameters")
 		return
 	}
-	if err := common.Validate.Struct(&user); err != nil {
+	if err := common.Validate.StructExcept(&user, "Password"); err != nil {
 		common.ApiErrorT(c, "Invalid input {{error}}", map[string]any{"error": err.Error()})
+		return
+	}
+	if err := common.ValidateNewAccountPassword(user.Password); err != nil {
+		common.ApiErrorT(c, err.Error())
 		return
 	}
 	if common.EmailVerificationEnabled {
@@ -506,32 +536,33 @@ func buildSelfUserData(user *model.User) map[string]any {
 	permissions := calculateUserPermissions(user.Role)
 	permissions["admin_permissions"] = authz.Capabilities(user.Id, user.Role)
 	return map[string]any{
-		"id":                user.Id,
-		"username":          user.Username,
-		"display_name":      user.DisplayName,
-		"has_password":      user.HasPassword,
-		"role":              user.Role,
-		"status":            user.Status,
-		"email":             user.Email,
-		"github_id":         user.GitHubId,
-		"discord_id":        user.DiscordId,
-		"oidc_id":           user.OidcId,
-		"wechat_id":         user.WeChatId,
-		"telegram_id":       user.TelegramId,
-		"group":             user.Group,
-		"quota":             user.Quota,
-		"used_quota":        user.UsedQuota,
-		"request_count":     user.RequestCount,
-		"aff_code":          user.AffCode,
-		"aff_count":         user.AffCount,
-		"aff_quota":         user.AffQuota,
-		"aff_history_quota": user.AffHistoryQuota,
-		"inviter_id":        user.InviterId,
-		"linux_do_id":       user.LinuxDOId,
-		"setting":           user.Setting,
-		"stripe_customer":   user.StripeCustomer,
-		"sidebar_modules":   userSetting.SidebarModules, // 正确提取sidebar_modules字段
-		"permissions":       permissions,
+		"id":                   user.Id,
+		"username":             user.Username,
+		"display_name":         user.DisplayName,
+		"has_password":         user.HasPassword,
+		"must_change_password": user.MustChangePassword,
+		"role":                 user.Role,
+		"status":               user.Status,
+		"email":                user.Email,
+		"github_id":            user.GitHubId,
+		"discord_id":           user.DiscordId,
+		"oidc_id":              user.OidcId,
+		"wechat_id":            user.WeChatId,
+		"telegram_id":          user.TelegramId,
+		"group":                user.Group,
+		"quota":                user.Quota,
+		"used_quota":           user.UsedQuota,
+		"request_count":        user.RequestCount,
+		"aff_code":             user.AffCode,
+		"aff_count":            user.AffCount,
+		"aff_quota":            user.AffQuota,
+		"aff_history_quota":    user.AffHistoryQuota,
+		"inviter_id":           user.InviterId,
+		"linux_do_id":          user.LinuxDOId,
+		"setting":              user.Setting,
+		"stripe_customer":      user.StripeCustomer,
+		"sidebar_modules":      userSetting.SidebarModules, // 正确提取sidebar_modules字段
+		"permissions":          permissions,
 	}
 }
 
@@ -708,6 +739,12 @@ func UpdateUser(c *gin.Context) {
 		auditParams["verification_method"] = authorization.Method
 		auditParams["password_reset"] = updatePassword
 		auditParams["admin_permissions_updated"] = updatedUser.AdminPermissions != nil
+	}
+	if updatePassword {
+		if err := common.ValidateNewAccountPassword(updatedUser.Password); err != nil {
+			common.ApiErrorT(c, err.Error())
+			return
+		}
 	}
 	authzTouched := false
 	if err := model.DB.Transaction(func(tx *gorm.DB) error {
@@ -1018,12 +1055,16 @@ func CreateUser(c *gin.Context) {
 		common.ApiErrorT(c, "Invalid parameters")
 		return
 	}
-	if err := common.Validate.Struct(&user); err != nil {
+	if err := common.Validate.StructExcept(&user, "Password"); err != nil {
 		common.ApiErrorT(c, "Invalid input {{error}}", map[string]any{"error": err.Error()})
 		return
 	}
 	if !common.IsValidateRole(user.Role) {
 		common.ApiErrorT(c, "Invalid parameters")
+		return
+	}
+	if err := common.ValidateNewAccountPassword(user.Password); err != nil {
+		common.ApiErrorT(c, err.Error())
 		return
 	}
 	if user.DisplayName == "" {
@@ -1045,10 +1086,11 @@ func CreateUser(c *gin.Context) {
 	}
 	// Even for admin users, we cannot fully trust them!
 	cleanUser := model.User{
-		Username:    user.Username,
-		Password:    user.Password,
-		DisplayName: user.DisplayName,
-		Role:        user.Role, // 保持管理员设置的角色
+		Username:           user.Username,
+		Password:           user.Password,
+		DisplayName:        user.DisplayName,
+		Role:               user.Role, // 保持管理员设置的角色
+		MustChangePassword: true,
 	}
 	authzTouched := false
 	if err := model.DB.Transaction(func(tx *gorm.DB) error {

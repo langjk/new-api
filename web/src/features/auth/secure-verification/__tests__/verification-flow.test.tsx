@@ -29,6 +29,7 @@ import { OAUTH_POPUP_CALLBACK_MESSAGE } from '../../constants'
 import { SecureVerificationDialog } from '../components/secure-verification-dialog'
 import { useSecureVerification } from '../hooks/use-secure-verification'
 import type {
+  LoginCompletionResult,
   RequestVerificationOptions,
   SecurityProof,
   VerificationRequirements,
@@ -104,7 +105,7 @@ afterEach(() => {
 })
 
 function LoginHarness(props: {
-  onResult: (bundle: AuthBundle | null) => void
+  onResult: (result: LoginCompletionResult | null) => void
 }) {
   const verification = useSecureVerification()
   const [client] = useState(

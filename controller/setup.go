@@ -74,10 +74,7 @@ func PostSetup(c *gin.Context) {
 		}
 
 		if err := common.ValidateNewAccountPassword(req.Password); err != nil {
-			c.JSON(200, gin.H{
-				"success": false,
-				"message": err.Error(),
-			})
+			common.ApiErrorT(c, err.Error())
 			return
 		}
 

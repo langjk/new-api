@@ -38,8 +38,10 @@ import {
 const STRENGTH_SEGMENTS = [1, 2, 3, 4] as const
 
 const RULE_LABELS: Record<PasswordStrengthRuleId, string> = {
-  length: '8–128 characters',
-  long: '15 or more characters',
+  length: '15–128 characters',
+  strong:
+    'Strong password (2+ character types or 20+ characters, not easy to guess)',
+  long: '20 or more characters',
   case: 'Uppercase and lowercase letters',
   digit: 'A number',
   symbol: 'A symbol',
@@ -131,8 +133,12 @@ export function PasswordStrength(props: PasswordStrengthProps) {
   const tone = METER_TONES[strength.score]
   const isEmpty = strength.lengthState === 'empty'
   const requirementRule = strength.rules.find((rule) => rule.id === 'length')
+  const strongRule = strength.rules.find((rule) => rule.id === 'strong')
   const suggestionRules = useMemo(
-    () => strength.rules.filter((rule) => rule.id !== 'length'),
+    () =>
+      strength.rules.filter(
+        (rule) => rule.id !== 'length' && rule.id !== 'strong'
+      ),
     [strength.rules]
   )
   const unmetSuggestionLabels = useMemo(
@@ -264,11 +270,18 @@ export function PasswordStrength(props: PasswordStrengthProps) {
         <p className='text-foreground mb-1.5 text-xs font-medium'>
           {t('Password requirement')}
         </p>
-        <ul>
+        <ul className='space-y-1.5'>
           {requirementRule && (
             <PasswordRuleItem
               rule={requirementRule}
               label={requirementLabel}
+              shouldReduceMotion={shouldReduceMotion}
+            />
+          )}
+          {strongRule && (
+            <PasswordRuleItem
+              rule={strongRule}
+              label={t(RULE_LABELS.strong)}
               shouldReduceMotion={shouldReduceMotion}
             />
           )}
