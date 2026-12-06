@@ -28,6 +28,7 @@ import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { api } from '@/lib/api'
+import { ROLE } from '@/lib/roles'
 import { useAuthStore } from '@/stores/auth-store'
 import { useSystemConfigStore } from '@/stores/system-config-store'
 
@@ -43,7 +44,7 @@ beforeEach(() => {
   useAuthStore.getState().auth.setUser({
     id: 1,
     username: 'dashboard-user',
-    role: 1,
+    role: ROLE.SUPER_ADMIN,
     quota: 1000000,
     used_quota: 1000,
     request_count: 1,
@@ -79,6 +80,8 @@ beforeEach(() => {
         return { data: { success: true, data: ['gpt-4o-mini'] } }
       case '/api/data/self':
         return { data: { success: true, data: [] } }
+      case '/api/data/perf-metrics/summary':
+        return { data: { success: true, data: {} } }
       default:
         throw new Error(`Unexpected dashboard request: ${url}`)
     }
@@ -114,7 +117,7 @@ describe('overview setup guide', () => {
     expect(toggle).toHaveAttribute('aria-expanded', 'false')
     expect(
       screen.getAllByRole('heading').map((heading) => heading.textContent)
-    ).toEqual(['Overview', 'Usage at a glance'])
+    ).toEqual(['Overview', 'Usage at a glance', 'Performance health'])
     expect(screen.queryByText('Setup guide complete')).not.toBeInTheDocument()
     expect(screen.queryByText('Setup progress: 3/3')).not.toBeInTheDocument()
     for (const name of ['API Keys', 'Channels', 'Usage Logs', 'Pricing']) {
@@ -181,7 +184,7 @@ describe('overview setup guide', () => {
     const user = userEvent.setup()
     useAuthStore
       .getState()
-      .auth.setUser({ id: 1, username: 'new-user', role: 1 })
+      .auth.setUser({ id: 1, username: 'new-user', role: ROLE.SUPER_ADMIN })
     await renderOverview()
 
     await user.click(
@@ -205,7 +208,7 @@ describe('overview setup guide', () => {
     useAuthStore.getState().auth.setUser({
       id: 1,
       username: 'dashboard-user',
-      role: 1,
+      role: ROLE.SUPER_ADMIN,
       quota: 1000000,
     })
     window.localStorage.setItem(storageKey, 'collapsed')
@@ -216,7 +219,7 @@ describe('overview setup guide', () => {
       useAuthStore.getState().auth.setUser({
         id: 1,
         username: 'dashboard-user',
-        role: 1,
+        role: ROLE.SUPER_ADMIN,
         quota: 1000000,
         request_count: 1,
       })
@@ -238,4 +241,29 @@ describe('overview setup guide', () => {
       screen.queryByRole('button', { name: 'Setup guide' })
     ).not.toBeInTheDocument()
   })
+
+  it.each([ROLE.USER, ROLE.ADMIN])(
+    'hides the API setup guide and skips token queries for non-root role %d',
+    async (role) => {
+      useAuthStore.getState().auth.setUser({
+        id: 2,
+        username: 'non-root-user',
+        role,
+      })
+
+      await renderOverview()
+      await screen.findByRole('heading', { name: 'Usage at a glance' })
+
+      expect(api.get).not.toHaveBeenCalledWith('/api/token/?p=1&size=10')
+      expect(
+        screen.queryByRole('button', { name: 'Setup guide' })
+      ).not.toBeInTheDocument()
+      expect(
+        screen.queryByRole('button', { name: 'Hide setup guide' })
+      ).not.toBeInTheDocument()
+      expect(
+        screen.queryByRole('button', { name: 'Create API Key' })
+      ).not.toBeInTheDocument()
+    }
+  )
 })

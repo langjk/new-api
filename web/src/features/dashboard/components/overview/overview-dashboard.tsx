@@ -488,6 +488,7 @@ export function OverviewDashboard() {
       const result = requireServerSuccess(await getApiKeys({ p: 1, size: 10 }))
       return result.success ? (result.data?.items ?? []) : []
     },
+    enabled: isSuperAdmin,
     staleTime: 60 * 1000,
   })
 
@@ -497,6 +498,7 @@ export function OverviewDashboard() {
       const result = requireServerSuccess(await getUserModels())
       return result.success ? (result.data ?? []) : []
     },
+    enabled: isSuperAdmin,
     staleTime: 5 * 60 * 1000,
   })
 
@@ -632,7 +634,7 @@ export function OverviewDashboard() {
     <SectionPageLayout>
       <SectionPageLayout.Title>{t('Overview')}</SectionPageLayout.Title>
       <SectionPageLayout.Actions>
-        {setupStatusReady && setupComplete && (
+        {isSuperAdmin && setupStatusReady && setupComplete && (
           <Button
             ref={setupGuideToggleRef}
             variant='ghost'
@@ -648,7 +650,8 @@ export function OverviewDashboard() {
       </SectionPageLayout.Actions>
       <SectionPageLayout.Content>
         <div className='flex flex-col gap-4'>
-          <div id={setupGuideId} hidden={!setupGuideExpanded}>
+          {isSuperAdmin && (
+            <div id={setupGuideId} hidden={!setupGuideExpanded}>
             {setupGuideExpanded && (
               <CardStaggerContainer className='grid items-stretch gap-4 xl:grid-cols-[minmax(0,1fr)_22rem]'>
                 <CardStaggerItem className='bg-card h-full overflow-hidden rounded-2xl border shadow-xs'>
@@ -731,8 +734,9 @@ export function OverviewDashboard() {
                 </CardStaggerItem>
               </CardStaggerContainer>
             )}
-          </div>
-          {!setupGuideExpanded && !setupComplete && (
+            </div>
+          )}
+          {isSuperAdmin && !setupGuideExpanded && !setupComplete && (
             <CardStaggerContainer>
               <CardStaggerItem className='bg-card overflow-hidden rounded-2xl border shadow-xs'>
                 <div className='relative overflow-hidden px-4 py-3 sm:px-5'>

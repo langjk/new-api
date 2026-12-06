@@ -37,6 +37,8 @@ import { Search } from '../search'
 
 const adminEntries = ['Channels']
 const superAdminEntries = [
+  'Playground',
+  'API Keys',
   'Models',
   'Users',
   'Redemption Codes',
@@ -112,7 +114,7 @@ test('regular users only find their own console pages in search', async () => {
   const entries = await searchEntriesFor(ROLE.USER)
 
   expect(entries).toEqual(
-    expect.arrayContaining(['API Keys', 'Usage Logs', 'Wallet', 'Profile'])
+    expect.arrayContaining(['Usage Logs', 'Wallet', 'Profile'])
   )
   for (const entry of [...adminEntries, ...superAdminEntries]) {
     expect(entries).not.toContain(entry)

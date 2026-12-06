@@ -58,7 +58,7 @@ var accessTokenStaticResources = []AccessTokenResource{
 		accessTokenView("View your profile, groups, and available models."),
 		accessTokenEdit("Change your display name and personal settings."),
 	}},
-	{Resource: "api_key", LabelKey: "API keys", group: AccessTokenGroupPersonal, minRole: common.RoleCommonUser, Actions: []authz.ActionDefinition{
+	{Resource: "api_key", LabelKey: "API keys", group: AccessTokenGroupPersonal, minRole: common.RoleRootUser, Actions: []authz.ActionDefinition{
 		accessTokenView("View API keys and their settings without the full key."),
 		accessTokenEdit("Create, edit, and delete API keys."),
 		{Action: accessTokenActionReveal, LabelKey: "Reveal full keys", DescriptionKey: "View complete API keys."},

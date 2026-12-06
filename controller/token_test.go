@@ -765,7 +765,7 @@ func TestAPITokenAuditDatabaseMatrix(t *testing.T) {
 func verifyAPITokenAudit(t *testing.T) {
 	t.Helper()
 	pat := "api-token-audit-pat-secret"
-	user := &model.User{Username: "token-owner", Password: "placeholder", Role: common.RoleCommonUser, Status: common.UserStatusEnabled, Group: "default", AuthVersion: 1, AccessToken: &pat, AffCode: "token-owner"}
+	user := &model.User{Username: "token-owner", Password: "placeholder", Role: common.RoleRootUser, Status: common.UserStatusEnabled, Group: "default", AuthVersion: 1, AccessToken: &pat, AffCode: "token-owner"}
 	require.NoError(t, model.DB.Create(user).Error)
 	other := &model.User{Username: "other-owner", Password: "placeholder", Role: common.RoleCommonUser, Status: common.UserStatusEnabled, Group: "default", AuthVersion: 1, AffCode: "other-owner"}
 	require.NoError(t, model.DB.Create(other).Error)
@@ -775,7 +775,7 @@ func verifyAPITokenAudit(t *testing.T) {
 	require.NoError(t, err)
 	router := gin.New()
 	router.Use(middleware.RequestId(), middleware.AccessTokenAudit())
-	tokenRoutes := router.Group("/api/token", middleware.UserAuth(), middleware.TokenOperationAudit())
+	tokenRoutes := router.Group("/api/token", middleware.RootAuth(), middleware.TokenOperationAudit())
 	tokenRoutes.POST("/", AddToken)
 	tokenRoutes.PUT("/", UpdateToken)
 	tokenRoutes.DELETE("/:id", DeleteToken)
@@ -901,7 +901,7 @@ func verifyAPITokenAudit(t *testing.T) {
 			}
 			assert.Equal(t, user.Id, operation.UserId)
 			assert.Equal(t, user.Username, operation.Username)
-			assert.Equal(t, common.RoleCommonUser, operation.ActorRole)
+			assert.Equal(t, common.RoleRootUser, operation.ActorRole)
 			assert.Equal(t, "192.0.2.12", operation.Ip)
 			assert.Equal(t, "api-token-audit-client", operation.UserAgent)
 			assert.Equal(t, tc.method, operation.Method)

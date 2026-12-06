@@ -62,11 +62,13 @@ export function useSidebarData(badges: SidebarBadges = {}): SidebarData {
             title: t('Playground'),
             url: '/playground',
             icon: FlaskConical,
+            requiredRole: ROLE.SUPER_ADMIN,
           },
           {
             title: t('Chat'),
             icon: MessageSquare,
             type: 'chat-presets',
+            requiredRole: ROLE.SUPER_ADMIN,
           },
         ],
       },
@@ -89,6 +91,7 @@ export function useSidebarData(badges: SidebarBadges = {}): SidebarData {
             title: t('API Keys'),
             url: '/keys',
             icon: Key,
+            requiredRole: ROLE.SUPER_ADMIN,
           },
           {
             title: t('Usage Logs'),

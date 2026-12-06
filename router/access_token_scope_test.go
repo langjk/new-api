@@ -10,8 +10,10 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
@@ -657,4 +659,172 @@ func TestP3OpsAndAuditRoutesRequireRoot(t *testing.T) {
 	totalsCommonRec := httptest.NewRecorder()
 	engine.ServeHTTP(totalsCommonRec, totalsCommonReq)
 	assert.Equal(t, http.StatusForbidden, totalsCommonRec.Code)
+}
+
+func TestAPITokenAndPlaygroundRoutesRequireRoot(t *testing.T) {
+	require.NoError(t, i18n.Init())
+	setupRelayRouterTestDB(t)
+	require.NoError(t, model.DB.AutoMigrate(
+		&model.UserAccessToken{},
+		&model.UserSession{},
+		&model.AuditLog{},
+		&model.CasbinRule{},
+	))
+	require.NoError(t, authz.Init(model.DB))
+	prevLogDB := model.LOG_DB
+	model.LOG_DB = model.DB
+	t.Cleanup(func() { model.LOG_DB = prevLogDB })
+
+	engine := gin.New()
+	SetApiRouter(engine)
+	SetRelayRouter(engine)
+
+	issueCredentials := func(username string, role int, scopes []string) (int, string, string) {
+		user := model.User{
+			Username:    username,
+			AffCode:     username,
+			Role:        role,
+			Group:       "default",
+			Status:      common.UserStatusEnabled,
+			AuthVersion: 1,
+		}
+		require.NoError(t, model.DB.Create(&user).Error)
+
+		suffix, err := common.GenerateRandomCharsKey(43)
+		require.NoError(t, err)
+		rawPAT := model.AccessTokenPrefix + suffix
+		pat := model.UserAccessToken{
+			Name:      username,
+			TokenHash: model.AccessTokenFingerprint(rawPAT),
+			TokenHint: model.AccessTokenHint(rawPAT),
+		}
+		require.NoError(t, pat.SetScopes(scopes))
+		require.NoError(t, model.CreateUserAccessToken(user.Id, &pat, service.AccessTokenMaxPerUser))
+
+		session := &model.UserSession{
+			SID:             "sid-" + username,
+			UserID:          user.Id,
+			Version:         1,
+			UserAuthVersion: 1,
+			Status:          model.UserSessionStatusActive,
+			RefreshHash:     "placeholder",
+			LoginMethod:     "password",
+			LastActiveAt:    time.Now().Unix(),
+			ExpiresAt:       time.Now().Add(time.Hour).Unix(),
+		}
+		require.NoError(t, model.CreateUserSession(session))
+		jwt, _, err := service.IssueAccessToken(service.AuthIdentity{
+			UserID:          user.Id,
+			SessionID:       session.SID,
+			UserAuthVersion: 1,
+			SessionVersion:  1,
+		})
+		require.NoError(t, err)
+		return user.Id, rawPAT, jwt
+	}
+
+	apiKeyScopes := []string{"api_key:read", "api_key:write", "api_key:reveal"}
+	commonID, commonPAT, commonJWT := issueCredentials("token-common", common.RoleCommonUser, apiKeyScopes)
+	adminID, adminPAT, adminJWT := issueCredentials("token-admin", common.RoleAdminUser, apiKeyScopes)
+	rootID, rootPAT, rootJWT := issueCredentials("token-root", common.RoleRootUser, apiKeyScopes)
+
+	rootAPIKey := &model.Token{
+		UserId:         rootID,
+		Name:           "root-key",
+		Key:            "root-test-key-secret-value",
+		Status:         common.TokenStatusEnabled,
+		ExpiredTime:    -1,
+		UnlimitedQuota: true,
+		Group:          "default",
+	}
+	require.NoError(t, model.DB.Create(rootAPIKey).Error)
+	tokenIDStr := strconv.Itoa(rootAPIKey.Id)
+
+	for _, tc := range []struct {
+		method string
+		path   string
+		body   string
+	}{
+		{http.MethodGet, "/api/token/", ""},
+		{http.MethodGet, "/api/token/search?keyword=root", ""},
+		{http.MethodGet, "/api/token/auto-groups", ""},
+		{http.MethodGet, "/api/token/" + tokenIDStr, ""},
+		{http.MethodPost, "/api/token/", `{"name":"created-by-test","expired_time":-1,"unlimited_quota":true}`},
+		{http.MethodPut, "/api/token/", `{"id":` + tokenIDStr + `,"name":"root-key-renamed","expired_time":-1,"unlimited_quota":true,"group":"default"}`},
+		{http.MethodPost, "/api/token/" + tokenIDStr + "/key", ""},
+		{http.MethodPost, "/api/token/batch/keys", `{"ids":[` + tokenIDStr + `]}`},
+		{http.MethodPost, "/api/token/batch", `{"ids":[999999]}`},
+		{http.MethodDelete, "/api/token/999999", ""},
+	} {
+		t.Run("token root-only "+tc.method+" "+tc.path, func(t *testing.T) {
+			send := func(auth string) *httptest.ResponseRecorder {
+				req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
+				if tc.body != "" {
+					req.Header.Set("Content-Type", "application/json")
+				}
+				if auth != "" {
+					req.Header.Set("Authorization", "Bearer "+auth)
+				}
+				rec := httptest.NewRecorder()
+				engine.ServeHTTP(rec, req)
+				return rec
+			}
+
+			assert.Equal(t, http.StatusUnauthorized, send("").Code)
+			assert.Equal(t, http.StatusForbidden, send(commonJWT).Code)
+			assert.Equal(t, http.StatusForbidden, send(commonPAT).Code)
+			assert.Equal(t, http.StatusForbidden, send(adminJWT).Code)
+			assert.Equal(t, http.StatusForbidden, send(adminPAT).Code)
+			assert.Equal(t, http.StatusOK, send(rootPAT).Code)
+		})
+	}
+
+	t.Run("playground requires root browser session", func(t *testing.T) {
+		sendPlayground := func(auth string) *httptest.ResponseRecorder {
+			req := httptest.NewRequest(http.MethodPost, "/pg/chat/completions", strings.NewReader(`{"model":"gpt-4o-mini","messages":[{"role":"user","content":"hi"}]}`))
+			req.Header.Set("Content-Type", "application/json")
+			if auth != "" {
+				req.Header.Set("Authorization", "Bearer "+auth)
+			}
+			rec := httptest.NewRecorder()
+			engine.ServeHTTP(rec, req)
+			return rec
+		}
+
+		assert.Equal(t, http.StatusUnauthorized, sendPlayground("").Code)
+		assert.Equal(t, http.StatusForbidden, sendPlayground(commonJWT).Code)
+		assert.Equal(t, http.StatusForbidden, sendPlayground(adminJWT).Code)
+		assert.Equal(t, http.StatusForbidden, sendPlayground(rootPAT).Code)
+
+		rootRec := sendPlayground(rootJWT)
+		assert.NotEqual(t, http.StatusUnauthorized, rootRec.Code)
+		assert.NotEqual(t, http.StatusForbidden, rootRec.Code)
+	})
+
+	t.Run("api_key PAT scopes are only grantable by root", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			userID int
+			role   int
+		}{
+			{"common user", commonID, common.RoleCommonUser},
+			{"admin user", adminID, common.RoleAdminUser},
+		} {
+			resources := map[string]bool{}
+			for _, group := range service.AccessTokenCatalog(tc.userID, tc.role) {
+				for _, res := range group.Resources {
+					resources[res.Resource] = true
+				}
+			}
+			assert.False(t, resources["api_key"], "%s catalog must exclude api_key", tc.name)
+			for _, scope := range apiKeyScopes {
+				_, err := service.NormalizeAccessTokenScopes(tc.userID, tc.role, []string{scope})
+				assert.ErrorIs(t, err, service.ErrAccessTokenScopeForbidden, "%s must not grant %s", tc.name, scope)
+			}
+		}
+
+		granted, err := service.NormalizeAccessTokenScopes(rootID, common.RoleRootUser, apiKeyScopes)
+		require.NoError(t, err)
+		assert.Len(t, granted, 3)
+	})
 }

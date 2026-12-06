@@ -3,6 +3,7 @@ package middleware
 import (
 	"bytes"
 	"strconv"
+	"strings"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -126,6 +127,9 @@ func beginAdminAudit(c *gin.Context) *auditResponseWriter {
 	if method != "POST" && method != "PUT" && method != "PATCH" && method != "DELETE" {
 		return nil
 	}
+	if strings.HasPrefix(c.FullPath(), "/pg/") {
+		return nil
+	}
 	writer := &auditResponseWriter{
 		ResponseWriter: c.Writer,
 		body:           bytes.NewBuffer(nil),
@@ -221,7 +225,7 @@ func auditResponseSuccess(status int, body []byte) bool {
 
 const accessTokenAuditContextKey = "access_token_request_audit"
 
-// TokenOperationAudit runs after UserAuth and before endpoint rate limits.
+// TokenOperationAudit runs after RootAuth and before endpoint rate limits.
 // Handlers add only allowlisted metadata; neither bodies nor raw errors are persisted.
 func TokenOperationAudit() gin.HandlerFunc {
 	return func(c *gin.Context) {
@@ -267,6 +271,7 @@ func TokenOperationAudit() gin.HandlerFunc {
 			// supplies the result without retaining an unbounded response body.
 			entry.Success = entry.Status < 400 && common.GetContextKeyBool(c, constant.ContextKeyTokenAuditSucceeded)
 		}
+		common.SetContextKey(c, constant.ContextKeyAuditLogged, true)
 		model.RecordAuditLog(c, entry)
 	}
 }

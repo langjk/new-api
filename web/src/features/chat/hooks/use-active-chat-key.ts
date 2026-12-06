@@ -21,6 +21,7 @@ import { t } from 'i18next'
 
 import { fetchTokenKey, getApiKeys } from '@/features/keys/api'
 import { API_KEY_STATUS } from '@/features/keys/constants'
+import { ROLE } from '@/lib/roles'
 import {
   requireServerSuccess,
   createServerError,
@@ -52,11 +53,14 @@ export async function fetchActiveChatKey() {
  */
 export function useActiveChatKey(enabled: boolean) {
   const userId = useAuthStore((state) => state.auth.user?.id)
+  const isSuperAdmin = useAuthStore(
+    (state) => (state.auth.user?.role ?? 0) >= ROLE.SUPER_ADMIN
+  )
 
   return useQuery({
     queryKey: ['chat-active-key', userId],
     queryFn: async () => requireServerSuccess(await fetchActiveChatKey()),
-    enabled: enabled && Boolean(userId),
+    enabled: enabled && isSuperAdmin && Boolean(userId),
     staleTime: 5 * 60 * 1000,
     gcTime: 10 * 60 * 1000,
   })
