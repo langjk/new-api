@@ -29,11 +29,12 @@ var (
 // AccessTokenResource mirrors authz.ResourceDefinition so both catalogs share
 // one JSON shape and one frontend matrix component.
 type AccessTokenResource struct {
-	Resource string                   `json:"resource"`
-	LabelKey string                   `json:"label_key"`
-	Actions  []authz.ActionDefinition `json:"actions"`
-	group    string
-	minRole  int
+	Resource       string                   `json:"resource"`
+	LabelKey       string                   `json:"label_key"`
+	Actions        []authz.ActionDefinition `json:"actions"`
+	group          string
+	minRole        int
+	actionMinRoles map[string]int
 }
 
 type AccessTokenCatalogGroup struct {
@@ -73,7 +74,7 @@ var accessTokenStaticResources = []AccessTokenResource{
 		accessTokenView("View Passkey, two-factor, and sign-in binding status."),
 		accessTokenEdit("Includes changes that require security verification, such as password, two-factor settings, and account deletion."),
 	}},
-	{Resource: "user", LabelKey: "Users", group: AccessTokenGroupAdmin, minRole: common.RoleAdminUser, Actions: []authz.ActionDefinition{
+	{Resource: "user", LabelKey: "Users", group: AccessTokenGroupSystem, minRole: common.RoleRootUser, Actions: []authz.ActionDefinition{
 		accessTokenView("View users, their sign-in bindings, and permission settings."),
 		accessTokenEdit("Create, edit, disable, and delete users, and reset their security settings."),
 	}},
@@ -96,7 +97,7 @@ var accessTokenStaticResources = []AccessTokenResource{
 		accessTokenView("View redemption codes."),
 		accessTokenEdit("Create, edit, and delete redemption codes."),
 	}},
-	{Resource: "group", LabelKey: "Groups", group: AccessTokenGroupAdmin, minRole: common.RoleAdminUser, Actions: []authz.ActionDefinition{
+	{Resource: "group", LabelKey: "Groups", group: AccessTokenGroupAdmin, minRole: common.RoleAdminUser, actionMinRoles: map[string]int{authz.ActionWrite: common.RoleRootUser}, Actions: []authz.ActionDefinition{
 		accessTokenView("View groups and prefill groups."),
 		accessTokenEdit("Create, edit, and delete prefill groups."),
 	}},
@@ -128,11 +129,24 @@ func AccessTokenCatalog(userID, role int) []AccessTokenCatalogGroup {
 		if role < resource.minRole {
 			continue
 		}
-		resource.Actions = slices.Clone(resource.Actions)
+		actions := make([]authz.ActionDefinition, 0, len(resource.Actions))
+		for _, action := range resource.Actions {
+			if minRole, ok := resource.actionMinRoles[action.Action]; ok && role < minRole {
+				continue
+			}
+			actions = append(actions, action)
+		}
+		if len(actions) == 0 {
+			continue
+		}
+		resource.Actions = actions
 		resources[resource.group] = append(resources[resource.group], resource)
 	}
 	if role >= common.RoleAdminUser {
 		for _, definition := range authz.Catalog() {
+			if definition.Resource == authz.ResourceAudit && role < common.RoleRootUser {
+				continue
+			}
 			resource := AccessTokenResource{Resource: definition.Resource, LabelKey: definition.LabelKey}
 			for _, action := range definition.Actions {
 				if authz.Can(userID, role, authz.Permission{Resource: definition.Resource, Action: action.Action}) {

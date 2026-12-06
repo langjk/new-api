@@ -583,57 +583,60 @@ it('changing rows per page resets pagination and sends the selected page size', 
   )
 })
 
-it.each([10, 100])(
-  'role %i defaults to all audit records and can switch both ways',
-  async (role) => {
-    useAuthStore.getState().auth.setUser({
-      id: 1,
-      username: 'admin',
-      role,
-      permissions: { admin_permissions: { audit: { read: role === 10 } } },
-    })
-    const get = vi.spyOn(api, 'get').mockResolvedValue({
-      data: { success: true, data: { items: [], total: 0 } },
-    })
-    const client = new QueryClient({
-      defaultOptions: { queries: { retry: false } },
-    })
-    render(
-      <QueryClientProvider client={client}>
-        <AuditLogs />
-      </QueryClientProvider>
-    )
-    expect(screen.getByRole('tab', { name: 'All' })).toHaveAttribute(
-      'aria-selected',
-      'true'
-    )
-    await waitFor(() =>
-      expect(get).toHaveBeenCalledWith('/api/audit', expect.anything())
-    )
-    expect(get).not.toHaveBeenCalledWith('/api/audit/self', expect.anything())
-    await userEvent.click(screen.getByRole('tab', { name: 'Only Mine' }))
-    await waitFor(() =>
-      expect(get).toHaveBeenLastCalledWith('/api/audit/self', expect.anything())
-    )
-    expect(screen.getByRole('tab', { name: 'Only Mine' })).toHaveAttribute(
-      'aria-selected',
-      'true'
-    )
-    await userEvent.click(screen.getByRole('tab', { name: 'All' }))
-    await waitFor(() =>
-      expect(get).toHaveBeenLastCalledWith('/api/audit', expect.anything())
-    )
-    expect(screen.getByRole('tab', { name: 'All' })).toHaveAttribute(
-      'aria-selected',
-      'true'
-    )
-  }
-)
+it('super admin defaults to all audit records and can switch both ways', async () => {
+  useAuthStore.getState().auth.setUser({
+    id: 1,
+    username: 'root',
+    role: 100,
+    permissions: { admin_permissions: { audit: { read: false } } },
+  })
+  const get = vi.spyOn(api, 'get').mockResolvedValue({
+    data: { success: true, data: { items: [], total: 0 } },
+  })
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  })
+  render(
+    <QueryClientProvider client={client}>
+      <AuditLogs />
+    </QueryClientProvider>
+  )
+  expect(screen.getByRole('tab', { name: 'All' })).toHaveAttribute(
+    'aria-selected',
+    'true'
+  )
+  await waitFor(() =>
+    expect(get).toHaveBeenCalledWith('/api/audit', expect.anything())
+  )
+  expect(get).not.toHaveBeenCalledWith('/api/audit/self', expect.anything())
+  await userEvent.click(screen.getByRole('tab', { name: 'Only Mine' }))
+  await waitFor(() =>
+    expect(get).toHaveBeenLastCalledWith('/api/audit/self', expect.anything())
+  )
+  expect(screen.getByRole('tab', { name: 'Only Mine' })).toHaveAttribute(
+    'aria-selected',
+    'true'
+  )
+  await userEvent.click(screen.getByRole('tab', { name: 'All' }))
+  await waitFor(() =>
+    expect(get).toHaveBeenLastCalledWith('/api/audit', expect.anything())
+  )
+  expect(screen.getByRole('tab', { name: 'All' })).toHaveAttribute(
+    'aria-selected',
+    'true'
+  )
+})
 
-it.each([1, 10])(
-  'role %i without an audit grant queries only its own records without scope tabs',
-  async (role) => {
-    useAuthStore.getState().auth.setUser({ id: 2, username: 'alice', role })
+it.each([
+  { role: 1, permissions: undefined },
+  { role: 10, permissions: undefined },
+  { role: 10, permissions: { admin_permissions: { audit: { read: true } } } },
+])(
+  'non-root role $role queries only its own records without scope tabs',
+  async ({ role, permissions }) => {
+    useAuthStore
+      .getState()
+      .auth.setUser({ id: 2, username: 'alice', role, permissions })
     const get = vi.spyOn(api, 'get').mockResolvedValue({
       data: { success: true, data: { items: [], total: 0 } },
     })
@@ -657,13 +660,13 @@ it.each([1, 10])(
 )
 
 it('clears global records and open details on revocation, falls back to self, and refreshes permissions', async () => {
-  const admin = {
+  const rootUser = {
     id: 1,
-    username: 'admin',
-    role: 10,
+    username: 'root',
+    role: 100,
     permissions: { admin_permissions: { audit: { read: true } } },
   }
-  useAuthStore.getState().auth.setUser(admin)
+  useAuthStore.getState().auth.setUser(rootUser)
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   })
@@ -681,7 +684,8 @@ it('clears global records and open details on revocation, falls back to self, an
         data: {
           success: true,
           data: {
-            ...admin,
+            ...rootUser,
+            role: 10,
             permissions: { admin_permissions: { audit: { read: false } } },
           },
         },
