@@ -27,9 +27,15 @@ import type { OperationsSettings } from '../types'
 import { createSectionRegistry } from '../utils/section-registry'
 import { AzureDispatchRulesSection } from './azure-dispatch-rules'
 import { AzureTierSection } from './azure-tier-section'
+import { DispatcherSection } from './dispatcher-section'
 import { ProxyPoolSection } from './proxy-pool-section'
 
 const OPERATIONS_SECTIONS = [
+  {
+    id: 'dispatcher',
+    titleKey: 'Channel dispatcher',
+    build: (_settings: OperationsSettings) => <DispatcherSection />,
+  },
   {
     id: 'azure-dispatch-rules',
     titleKey: 'Azure dispatch rules',

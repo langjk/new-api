@@ -1,0 +1,1574 @@
+package model
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"math"
+	"slices"
+	"strconv"
+	"time"
+
+	"github.com/QuantumNous/new-api/common"
+	"github.com/google/uuid"
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
+	"gorm.io/gorm/logger"
+)
+
+const (
+	DispatchMetaWatermark         = "discover_watermark"
+	DispatchMetaManualV1          = "manual_dispatch_v1"
+	DispatchMetaLastRepushRequest = "last_repush_request"
+	DispatchMetaInstance          = "dispatch_instance"
+
+	DispatchSnapshotSites         = "downstream_sites"
+	DispatchSnapshotChannelTotals = "channel_totals"
+
+	DeadUsageRecheckSeconds   int64 = 86400
+	DeadUsageRecheckBatchSize       = 500
+	DownstreamHealthMaxAgeMs  int64 = (DeadUsageRecheckSeconds + 3600) * 1000
+)
+
+// DispatchMapping tracks the current delivery state of one (channel, downstream, downstream_group) leg.
+// Placeholder waiting rows use Downstream="-", DownstreamGroup="".
+type DispatchMapping struct {
+	Id              int     `json:"id" gorm:"primaryKey;autoIncrement"`
+	ChannelId       int     `json:"channel_id" gorm:"not null;uniqueIndex:idx_dispatch_mapping_target,priority:1"`
+	Downstream      string  `json:"downstream" gorm:"type:varchar(64);not null;uniqueIndex:idx_dispatch_mapping_target,priority:2;index:idx_dispatch_mapping_remote,priority:1"`
+	DownstreamGroup string  `json:"downstream_group" gorm:"type:varchar(191);not null;default:'';uniqueIndex:idx_dispatch_mapping_target,priority:3"`
+	Status          string  `json:"status" gorm:"type:varchar(24);not null;index:idx_dispatch_mapping_due,priority:1"`
+	RemoteChannelId *int    `json:"remote_channel_id" gorm:"index:idx_dispatch_mapping_remote,priority:2"`
+	UsedQuota       *int64  `json:"used_quota" gorm:"type:bigint"`
+	BanReason       *string `json:"ban_reason" gorm:"type:text"`
+	BanTime         *int64  `json:"ban_time" gorm:"type:bigint"`
+	IdentityId      *int    `json:"identity_id" gorm:"index"`
+	Attempts        int     `json:"attempts" gorm:"not null;default:0"`
+	Exhausted       bool    `json:"exhausted" gorm:"not null"`
+	NextAttemptAt   int64   `json:"next_attempt_at" gorm:"type:bigint;not null;default:0;index:idx_dispatch_mapping_due,priority:2"`
+	LastError       *string `json:"last_error" gorm:"type:text"`
+	CreatedAt       int64   `json:"created_at" gorm:"type:bigint;not null"`
+	UpdatedAt       int64   `json:"updated_at" gorm:"type:bigint;not null;index:idx_dispatch_mapping_due,priority:3"`
+}
+
+// DispatchHistory archives previously created downstream channels (e.g. before repush or group removal)
+// so their usage, status, and display continue to be tracked.
+type DispatchHistory struct {
+	Id              int     `json:"id" gorm:"primaryKey;autoIncrement"`
+	ChannelId       int     `json:"channel_id" gorm:"not null;index:idx_dispatch_history_channel"`
+	Downstream      string  `json:"downstream" gorm:"type:varchar(64);not null;index:idx_dispatch_history_remote,priority:1"`
+	DownstreamGroup string  `json:"downstream_group" gorm:"type:varchar(191);not null;default:''"`
+	Status          string  `json:"status" gorm:"type:varchar(24);not null;index"`
+	RemoteChannelId int     `json:"remote_channel_id" gorm:"not null;index:idx_dispatch_history_remote,priority:2"`
+	UsedQuota       *int64  `json:"used_quota" gorm:"type:bigint"`
+	BanReason       *string `json:"ban_reason" gorm:"type:text"`
+	BanTime         *int64  `json:"ban_time" gorm:"type:bigint"`
+	RetiredAt       int64   `json:"retired_at" gorm:"type:bigint;not null"`
+}
+
+// DispatchIdentity reserves a unique downstream channel name and optional proxy egress before POST.
+// Sequences are never recycled, preventing duplicate creation on uncertain retries.
+type DispatchIdentity struct {
+	Id          int    `json:"id" gorm:"primaryKey;autoIncrement"`
+	ChannelId   int    `json:"channel_id" gorm:"not null;uniqueIndex:idx_dispatch_identity_seq,priority:1"`
+	Sequence    int    `json:"sequence" gorm:"not null;uniqueIndex:idx_dispatch_identity_seq,priority:2"`
+	Name        string `json:"name" gorm:"type:varchar(191);not null;uniqueIndex"`
+	Attempted   bool   `json:"attempted" gorm:"not null"`
+	ProxyPoolId string `json:"proxy_pool_id" gorm:"type:varchar(64);not null;default:''"`
+	ProxyURL    string `json:"proxy_url" gorm:"type:text"`
+}
+
+// DispatchRemoteName caches the verified downstream channel name for display in dispatch_info.
+type DispatchRemoteName struct {
+	Downstream      string `json:"downstream" gorm:"type:varchar(64);primaryKey"`
+	RemoteChannelId int    `json:"remote_channel_id" gorm:"primaryKey"`
+	Name            string `json:"name" gorm:"type:varchar(191);not null"`
+}
+
+// DispatchChannelGroup remembers the last observed group string for each channel to detect manual edits.
+type DispatchChannelGroup struct {
+	ChannelId       int     `json:"channel_id" gorm:"primaryKey"`
+	GroupSeen       string  `json:"group_seen" gorm:"type:text"`
+	GroupBeforeDead *string `json:"group_before_dead" gorm:"type:text"`
+	UpdatedAt       int64   `json:"updated_at" gorm:"type:bigint;not null"`
+}
+
+// DispatchUsageSettlement tracks delayed final usage reconciliation for disabled downstream channels.
+type DispatchUsageSettlement struct {
+	Downstream      string `json:"downstream" gorm:"type:varchar(64);primaryKey"`
+	RemoteChannelId int    `json:"remote_channel_id" gorm:"primaryKey"`
+	DueAt           int64  `json:"due_at" gorm:"type:bigint;not null"`
+	CompletedAt     *int64 `json:"completed_at" gorm:"type:bigint"`
+}
+
+// DispatchDownstreamHealth persists the latest verified numeric status (1/2/3 or nil on failure)
+// independently of ban_reason text so master auto-disable only triggers when every leg is status=3.
+type DispatchDownstreamHealth struct {
+	Downstream      string `json:"downstream" gorm:"type:varchar(64);primaryKey"`
+	RemoteChannelId int    `json:"remote_channel_id" gorm:"primaryKey"`
+	Status          *int   `json:"status"`
+	CheckedAtMs     int64  `json:"checked_at_ms" gorm:"type:bigint;not null"`
+}
+
+// DispatchMeta stores key-value state flags (manual_dispatch_v1, last_repush_request, instance id).
+type DispatchMeta struct {
+	Key   string `json:"key" gorm:"type:varchar(128);primaryKey"`
+	Value string `json:"value" gorm:"type:text"`
+}
+
+// DispatchSnapshot stores sanitized dashboard aggregation snapshots (sites & channel_totals).
+type DispatchSnapshot struct {
+	Key       string   `json:"key" gorm:"type:varchar(64);primaryKey"`
+	Payload   LongText `json:"payload" gorm:"not null"`
+	UpdatedAt int64    `json:"updated_at" gorm:"type:bigint;not null"`
+}
+
+// DispatchDueItem represents a delivery item ready for execution.
+type DispatchDueItem struct {
+	ChannelId       int
+	Downstream      string
+	DownstreamGroup string
+	Attempts        int
+	RemoteChannelId *int
+}
+
+// DispatchDisplayRow extends mapping/history rows with resolved remote names for dispatch_info sync.
+type DispatchDisplayRow struct {
+	ChannelId       int
+	Downstream      string
+	DownstreamGroup string
+	Status          string
+	UsedQuota       *int64
+	RemoteChannelId *int
+	BanReason       *string
+	BanTime         *int64
+	LastError       *string
+	RemoteName      string
+}
+
+// DispatchDeadUsageRow represents a dead current or historical leg queued for settlement or daily audit.
+type DispatchDeadUsageRow struct {
+	SourceTable           string // "dispatch" | "dispatch_history"
+	HistoryId             int
+	ChannelId             int
+	Downstream            string
+	DownstreamGroup       string
+	RemoteChannelId       int
+	BanTime               *int64
+	SettlementCompletedAt *int64
+}
+
+// DispatchHealthObservation captures one polled downstream channel observation.
+type DispatchHealthObservation struct {
+	Downstream      string
+	RemoteChannelId int
+	Status          *int
+	CheckedAtMs     int64
+}
+
+// DispatchBindStats holds verified remote metadata when binding an existing downstream channel.
+type DispatchBindStats struct {
+	Status            int
+	ActivationPending bool
+	UsedQuota         *int64
+	BanReason         *string
+	BanTime           *int64
+	Name              string
+}
+
+func silentDB() *gorm.DB {
+	return DB.Session(&gorm.Session{Logger: logger.Default.LogMode(logger.Silent)})
+}
+
+func truncateString(s string, maxLen int) string {
+	runes := []rune(s)
+	if len(runes) <= maxLen {
+		return s
+	}
+	return string(runes[:maxLen])
+}
+
+func GetDispatchSnapshot(key string) (string, error) {
+	var snap DispatchSnapshot
+	err := silentDB().Where(&DispatchSnapshot{Key: key}).First(&snap).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return "", nil
+	}
+	return string(snap.Payload), err
+}
+
+func SaveDispatchSnapshot(key string, payload string, now int64) error {
+	row := DispatchSnapshot{
+		Key:       key,
+		Payload:   LongText(payload),
+		UpdatedAt: now,
+	}
+	return silentDB().Clauses(clause.OnConflict{
+		Columns:   []clause.Column{{Name: "key"}},
+		DoUpdates: clause.AssignmentColumns([]string{"payload", "updated_at"}),
+	}).Create(&row).Error
+}
+
+func GetDispatchMeta(key string) (string, bool, error) {
+	var row DispatchMeta
+	err := silentDB().Where(&DispatchMeta{Key: key}).First(&row).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	return row.Value, true, nil
+}
+
+func SetDispatchMeta(key string, value string) error {
+	return setDispatchMetaTx(silentDB(), key, value)
+}
+
+func setDispatchMetaTx(tx *gorm.DB, key string, value string) error {
+	row := DispatchMeta{Key: key, Value: value}
+	return tx.Clauses(clause.OnConflict{
+		Columns:   []clause.Column{{Name: "key"}},
+		DoUpdates: clause.AssignmentColumns([]string{"value"}),
+	}).Create(&row).Error
+}
+
+func EnsureDispatchInstanceMeta() error {
+	row := DispatchMeta{Key: DispatchMetaInstance, Value: uuid.NewString()}
+	return silentDB().Clauses(clause.OnConflict{DoNothing: true}).Create(&row).Error
+}
+
+func GetDispatchGroupSeen(channelID int) (string, bool, error) {
+	var row DispatchChannelGroup
+	err := silentDB().Where("channel_id = ?", channelID).First(&row).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	return row.GroupSeen, true, nil
+}
+
+func SetDispatchGroupSeen(channelID int, group string) error {
+	now := time.Now().Unix()
+	row := DispatchChannelGroup{ChannelId: channelID, GroupSeen: group, UpdatedAt: now}
+	return silentDB().Clauses(clause.OnConflict{
+		Columns:   []clause.Column{{Name: "channel_id"}},
+		DoUpdates: clause.AssignmentColumns([]string{"group_seen", "updated_at"}),
+	}).Create(&row).Error
+}
+
+func GetDispatchGroupBeforeDead(channelID int) (string, bool, error) {
+	var row DispatchChannelGroup
+	err := silentDB().Where("channel_id = ?", channelID).First(&row).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) || row.GroupBeforeDead == nil {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	return *row.GroupBeforeDead, true, nil
+}
+
+func AllDispatchTrackedChannelIDs() ([]int, error) {
+	var ids []int
+	err := silentDB().Model(&DispatchChannelGroup{}).Pluck("channel_id", &ids).Error
+	return ids, err
+}
+
+func ForgetDispatchChannel(channelID int) error {
+	return silentDB().Transaction(func(tx *gorm.DB) error {
+		if err := tx.Where("channel_id = ?", channelID).Delete(&DispatchMapping{}).Error; err != nil {
+			return err
+		}
+		if err := tx.Where("channel_id = ?", channelID).Delete(&DispatchChannelGroup{}).Error; err != nil {
+			return err
+		}
+		if err := tx.Where("channel_id = ?", channelID).Delete(&DispatchHistory{}).Error; err != nil {
+			return err
+		}
+		return nil
+	})
+}
+
+func PauseLegacyDispatchDeliveries(groups map[int]string) (int64, error) {
+	var paused int64
+	err := silentDB().Transaction(func(tx *gorm.DB) error {
+		var existing DispatchMeta
+		err := tx.Where(&DispatchMeta{Key: DispatchMetaManualV1}).First(&existing).Error
+		if err == nil {
+			return nil
+		}
+		if !errors.Is(err, gorm.ErrRecordNotFound) {
+			return err
+		}
+		res := tx.Model(&DispatchMapping{}).
+			Where("downstream <> ? AND remote_channel_id IS NULL AND status IN ?", "-", []string{"pending", "failed"}).
+			Update("status", "paused")
+		if res.Error != nil {
+			return res.Error
+		}
+		paused = res.RowsAffected
+		now := time.Now().Unix()
+		for cid, grp := range groups {
+			row := DispatchChannelGroup{ChannelId: cid, GroupSeen: grp, UpdatedAt: now}
+			if err := tx.Clauses(clause.OnConflict{
+				Columns:   []clause.Column{{Name: "channel_id"}},
+				DoUpdates: clause.AssignmentColumns([]string{"group_seen", "updated_at"}),
+			}).Create(&row).Error; err != nil {
+				return err
+			}
+		}
+		return setDispatchMetaTx(tx, DispatchMetaManualV1, "1")
+	})
+	return paused, err
+}
+
+func ResumeManualDispatchRoutes(channelID int, targets [][2]string) error {
+	if len(targets) == 0 {
+		return nil
+	}
+	now := time.Now().Unix()
+	return silentDB().Transaction(func(tx *gorm.DB) error {
+		for _, target := range targets {
+			if err := tx.Model(&DispatchMapping{}).
+				Where("channel_id = ? AND downstream = ? AND downstream_group = ? AND status = ?",
+					channelID, target[0], target[1], "paused").
+				Updates(map[string]any{
+					"status":          "pending",
+					"exhausted":       false,
+					"next_attempt_at": 0,
+					"updated_at":      now,
+				}).Error; err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+func PauseDispatchBindingTarget(channelID int, downstream string, group string) error {
+	return silentDB().Model(&DispatchMapping{}).
+		Where("channel_id = ? AND downstream = ? AND downstream_group = ? AND remote_channel_id IS NULL AND status IN ?",
+			channelID, downstream, group, []string{"pending", "failed"}).
+		Update("status", "paused").Error
+}
+
+func GetDispatchMapping(channelID int, downstream string, group string) (*DispatchMapping, error) {
+	var row DispatchMapping
+	err := silentDB().Where("channel_id = ? AND downstream = ? AND downstream_group = ?",
+		channelID, downstream, group).First(&row).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &row, nil
+}
+
+func DispatchMappingsForChannel(channelID int) ([]DispatchMapping, error) {
+	var rows []DispatchMapping
+	err := silentDB().Where("channel_id = ? AND downstream <> ?", channelID, "-").Find(&rows).Error
+	return rows, err
+}
+
+func ReconcileDispatchRoute(channelID int, downstream string, group string) (string, error) {
+	now := time.Now().Unix()
+	var action string
+	err := silentDB().Transaction(func(tx *gorm.DB) error {
+		var existing DispatchMapping
+		err := tx.Where("channel_id = ? AND downstream = ? AND downstream_group = ?",
+			channelID, downstream, group).First(&existing).Error
+		if err == nil {
+			if existing.Status == "orphan" {
+				if err := tx.Model(&DispatchMapping{}).Where("id = ?", existing.Id).Updates(map[string]any{
+					"status":            "pending",
+					"remote_channel_id": nil,
+					"attempts":          0,
+					"exhausted":         false,
+					"next_attempt_at":   0,
+					"last_error":        nil,
+					"updated_at":        now,
+				}).Error; err != nil {
+					return err
+				}
+				action = "revive"
+				return nil
+			}
+			action = "skip"
+			return nil
+		}
+		if !errors.Is(err, gorm.ErrRecordNotFound) {
+			return err
+		}
+
+		// Reclaim most recent live archived channel for the same target when a group is re-added.
+		var live DispatchHistory
+		err = tx.Where("channel_id = ? AND downstream = ? AND downstream_group = ? AND status = ?",
+			channelID, downstream, group, "ok").Order("id DESC").First(&live).Error
+		if err == nil {
+			rid := live.RemoteChannelId
+			reclaimed := DispatchMapping{
+				ChannelId:       channelID,
+				Downstream:      downstream,
+				DownstreamGroup: group,
+				Status:          "ok",
+				RemoteChannelId: &rid,
+				UsedQuota:       live.UsedQuota,
+				BanReason:       live.BanReason,
+				BanTime:         live.BanTime,
+				Attempts:        1,
+				Exhausted:       false,
+				NextAttemptAt:   0,
+				CreatedAt:       now,
+				UpdatedAt:       now,
+			}
+			if err := tx.Create(&reclaimed).Error; err != nil {
+				return err
+			}
+			if err := tx.Delete(&DispatchHistory{}, live.Id).Error; err != nil {
+				return err
+			}
+			action = "reclaim"
+			return nil
+		}
+		if !errors.Is(err, gorm.ErrRecordNotFound) {
+			return err
+		}
+
+		row := DispatchMapping{
+			ChannelId:       channelID,
+			Downstream:      downstream,
+			DownstreamGroup: group,
+			Status:          "pending",
+			Attempts:        0,
+			Exhausted:       false,
+			NextAttemptAt:   0,
+			CreatedAt:       now,
+			UpdatedAt:       now,
+		}
+		if err := tx.Create(&row).Error; err != nil {
+			return err
+		}
+		action = "new"
+		return nil
+	})
+	return action, err
+}
+
+func AddPendingDispatchMapping(channelID int, downstream string, group string) error {
+	now := time.Now().Unix()
+	row := DispatchMapping{
+		ChannelId:       channelID,
+		Downstream:      downstream,
+		DownstreamGroup: group,
+		Status:          "pending",
+		Attempts:        0,
+		Exhausted:       false,
+		NextAttemptAt:   0,
+		CreatedAt:       now,
+		UpdatedAt:       now,
+	}
+	return silentDB().Create(&row).Error
+}
+
+func ArchiveDispatchMapping(channelID int, downstream string, group string) error {
+	now := time.Now().Unix()
+	return silentDB().Transaction(func(tx *gorm.DB) error {
+		var row DispatchMapping
+		err := tx.Where("channel_id = ? AND downstream = ? AND downstream_group = ?",
+			channelID, downstream, group).First(&row).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if row.RemoteChannelId == nil {
+			attempted := false
+			if row.IdentityId != nil {
+				var identity DispatchIdentity
+				if err := tx.First(&identity, *row.IdentityId).Error; err == nil {
+					attempted = identity.Attempted
+				}
+			}
+			if attempted || (row.IdentityId == nil && row.Attempts > 0) {
+				return tx.Model(&DispatchMapping{}).Where("id = ?", row.Id).Update("status", "paused").Error
+			}
+		} else {
+			status := "ok"
+			if row.Status == "dead" {
+				status = "dead"
+			}
+			hist := DispatchHistory{
+				ChannelId:       row.ChannelId,
+				Downstream:      row.Downstream,
+				DownstreamGroup: row.DownstreamGroup,
+				Status:          status,
+				RemoteChannelId: *row.RemoteChannelId,
+				UsedQuota:       row.UsedQuota,
+				BanReason:       row.BanReason,
+				BanTime:         row.BanTime,
+				RetiredAt:       now,
+			}
+			if err := tx.Create(&hist).Error; err != nil {
+				return err
+			}
+		}
+		return tx.Delete(&DispatchMapping{}, row.Id).Error
+	})
+}
+
+func CanRetargetDispatchGroup(channelID int, downstream string, group string) (bool, error) {
+	row, err := GetDispatchMapping(channelID, downstream, group)
+	if err != nil || row == nil || row.RemoteChannelId != nil {
+		return true, err
+	}
+	if row.IdentityId != nil {
+		var identity DispatchIdentity
+		if err := silentDB().First(&identity, *row.IdentityId).Error; err != nil {
+			return false, nil
+		}
+		return !identity.Attempted, nil
+	}
+	if row.Attempts > 0 {
+		lastErr := ""
+		if row.LastError != nil {
+			lastErr = *row.LastError
+		}
+		if !containsString(lastErr, "分组与 Base URL 不匹配") {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+func containsString(haystack string, needle string) bool {
+	if needle == "" {
+		return true
+	}
+	for i := 0; i+len(needle) <= len(haystack); i++ {
+		if haystack[i:i+len(needle)] == needle {
+			return true
+		}
+	}
+	return false
+}
+
+func RenameDispatchGroupMapping(channelID int, downstream string, oldGroup string, newGroup string) error {
+	now := time.Now().Unix()
+	return silentDB().Model(&DispatchMapping{}).
+		Where("channel_id = ? AND downstream = ? AND downstream_group = ?", channelID, downstream, oldGroup).
+		Updates(map[string]any{
+			"downstream_group": newGroup,
+			"status":           "pending",
+			"attempts":         0,
+			"exhausted":        false,
+			"next_attempt_at":  0,
+			"last_error":       nil,
+			"updated_at":       now,
+		}).Error
+}
+
+func ArchiveAndResetDispatchMapping(channelID int, downstream string, group string, requestID *int) error {
+	now := time.Now().Unix()
+	return silentDB().Transaction(func(tx *gorm.DB) error {
+		var row DispatchMapping
+		err := tx.Where("channel_id = ? AND downstream = ? AND downstream_group = ?",
+			channelID, downstream, group).First(&row).Error
+		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+			return err
+		}
+		if err == nil {
+			if row.RemoteChannelId != nil {
+				hist := DispatchHistory{
+					ChannelId:       row.ChannelId,
+					Downstream:      row.Downstream,
+					DownstreamGroup: row.DownstreamGroup,
+					Status:          row.Status,
+					RemoteChannelId: *row.RemoteChannelId,
+					UsedQuota:       row.UsedQuota,
+					BanReason:       row.BanReason,
+					BanTime:         row.BanTime,
+					RetiredAt:       now,
+				}
+				if err := tx.Create(&hist).Error; err != nil {
+					return err
+				}
+				if err := tx.Model(&DispatchMapping{}).Where("id = ?", row.Id).Updates(map[string]any{
+					"status":            "pending",
+					"remote_channel_id": nil,
+					"used_quota":        nil,
+					"ban_reason":        nil,
+					"ban_time":          nil,
+					"identity_id":       nil,
+					"attempts":          0,
+					"exhausted":         false,
+					"next_attempt_at":   0,
+					"last_error":        nil,
+					"updated_at":        now,
+				}).Error; err != nil {
+					return err
+				}
+			} else if row.Status == "paused" || row.Status == "failed" {
+				if err := tx.Model(&DispatchMapping{}).Where("id = ?", row.Id).Updates(map[string]any{
+					"status":          "pending",
+					"exhausted":       false,
+					"next_attempt_at": 0,
+					"last_error":      nil,
+					"updated_at":      now,
+				}).Error; err != nil {
+					return err
+				}
+			}
+		}
+		if requestID != nil {
+			if err := setDispatchMetaTx(tx, DispatchMetaLastRepushRequest, strconv.Itoa(*requestID)); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+func ReserveDispatchIdentity(channelID int, downstream string, group string, namePrefix string) (*DispatchIdentity, error) {
+	var identity DispatchIdentity
+	err := silentDB().Transaction(func(tx *gorm.DB) error {
+		var ch Channel
+		if err := lockForUpdate(tx).Select("id").First(&ch, channelID).Error; err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+			return err
+		}
+		var row DispatchMapping
+		if err := tx.Where("channel_id = ? AND downstream = ? AND downstream_group = ?",
+			channelID, downstream, group).First(&row).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return errors.New("dispatch mapping missing")
+			}
+			return err
+		}
+		if row.IdentityId != nil {
+			return tx.First(&identity, *row.IdentityId).Error
+		}
+		if row.Attempts > 0 {
+			return errors.New("legacy attempt has no unique identity; manual reconciliation required")
+		}
+		var maxSeq int
+		if err := tx.Model(&DispatchIdentity{}).Where("channel_id = ?", channelID).
+			Select("COALESCE(MAX(sequence), 0)").Scan(&maxSeq).Error; err != nil {
+			return err
+		}
+		seq := maxSeq + 1
+		var name string
+		for range 16 {
+			var buf [16]byte
+			if _, err := rand.Read(buf[:]); err != nil {
+				return err
+			}
+			candidate := namePrefix + hex.EncodeToString(buf[:])
+			var count int64
+			if err := tx.Model(&DispatchIdentity{}).Where("name = ?", candidate).Count(&count).Error; err != nil {
+				return err
+			}
+			if count == 0 {
+				name = candidate
+				break
+			}
+		}
+		if name == "" {
+			return errors.New("failed to allocate unique dispatch identity name")
+		}
+		identity = DispatchIdentity{
+			ChannelId: channelID,
+			Sequence:  seq,
+			Name:      name,
+			Attempted: false,
+		}
+		if err := tx.Create(&identity).Error; err != nil {
+			return err
+		}
+		return tx.Model(&DispatchMapping{}).Where("id = ?", row.Id).Update("identity_id", identity.Id).Error
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &identity, nil
+}
+
+func GetDispatchIdentity(identityID int) (*DispatchIdentity, error) {
+	var identity DispatchIdentity
+	err := silentDB().First(&identity, identityID).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, nil
+	}
+	return &identity, err
+}
+
+func AssignDispatchIdentityProxy(identityID int, proxyID string, proxyURL string) (bool, error) {
+	res := silentDB().Model(&DispatchIdentity{}).
+		Where("id = ? AND attempted = ?", identityID, false).
+		Updates(map[string]any{"proxy_pool_id": proxyID, "proxy_url": proxyURL})
+	return res.RowsAffected == 1, res.Error
+}
+
+func BeginDispatchIdentityPost(identityID int, expectedProxy *string) (bool, error) {
+	query := silentDB().Model(&DispatchIdentity{}).Where("id = ? AND attempted = ?", identityID, false)
+	if expectedProxy != nil {
+		query = query.Where("proxy_url = ?", *expectedProxy)
+	}
+	res := query.Update("attempted", true)
+	return res.RowsAffected == 1, res.Error
+}
+
+func ReleaseRejectedDispatchPost(identityID int) error {
+	return silentDB().Model(&DispatchIdentity{}).Where("id = ?", identityID).Update("attempted", false).Error
+}
+
+func DispatchHistoryRemoteIDs(channelID int, downstream string, group string) ([]int, error) {
+	var ids []int
+	err := silentDB().Model(&DispatchHistory{}).
+		Where("channel_id = ? AND downstream = ? AND downstream_group = ?", channelID, downstream, group).
+		Pluck("remote_channel_id", &ids).Error
+	return ids, err
+}
+
+// DispatchChannelTotalQuota computes the exact sum of current (ok/dead) and historical used_quota,
+// returning overflow=true if the sum exceeds math.MaxInt64.
+func DispatchChannelTotalQuota(channelID int) (int64, bool, error) {
+	var mappings []DispatchMapping
+	if err := silentDB().Select("used_quota").
+		Where("channel_id = ? AND downstream <> ? AND status IN ? AND used_quota IS NOT NULL",
+			channelID, "-", []string{"ok", "dead"}).Find(&mappings).Error; err != nil {
+		return 0, false, err
+	}
+	var histories []DispatchHistory
+	if err := silentDB().Select("used_quota").
+		Where("channel_id = ? AND used_quota IS NOT NULL", channelID).Find(&histories).Error; err != nil {
+		return 0, false, err
+	}
+	var total int64
+	for _, m := range mappings {
+		if m.UsedQuota == nil {
+			continue
+		}
+		if *m.UsedQuota < 0 || *m.UsedQuota > math.MaxInt64-total {
+			return 0, true, nil
+		}
+		total += *m.UsedQuota
+	}
+	for _, h := range histories {
+		if h.UsedQuota == nil {
+			continue
+		}
+		if *h.UsedQuota < 0 || *h.UsedQuota > math.MaxInt64-total {
+			return 0, true, nil
+		}
+		total += *h.UsedQuota
+	}
+	return total, false, nil
+}
+
+func LiveDispatchHistoryRows() ([]DispatchHistory, error) {
+	var rows []DispatchHistory
+	err := silentDB().Where("status = ?", "ok").Find(&rows).Error
+	return rows, err
+}
+
+func UpdateDispatchHistoryStats(historyID int, usedQuota *int64, banReason *string, banTime *int64, status string) error {
+	updates := map[string]any{
+		"ban_reason": banReason,
+		"ban_time":   banTime,
+		"status":     status,
+	}
+	if usedQuota != nil {
+		updates["used_quota"] = *usedQuota
+	}
+	return silentDB().Model(&DispatchHistory{}).Where("id = ?", historyID).Updates(updates).Error
+}
+
+func MarkDispatchWaiting(channelID int, reason string) error {
+	now := time.Now().Unix()
+	msg := truncateString(reason, 2000)
+	row := DispatchMapping{
+		ChannelId:       channelID,
+		Downstream:      "-",
+		DownstreamGroup: "",
+		Status:          "waiting",
+		LastError:       &msg,
+		CreatedAt:       now,
+		UpdatedAt:       now,
+	}
+	return silentDB().Clauses(clause.OnConflict{
+		Columns:   []clause.Column{{Name: "channel_id"}, {Name: "downstream"}, {Name: "downstream_group"}},
+		DoUpdates: clause.AssignmentColumns([]string{"status", "last_error", "updated_at"}),
+	}).Create(&row).Error
+}
+
+func ClearDispatchWaiting(channelID int) error {
+	return silentDB().Where("channel_id = ? AND downstream = ? AND status = ?", channelID, "-", "waiting").
+		Delete(&DispatchMapping{}).Error
+}
+
+func BindExistingDispatchChannel(channelID int, downstream string, group string, remoteID int, stats DispatchBindStats) error {
+	return silentDB().Transaction(func(tx *gorm.DB) error {
+		var ch Channel
+		if err := lockForUpdate(tx).Select("id").First(&ch, channelID).Error; err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+			return err
+		}
+		var existing DispatchMapping
+		err := tx.Where("channel_id = ? AND downstream = ? AND downstream_group = ?",
+			channelID, downstream, group).First(&existing).Error
+		hasExisting := err == nil
+		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+			return err
+		}
+		if hasExisting && existing.RemoteChannelId != nil && *existing.RemoteChannelId != remoteID {
+			return errors.New("This target already has a different downstream channel")
+		}
+
+		claimed := false
+		var mappingOwners []DispatchMapping
+		if err := tx.Select("channel_id").Where("downstream = ? AND remote_channel_id = ?", downstream, remoteID).
+			Find(&mappingOwners).Error; err != nil {
+			return err
+		}
+		for _, owner := range mappingOwners {
+			if owner.ChannelId != channelID {
+				return errors.New("Downstream channel is already bound to another channel")
+			}
+			claimed = true
+		}
+		var historyOwners []DispatchHistory
+		if err := tx.Select("channel_id").Where("downstream = ? AND remote_channel_id = ?", downstream, remoteID).
+			Find(&historyOwners).Error; err != nil {
+			return err
+		}
+		for _, owner := range historyOwners {
+			if owner.ChannelId != channelID {
+				return errors.New("Downstream channel is already bound to another channel")
+			}
+			claimed = true
+		}
+		if claimed {
+			return nil
+		}
+
+		if hasExisting && existing.IdentityId == nil && existing.Attempts > 0 {
+			return errors.New("An uncertain creation must be reconciled before binding a different channel")
+		}
+		if hasExisting && existing.IdentityId != nil {
+			var identity DispatchIdentity
+			if err := tx.First(&identity, *existing.IdentityId).Error; err == nil {
+				if identity.Attempted && identity.Name != stats.Name {
+					return errors.New("An uncertain creation must be reconciled before binding a different channel")
+				}
+			}
+		}
+
+		now := time.Now().Unix()
+		status := "dead"
+		if stats.Status == 1 || stats.ActivationPending {
+			status = "ok"
+		}
+		rid := remoteID
+		if hasExisting {
+			if err := tx.Model(&DispatchMapping{}).Where("id = ?", existing.Id).Updates(map[string]any{
+				"status":            status,
+				"remote_channel_id": &rid,
+				"used_quota":        stats.UsedQuota,
+				"ban_reason":        stats.BanReason,
+				"ban_time":          stats.BanTime,
+				"last_error":        nil,
+				"exhausted":         false,
+				"next_attempt_at":   0,
+				"updated_at":        now,
+			}).Error; err != nil {
+				return err
+			}
+		} else {
+			row := DispatchMapping{
+				ChannelId:       channelID,
+				Downstream:      downstream,
+				DownstreamGroup: group,
+				Status:          status,
+				RemoteChannelId: &rid,
+				UsedQuota:       stats.UsedQuota,
+				BanReason:       stats.BanReason,
+				BanTime:         stats.BanTime,
+				CreatedAt:       now,
+				UpdatedAt:       now,
+			}
+			if err := tx.Create(&row).Error; err != nil {
+				return err
+			}
+		}
+		if stats.Name != "" {
+			rn := DispatchRemoteName{Downstream: downstream, RemoteChannelId: remoteID, Name: stats.Name}
+			if err := tx.Clauses(clause.OnConflict{
+				Columns:   []clause.Column{{Name: "downstream"}, {Name: "remote_channel_id"}},
+				DoUpdates: clause.AssignmentColumns([]string{"name"}),
+			}).Create(&rn).Error; err != nil {
+				return err
+			}
+		}
+		return tx.Where("channel_id = ? AND downstream = ? AND status = ?", channelID, "-", "waiting").
+			Delete(&DispatchMapping{}).Error
+	})
+}
+
+func ClaimDueDispatchMappings(limit int, enabledDownstreams []string) ([]DispatchDueItem, error) {
+	if enabledDownstreams != nil && len(enabledDownstreams) == 0 {
+		return nil, nil
+	}
+	now := time.Now().Unix()
+	query := silentDB().Model(&DispatchMapping{}).
+		Where("status IN ? AND exhausted = ? AND next_attempt_at <= ? AND downstream <> ?",
+			[]string{"pending", "failed"}, false, now, "-")
+	if enabledDownstreams != nil {
+		query = query.Where("downstream IN ?", enabledDownstreams)
+	}
+	var rows []DispatchMapping
+	err := query.Order("updated_at ASC, channel_id ASC, downstream ASC, downstream_group ASC").
+		Limit(limit).Find(&rows).Error
+	if err != nil {
+		return nil, err
+	}
+	out := make([]DispatchDueItem, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, DispatchDueItem{
+			ChannelId:       r.ChannelId,
+			Downstream:      r.Downstream,
+			DownstreamGroup: r.DownstreamGroup,
+			Attempts:        r.Attempts,
+			RemoteChannelId: r.RemoteChannelId,
+		})
+	}
+	return out, nil
+}
+
+func MarkDispatchOK(channelID int, downstream string, group string, remoteID *int, note *string) error {
+	now := time.Now().Unix()
+	return silentDB().Transaction(func(tx *gorm.DB) error {
+		var row DispatchMapping
+		if err := tx.Where("channel_id = ? AND downstream = ? AND downstream_group = ?",
+			channelID, downstream, group).First(&row).Error; err != nil {
+			return err
+		}
+		if remoteID != nil && row.IdentityId != nil {
+			var identity DispatchIdentity
+			if err := tx.First(&identity, *row.IdentityId).Error; err == nil && identity.Name != "" {
+				rn := DispatchRemoteName{Downstream: downstream, RemoteChannelId: *remoteID, Name: identity.Name}
+				if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&rn).Error; err != nil {
+					return err
+				}
+			}
+		}
+		var trimmedNote *string
+		if note != nil && *note != "" {
+			v := truncateString(*note, 2000)
+			trimmedNote = &v
+		}
+		return tx.Model(&DispatchMapping{}).Where("id = ?", row.Id).Updates(map[string]any{
+			"status":            "ok",
+			"remote_channel_id": remoteID,
+			"attempts":          row.Attempts + 1,
+			"exhausted":         false,
+			"last_error":        trimmedNote,
+			"updated_at":        now,
+		}).Error
+	})
+}
+
+func MarkDispatchRetry(channelID int, downstream string, group string, errMsg string, nextAt int64, countAttempt bool) error {
+	now := time.Now().Unix()
+	msg := truncateString(errMsg, 2000)
+	updates := map[string]any{
+		"status":          "failed",
+		"exhausted":       false,
+		"next_attempt_at": nextAt,
+		"last_error":      &msg,
+		"updated_at":      now,
+	}
+	if countAttempt {
+		updates["attempts"] = gorm.Expr("attempts + 1")
+	}
+	return silentDB().Model(&DispatchMapping{}).
+		Where("channel_id = ? AND downstream = ? AND downstream_group = ?", channelID, downstream, group).
+		Updates(updates).Error
+}
+
+func MarkDispatchExhausted(channelID int, downstream string, group string, errMsg string) error {
+	now := time.Now().Unix()
+	msg := truncateString("[exhausted] "+errMsg, 2000)
+	return silentDB().Model(&DispatchMapping{}).
+		Where("channel_id = ? AND downstream = ? AND downstream_group = ?", channelID, downstream, group).
+		Updates(map[string]any{
+			"status":     "failed",
+			"attempts":   gorm.Expr("attempts + 1"),
+			"exhausted":  true,
+			"last_error": &msg,
+			"updated_at": now,
+		}).Error
+}
+
+func MarkDispatchDead(channelID int, downstream string, group string) error {
+	now := time.Now().Unix()
+	return silentDB().Model(&DispatchMapping{}).
+		Where("channel_id = ? AND downstream = ? AND downstream_group = ?", channelID, downstream, group).
+		Updates(map[string]any{"status": "dead", "updated_at": now}).Error
+}
+
+func RestoreActiveDispatchMapping(downstream string, remoteID int) (int64, error) {
+	var changed int64
+	err := silentDB().Transaction(func(tx *gorm.DB) error {
+		res1 := tx.Model(&DispatchMapping{}).
+			Where("downstream = ? AND remote_channel_id = ? AND status = ?", downstream, remoteID, "dead").
+			Updates(map[string]any{"status": "ok", "ban_reason": nil, "ban_time": nil})
+		if res1.Error != nil {
+			return res1.Error
+		}
+		res2 := tx.Model(&DispatchHistory{}).
+			Where("downstream = ? AND remote_channel_id = ? AND status = ?", downstream, remoteID, "dead").
+			Updates(map[string]any{"status": "ok", "ban_reason": nil, "ban_time": nil})
+		if res2.Error != nil {
+			return res2.Error
+		}
+		if err := tx.Where("downstream = ? AND remote_channel_id = ?", downstream, remoteID).
+			Delete(&DispatchUsageSettlement{}).Error; err != nil {
+			return err
+		}
+		changed = res1.RowsAffected + res2.RowsAffected
+		return nil
+	})
+	return changed, err
+}
+
+func OKDispatchMappings() ([]DispatchMapping, error) {
+	var rows []DispatchMapping
+	err := silentDB().Where("status = ? AND downstream <> ?", "ok", "-").Find(&rows).Error
+	return rows, err
+}
+
+func OrphanDispatchMappings() ([]DispatchMapping, error) {
+	var rows []DispatchMapping
+	err := silentDB().Where("status = ?", "orphan").Find(&rows).Error
+	return rows, err
+}
+
+func SetDispatchRemoteID(channelID int, downstream string, group string, remoteID int) error {
+	now := time.Now().Unix()
+	return silentDB().Model(&DispatchMapping{}).
+		Where("channel_id = ? AND downstream = ? AND downstream_group = ?", channelID, downstream, group).
+		Updates(map[string]any{"remote_channel_id": remoteID, "updated_at": now}).Error
+}
+
+func SetDispatchStats(channelID int, downstream string, group string, usedQuota *int64, banReason *string, banTime *int64) error {
+	updates := map[string]any{
+		"ban_reason": banReason,
+		"ban_time":   banTime,
+	}
+	if usedQuota != nil {
+		updates["used_quota"] = *usedQuota
+	}
+	return silentDB().Model(&DispatchMapping{}).
+		Where("channel_id = ? AND downstream = ? AND downstream_group = ?", channelID, downstream, group).
+		Updates(updates).Error
+}
+
+func AllDispatchDisplayRows() ([]DispatchDisplayRow, []DispatchDisplayRow, error) {
+	var mappings []DispatchMapping
+	if err := silentDB().Find(&mappings).Error; err != nil {
+		return nil, nil, err
+	}
+	var histories []DispatchHistory
+	if err := silentDB().Order("id ASC").Find(&histories).Error; err != nil {
+		return nil, nil, err
+	}
+	var remoteNames []DispatchRemoteName
+	if err := silentDB().Find(&remoteNames).Error; err != nil {
+		return nil, nil, err
+	}
+	type remoteKey struct {
+		ds  string
+		rid int
+	}
+	nameByRemote := make(map[remoteKey]string, len(remoteNames))
+	for _, rn := range remoteNames {
+		nameByRemote[remoteKey{ds: rn.Downstream, rid: rn.RemoteChannelId}] = rn.Name
+	}
+
+	identityIDs := make([]int, 0)
+	for _, m := range mappings {
+		if m.IdentityId != nil {
+			identityIDs = append(identityIDs, *m.IdentityId)
+		}
+	}
+	nameByIdentity := make(map[int]string)
+	if len(identityIDs) > 0 {
+		var identities []DispatchIdentity
+		if err := silentDB().Select("id", "name").Where("id IN ?", identityIDs).Find(&identities).Error; err != nil {
+			return nil, nil, err
+		}
+		for _, id := range identities {
+			nameByIdentity[id.Id] = id.Name
+		}
+	}
+
+	currentRows := make([]DispatchDisplayRow, 0, len(mappings))
+	for _, m := range mappings {
+		remoteName := ""
+		if m.RemoteChannelId != nil {
+			remoteName = nameByRemote[remoteKey{ds: m.Downstream, rid: *m.RemoteChannelId}]
+		}
+		if remoteName == "" && m.IdentityId != nil {
+			remoteName = nameByIdentity[*m.IdentityId]
+		}
+		currentRows = append(currentRows, DispatchDisplayRow{
+			ChannelId:       m.ChannelId,
+			Downstream:      m.Downstream,
+			DownstreamGroup: m.DownstreamGroup,
+			Status:          m.Status,
+			UsedQuota:       m.UsedQuota,
+			RemoteChannelId: m.RemoteChannelId,
+			BanReason:       m.BanReason,
+			BanTime:         m.BanTime,
+			LastError:       m.LastError,
+			RemoteName:      remoteName,
+		})
+	}
+	historyRows := make([]DispatchDisplayRow, 0, len(histories))
+	for _, h := range histories {
+		rid := h.RemoteChannelId
+		historyRows = append(historyRows, DispatchDisplayRow{
+			ChannelId:       h.ChannelId,
+			Downstream:      h.Downstream,
+			DownstreamGroup: h.DownstreamGroup,
+			Status:          h.Status,
+			UsedQuota:       h.UsedQuota,
+			RemoteChannelId: &rid,
+			BanReason:       h.BanReason,
+			BanTime:         h.BanTime,
+			RemoteName:      nameByRemote[remoteKey{ds: h.Downstream, rid: h.RemoteChannelId}],
+		})
+	}
+	return currentRows, historyRows, nil
+}
+
+func DeadDispatchUsageRows(force bool, downstreams map[string]bool) ([]DispatchDeadUsageRow, error) {
+	cutoff := time.Now().Unix() - DeadUsageRecheckSeconds
+	var settlements []DispatchUsageSettlement
+	if err := silentDB().Find(&settlements).Error; err != nil {
+		return nil, err
+	}
+	var healthRows []DispatchDownstreamHealth
+	if err := silentDB().Find(&healthRows).Error; err != nil {
+		return nil, err
+	}
+	type remoteKey struct {
+		ds  string
+		rid int
+	}
+	settledMap := make(map[remoteKey]*int64, len(settlements))
+	for _, s := range settlements {
+		settledMap[remoteKey{ds: s.Downstream, rid: s.RemoteChannelId}] = s.CompletedAt
+	}
+	healthSeen := make(map[remoteKey]bool, len(healthRows))
+	for _, h := range healthRows {
+		healthSeen[remoteKey{ds: h.Downstream, rid: h.RemoteChannelId}] = true
+	}
+
+	var mappings []DispatchMapping
+	if err := silentDB().Where("status = ? AND remote_channel_id IS NOT NULL AND downstream <> ?", "dead", "-").
+		Find(&mappings).Error; err != nil {
+		return nil, err
+	}
+	var histories []DispatchHistory
+	if err := silentDB().Where("status = ? AND downstream <> ?", "dead", "-").
+		Find(&histories).Error; err != nil {
+		return nil, err
+	}
+
+	rows := make([]DispatchDeadUsageRow, 0, len(mappings)+len(histories))
+	appendIfEligible := func(row DispatchDeadUsageRow) {
+		if downstreams != nil && !downstreams[row.Downstream] {
+			return
+		}
+		key := remoteKey{ds: row.Downstream, rid: row.RemoteChannelId}
+		completedAt := settledMap[key]
+		row.SettlementCompletedAt = completedAt
+		if force || completedAt == nil || *completedAt <= cutoff || !healthSeen[key] {
+			rows = append(rows, row)
+		}
+	}
+	for _, m := range mappings {
+		if m.RemoteChannelId == nil {
+			continue
+		}
+		appendIfEligible(DispatchDeadUsageRow{
+			SourceTable:     "dispatch",
+			ChannelId:       m.ChannelId,
+			Downstream:      m.Downstream,
+			DownstreamGroup: m.DownstreamGroup,
+			RemoteChannelId: *m.RemoteChannelId,
+			BanTime:         m.BanTime,
+		})
+	}
+	for _, h := range histories {
+		appendIfEligible(DispatchDeadUsageRow{
+			SourceTable:     "dispatch_history",
+			HistoryId:       h.Id,
+			ChannelId:       h.ChannelId,
+			Downstream:      h.Downstream,
+			DownstreamGroup: h.DownstreamGroup,
+			RemoteChannelId: h.RemoteChannelId,
+			BanTime:         h.BanTime,
+		})
+	}
+	if force {
+		return rows, nil
+	}
+
+	settled := make([]DispatchDeadUsageRow, 0)
+	for _, r := range rows {
+		if r.SettlementCompletedAt != nil {
+			settled = append(settled, r)
+		}
+	}
+	slices.SortFunc(settled, func(a, b DispatchDeadUsageRow) int {
+		if *a.SettlementCompletedAt != *b.SettlementCompletedAt {
+			if *a.SettlementCompletedAt < *b.SettlementCompletedAt {
+				return -1
+			}
+			return 1
+		}
+		if a.Downstream != b.Downstream {
+			if a.Downstream < b.Downstream {
+				return -1
+			}
+			return 1
+		}
+		return a.RemoteChannelId - b.RemoteChannelId
+	})
+	selected := make(map[remoteKey]bool)
+	for _, r := range settled {
+		selected[remoteKey{ds: r.Downstream, rid: r.RemoteChannelId}] = true
+		if len(selected) >= DeadUsageRecheckBatchSize {
+			break
+		}
+	}
+	filtered := make([]DispatchDeadUsageRow, 0, len(rows))
+	for _, r := range rows {
+		if r.SettlementCompletedAt == nil || selected[remoteKey{ds: r.Downstream, rid: r.RemoteChannelId}] {
+			filtered = append(filtered, r)
+		}
+	}
+	return filtered, nil
+}
+
+func RecordDispatchDownstreamHealth(observations []DispatchHealthObservation) error {
+	if len(observations) == 0 {
+		return nil
+	}
+	return silentDB().Transaction(func(tx *gorm.DB) error {
+		for _, obs := range observations {
+			var status *int
+			if obs.Status != nil && (*obs.Status == 1 || *obs.Status == 2 || *obs.Status == 3) {
+				v := *obs.Status
+				status = &v
+			}
+			var existing DispatchDownstreamHealth
+			err := tx.Where("downstream = ? AND remote_channel_id = ?", obs.Downstream, obs.RemoteChannelId).
+				First(&existing).Error
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				row := DispatchDownstreamHealth{
+					Downstream:      obs.Downstream,
+					RemoteChannelId: obs.RemoteChannelId,
+					Status:          status,
+					CheckedAtMs:     obs.CheckedAtMs,
+				}
+				if err := tx.Create(&row).Error; err != nil {
+					return err
+				}
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			if obs.CheckedAtMs >= existing.CheckedAtMs {
+				if err := tx.Model(&DispatchDownstreamHealth{}).
+					Where("downstream = ? AND remote_channel_id = ? AND checked_at_ms <= ?",
+						obs.Downstream, obs.RemoteChannelId, obs.CheckedAtMs).
+					Updates(map[string]any{"status": status, "checked_at_ms": obs.CheckedAtMs}).Error; err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	})
+}
+
+func DispatchAutoDisableCandidates(observed map[[2]string]bool, enabled map[string]bool, nowMs int64) ([]int, error) {
+	if len(observed) == 0 {
+		return nil, nil
+	}
+	var mappings []DispatchMapping
+	if err := silentDB().Select("channel_id", "downstream", "remote_channel_id").
+		Where("downstream <> ?", "-").Find(&mappings).Error; err != nil {
+		return nil, err
+	}
+	var histories []DispatchHistory
+	if err := silentDB().Select("channel_id", "downstream", "remote_channel_id").
+		Find(&histories).Error; err != nil {
+		return nil, err
+	}
+	var healthRows []DispatchDownstreamHealth
+	if err := silentDB().Find(&healthRows).Error; err != nil {
+		return nil, err
+	}
+	type remoteKey struct {
+		ds  string
+		rid int
+	}
+	healthMap := make(map[remoteKey]DispatchDownstreamHealth, len(healthRows))
+	for _, h := range healthRows {
+		healthMap[remoteKey{ds: h.Downstream, rid: h.RemoteChannelId}] = h
+	}
+
+	candidates := make(map[int]bool)
+	blocked := make(map[int]bool)
+	checkLeg := func(cid int, ds string, rid *int) {
+		if rid != nil && observed[[2]string{ds, strconv.Itoa(*rid)}] {
+			candidates[cid] = true
+		}
+		if !enabled[ds] || rid == nil {
+			blocked[cid] = true
+			return
+		}
+		h, ok := healthMap[remoteKey{ds: ds, rid: *rid}]
+		if !ok || h.Status == nil || *h.Status != 3 ||
+			h.CheckedAtMs < nowMs-DownstreamHealthMaxAgeMs || h.CheckedAtMs > nowMs {
+			blocked[cid] = true
+		}
+	}
+	for _, m := range mappings {
+		checkLeg(m.ChannelId, m.Downstream, m.RemoteChannelId)
+	}
+	for _, h := range histories {
+		rid := h.RemoteChannelId
+		checkLeg(h.ChannelId, h.Downstream, &rid)
+	}
+
+	out := make([]int, 0, len(candidates))
+	for cid := range candidates {
+		if !blocked[cid] {
+			out = append(out, cid)
+		}
+	}
+	slices.Sort(out)
+	return out, nil
+}
+
+func DispatchSettlementDue(downstream string, remoteID int, banTime *int64, now int64) (int64, error) {
+	banned := now
+	if banTime != nil && *banTime > 0 && *banTime <= now {
+		banned = *banTime
+	}
+	row := DispatchUsageSettlement{
+		Downstream:      downstream,
+		RemoteChannelId: remoteID,
+		DueAt:           banned + 1800,
+	}
+	if err := silentDB().Clauses(clause.OnConflict{DoNothing: true}).Create(&row).Error; err != nil {
+		return 0, err
+	}
+	var stored DispatchUsageSettlement
+	if err := silentDB().Where("downstream = ? AND remote_channel_id = ?", downstream, remoteID).
+		First(&stored).Error; err != nil {
+		return 0, err
+	}
+	return stored.DueAt, nil
+}
+
+func CompleteDispatchSettlement(downstream string, remoteID int, now int64) error {
+	return silentDB().Model(&DispatchUsageSettlement{}).
+		Where("downstream = ? AND remote_channel_id = ?", downstream, remoteID).
+		Update("completed_at", now).Error
+}
+
+func ReopenDispatchSettlement(downstream string, remoteID int, dueAt int64) error {
+	return silentDB().Transaction(func(tx *gorm.DB) error {
+		var row DispatchUsageSettlement
+		err := tx.Where("downstream = ? AND remote_channel_id = ?", downstream, remoteID).First(&row).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		nextDue := max(row.DueAt, dueAt)
+		return tx.Model(&DispatchUsageSettlement{}).
+			Where("downstream = ? AND remote_channel_id = ?", downstream, remoteID).
+			Updates(map[string]any{"due_at": nextDue, "completed_at": nil}).Error
+	})
+}
+
+func DispatchStatusCounts() (map[string]int64, error) {
+	var rows []struct {
+		Status string
+		Count  int64
+	}
+	err := silentDB().Model(&DispatchMapping{}).Select("status, COUNT(*) as count").
+		Group("status").Scan(&rows).Error
+	if err != nil {
+		return nil, err
+	}
+	counts := make(map[string]int64, len(rows))
+	for _, r := range rows {
+		counts[r.Status] = r.Count
+	}
+	return counts, nil
+}
+
+// DispatchDownstreamContributions returns per-channel, per-downstream summed used_quota across
+// active (ok/dead) mappings and historical records for channel_totals reconciliation.
+func DispatchDownstreamContributions() (map[int]map[string]int64, error) {
+	result := make(map[int]map[string]int64)
+	addQuota := func(cid int, ds string, q *int64) error {
+		if ds == "-" || q == nil {
+			return nil
+		}
+		if *q < 0 || *q > 9007199254740991 {
+			return fmt.Errorf("invalid dispatch quota %d for channel %d", *q, cid)
+		}
+		byDS := result[cid]
+		if byDS == nil {
+			byDS = make(map[string]int64)
+			result[cid] = byDS
+		}
+		if byDS[ds]+*q > 9007199254740991 {
+			return fmt.Errorf("dispatch quota overflow for channel %d", cid)
+		}
+		byDS[ds] += *q
+		return nil
+	}
+
+	var mappings []DispatchMapping
+	if err := silentDB().Select("channel_id", "downstream", "used_quota").
+		Where("status IN ? AND downstream <> ?", []string{"ok", "dead"}, "-").
+		Find(&mappings).Error; err != nil {
+		return nil, err
+	}
+	for _, m := range mappings {
+		if err := addQuota(m.ChannelId, m.Downstream, m.UsedQuota); err != nil {
+			return nil, err
+		}
+	}
+	var histories []DispatchHistory
+	if err := silentDB().Select("channel_id", "downstream", "used_quota").
+		Where("downstream <> ?", "-").Find(&histories).Error; err != nil {
+		return nil, err
+	}
+	for _, h := range histories {
+		if err := addQuota(h.ChannelId, h.Downstream, h.UsedQuota); err != nil {
+			return nil, err
+		}
+	}
+	return result, nil
+}
+
+func FetchPendingDispatchRequests() ([]DispatchRequest, error) {
+	var rows []DispatchRequest
+	err := silentDB().Order("id ASC").Find(&rows).Error
+	return rows, err
+}
+
+func DeleteDispatchRequest(id int) error {
+	return silentDB().Delete(&DispatchRequest{}, id).Error
+}
+
+func FetchPendingDispatchBindingRequests() ([]DispatchBindingRequest, error) {
+	var rows []DispatchBindingRequest
+	err := silentDB().Where("status = ?", "pending").Order("id ASC").Find(&rows).Error
+	return rows, err
+}
+
+func FinishDispatchBindingRequest(id int, status string, message string) error {
+	return silentDB().Model(&DispatchBindingRequest{}).
+		Where("id = ? AND status = ?", id, "pending").
+		Updates(map[string]any{"status": status, "message": message}).Error
+}
+
+// UpdateChannelUsedQuotaBatch updates channels.used_quota only when changed.
+func UpdateChannelUsedQuotaBatch(updates map[int]int64) (int64, error) {
+	var changed int64
+	err := silentDB().Transaction(func(tx *gorm.DB) error {
+		for cid, val := range updates {
+			res := tx.Model(&Channel{}).Where("id = ? AND used_quota <> ?", cid, val).
+				Update("used_quota", val)
+			if res.Error != nil {
+				return res.Error
+			}
+			changed += res.RowsAffected
+		}
+		return nil
+	})
+	return changed, err
+}
+
+// UpdateChannelDispatchInfoBatch updates channels.dispatch_info only when changed.
+func UpdateChannelDispatchInfoBatch(updates map[int]string) (int64, error) {
+	var changed int64
+	err := silentDB().Transaction(func(tx *gorm.DB) error {
+		for cid, text := range updates {
+			res := tx.Model(&Channel{}).
+				Where("id = ? AND (dispatch_info IS NULL OR dispatch_info <> ?)", cid, text).
+				Update("dispatch_info", text)
+			if res.Error != nil {
+				return res.Error
+			}
+			changed += res.RowsAffected
+		}
+		return nil
+	})
+	return changed, err
+}
+
+// SetChannelAzureMetaIfEmpty writes the first Azure probe result without overwriting
+// concurrent manual test metadata.
+func SetChannelAzureMetaIfEmpty(channelID int, meta string) (bool, error) {
+	res := silentDB().Model(&Channel{}).
+		Where("id = ? AND (azure_meta IS NULL OR azure_meta = '')", channelID).
+		Update("azure_meta", meta)
+	return res.RowsAffected > 0, res.Error
+}
+
+// AutoDisableMasterChannel transitions an enabled channel (status=1) to auto-disabled (status=3).
+func AutoDisableMasterChannel(channelID int) (bool, error) {
+	res := silentDB().Model(&Channel{}).
+		Where("id = ? AND status = ?", channelID, common.ChannelStatusEnabled).
+		Update("status", common.ChannelStatusAutoDisabled)
+	return res.RowsAffected > 0, res.Error
+}
+
+// RemoveInvalidChannelGroups updates a channel's group column only if it still equals oldGroup.
+func RemoveInvalidChannelGroups(channelID int, oldGroup string, newGroup string) (bool, error) {
+	res := silentDB().Model(&Channel{}).
+		Where("id = ? AND "+commonGroupCol+" = ?", channelID, oldGroup).
+		Update("group", newGroup)
+	return res.RowsAffected > 0, res.Error
+}
+
+// SetChannelGroupDirect updates a channel's group column directly.
+func SetChannelGroupDirect(channelID int, group string) (bool, error) {
+	res := silentDB().Model(&Channel{}).Where("id = ?", channelID).Update("group", group)
+	return res.RowsAffected > 0, res.Error
+}
+
+// RestoreMasterChannel re-enables a channel (status=1) and restores its group.
+func RestoreMasterChannel(channelID int, group string) (bool, error) {
+	res := silentDB().Model(&Channel{}).Where("id = ?", channelID).
+		Updates(map[string]any{"status": common.ChannelStatusEnabled, "group": group})
+	return res.RowsAffected > 0, res.Error
+}

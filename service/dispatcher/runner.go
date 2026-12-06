@@ -1,0 +1,1928 @@
+package dispatcher
+
+import (
+	"context"
+	"crypto/rand"
+	"errors"
+	"fmt"
+	"math"
+	"math/big"
+	"net/url"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/setting/ratio_setting"
+)
+
+const (
+	azureNewProbeInterval = 60 * time.Second
+	manUsageBatchInterval = 60 * time.Second
+	manUsageBatchSize     = 50
+)
+
+type RuntimeStatus struct {
+	Enabled             bool             `json:"enabled"`
+	Running             bool             `json:"running"`
+	Counts              map[string]int64 `json:"counts"`
+	LastTickAt          int64            `json:"last_tick_at"`
+	LastUsageSyncAt     int64            `json:"last_usage_sync_at"`
+	LastManUsageSyncAt  int64            `json:"last_man_usage_sync_at"`
+	LastDashboardSyncAt int64            `json:"last_dashboard_sync_at"`
+	LastGroupSyncAt     int64            `json:"last_group_sync_at"`
+	LastAzureProbeAt    int64            `json:"last_azure_probe_at"`
+	LastError           string           `json:"last_error"`
+}
+
+type guardBlockedEntry struct {
+	Downstream string
+	Group      string
+	Reason     string
+}
+
+type UsageSyncReport struct {
+	DeadRequested      int `json:"dead_requested"`
+	DeadRefreshed      int `json:"dead_refreshed"`
+	DeadFailed         int `json:"dead_failed"`
+	Settled            int `json:"settled"`
+	DisabledDownstream int `json:"disabled_downstream"`
+	Reactivated        int `json:"reactivated"`
+}
+
+type proxyPoolCache struct {
+	mu      sync.Mutex
+	expires time.Time
+	enabled []model.DispatchProxy
+	errMsg  string
+}
+
+func (p *proxyPoolCache) selectProxy(previous *model.DispatchIdentity) (model.DispatchProxy, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	if time.Now().After(p.expires) {
+		p.enabled = nil
+		p.errMsg = ""
+		pool, err := model.GetDispatchProxyPool()
+		if err != nil {
+			p.errMsg = "Noahgrape 代理池读取失败，暂停新建；请检查主站代理池配置"
+		} else {
+			valid := make([]model.DispatchProxy, 0, len(pool.Proxies))
+			for _, entry := range pool.Proxies {
+				if !entry.Enabled {
+					continue
+				}
+				if entry.ID == "" || entry.Proxy == "" {
+					p.errMsg = "Noahgrape 代理池读取失败，暂停新建；请检查主站代理池配置"
+					valid = nil
+					break
+				}
+				parsed, parseErr := url.Parse(entry.Proxy)
+				if parseErr != nil ||
+					(parsed.Scheme != "http" && parsed.Scheme != "https" && parsed.Scheme != "socks5" && parsed.Scheme != "socks5h") ||
+					parsed.Hostname() == "" {
+					p.errMsg = "Noahgrape 代理池读取失败，暂停新建；请检查主站代理池配置"
+					valid = nil
+					break
+				}
+				valid = append(valid, entry)
+			}
+			if p.errMsg == "" {
+				p.enabled = valid
+			}
+		}
+		p.expires = time.Now().Add(30 * time.Second)
+	}
+	if p.errMsg != "" {
+		return model.DispatchProxy{}, newDispatchError(p.errMsg)
+	}
+	if len(p.enabled) == 0 {
+		return model.DispatchProxy{}, newDispatchError("Noahgrape 代理池为空或没有启用代理，暂停新建；请在系统设置的渠道代理池中添加并启用代理")
+	}
+	if previous != nil && previous.ProxyPoolId != "" && previous.ProxyURL != "" {
+		for _, entry := range p.enabled {
+			if entry.ID == previous.ProxyPoolId && entry.Proxy == previous.ProxyURL {
+				return entry, nil
+			}
+		}
+	}
+	idxBig, err := rand.Int(rand.Reader, big.NewInt(int64(len(p.enabled))))
+	if err != nil {
+		return p.enabled[0], nil
+	}
+	return p.enabled[idxBig.Int64()], nil
+}
+
+type Runner struct {
+	mu          sync.Mutex
+	cfg         model.DispatchConfig
+	clients     map[string]*DownstreamClient
+	usageClient map[string]*DownstreamClient
+	proxyPool   proxyPoolCache
+
+	guardBlocked map[int][]guardBlockedEntry
+
+	usageRunning    bool
+	manUsageRunning bool
+	azureRunning    bool
+	dashRunning     bool
+
+	manUsageAttempted map[int]int64
+	lastUsageSync     time.Time
+	lastManUsageStart time.Time
+	lastGroupSync     time.Time
+	lastAzureNew      time.Time
+	lastDashboardSync time.Time
+
+	statusMu sync.RWMutex
+	status   RuntimeStatus
+
+	ctx    context.Context
+	cancel context.CancelFunc
+	wg     sync.WaitGroup
+	reload chan struct{}
+}
+
+var (
+	globalMu     sync.Mutex
+	globalRunner *Runner
+)
+
+func StartGlobal() {
+	globalMu.Lock()
+	defer globalMu.Unlock()
+	if globalRunner != nil {
+		return
+	}
+	r := NewRunner()
+	globalRunner = r
+	r.Start()
+}
+
+func StopGlobal() {
+	globalMu.Lock()
+	r := globalRunner
+	globalRunner = nil
+	globalMu.Unlock()
+	if r != nil {
+		r.Stop()
+	}
+}
+
+func Global() *Runner {
+	globalMu.Lock()
+	defer globalMu.Unlock()
+	return globalRunner
+}
+
+func NewRunner() *Runner {
+	return &Runner{
+		cfg:               model.DefaultDispatchConfig(),
+		clients:           make(map[string]*DownstreamClient),
+		usageClient:       make(map[string]*DownstreamClient),
+		guardBlocked:      make(map[int][]guardBlockedEntry),
+		manUsageAttempted: make(map[int]int64),
+		reload:            make(chan struct{}, 1),
+	}
+}
+
+func (r *Runner) Start() {
+	r.mu.Lock()
+	if r.cancel != nil {
+		r.mu.Unlock()
+		return
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	r.ctx = ctx
+	r.cancel = cancel
+	r.mu.Unlock()
+
+	r.setRunning(true)
+	r.wg.Go(func() {
+		r.loop(ctx)
+	})
+}
+
+func (r *Runner) Stop() {
+	r.mu.Lock()
+	cancel := r.cancel
+	r.cancel = nil
+	r.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	r.wg.Wait()
+	r.closeClients()
+	r.setRunning(false)
+}
+
+func (r *Runner) ReloadConfig() {
+	select {
+	case r.reload <- struct{}{}:
+	default:
+	}
+}
+
+func (r *Runner) Status() RuntimeStatus {
+	counts, _ := model.DispatchStatusCounts()
+	if counts == nil {
+		counts = map[string]int64{}
+	}
+	cfg, err := model.GetDispatchConfig()
+	r.statusMu.RLock()
+	st := r.status
+	r.statusMu.RUnlock()
+	if err == nil {
+		st.Enabled = cfg.Enabled
+	}
+	st.Counts = counts
+	return st
+}
+
+func (r *Runner) setRunning(running bool) {
+	r.statusMu.Lock()
+	r.status.Running = running
+	r.statusMu.Unlock()
+}
+
+func (r *Runner) setLastError(msg string) {
+	r.statusMu.Lock()
+	r.status.LastError = msg
+	r.statusMu.Unlock()
+}
+
+func (r *Runner) refreshConfigLocked() (model.DispatchConfig, error) {
+	cfg, err := model.GetDispatchConfig()
+	if err != nil {
+		return model.DispatchConfig{}, err
+	}
+	if cfg.Revision != r.cfg.Revision || len(r.clients) == 0 {
+		for _, c := range r.clients {
+			c.Close()
+		}
+		for _, c := range r.usageClient {
+			c.Close()
+		}
+		r.clients = make(map[string]*DownstreamClient)
+		r.usageClient = make(map[string]*DownstreamClient)
+		r.cfg = cfg
+	}
+	r.statusMu.Lock()
+	r.status.Enabled = cfg.Enabled
+	r.statusMu.Unlock()
+	return cfg, nil
+}
+
+func (r *Runner) closeClients() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, c := range r.clients {
+		c.Close()
+	}
+	for _, c := range r.usageClient {
+		c.Close()
+	}
+	r.clients = make(map[string]*DownstreamClient)
+	r.usageClient = make(map[string]*DownstreamClient)
+}
+
+func (r *Runner) getClient(cfg model.DispatchConfig, name string) (*DownstreamClient, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if c, ok := r.clients[name]; ok {
+		return c, nil
+	}
+	ds, ok := cfg.DownstreamMap()[name]
+	if !ok {
+		return nil, newDispatchError("未配置下游站点：" + name)
+	}
+	c, err := NewDownstreamClient(ds)
+	if err != nil {
+		return nil, err
+	}
+	r.clients[name] = c
+	return c, nil
+}
+
+func (r *Runner) getUsageClient(cfg model.DispatchConfig, name string) (*DownstreamClient, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if c, ok := r.usageClient[name]; ok {
+		return c, nil
+	}
+	ds, ok := cfg.DownstreamMap()[name]
+	if !ok {
+		return nil, newDispatchError("未配置下游站点：" + name)
+	}
+	c, err := NewDownstreamClient(ds)
+	if err != nil {
+		return nil, err
+	}
+	r.usageClient[name] = c
+	return c, nil
+}
+
+func (r *Runner) ensureInitialized() error {
+	if err := model.EnsureDispatchInstanceMeta(); err != nil {
+		return err
+	}
+	_, exists, err := model.GetDispatchMeta(model.DispatchMetaManualV1)
+	if err != nil || exists {
+		return err
+	}
+	var channels []model.Channel
+	if err := model.DB.Select("id", "group").Find(&channels).Error; err != nil {
+		return err
+	}
+	baseline := make(map[int]string, len(channels))
+	for _, ch := range channels {
+		baseline[ch.Id] = ch.Group
+	}
+	paused, err := model.PauseLegacyDispatchDeliveries(baseline)
+	if err != nil {
+		return err
+	}
+	common.SysLog(common.LogText("builtin dispatcher initialized: paused %d unconfirmed legacy deliveries", paused))
+	return nil
+}
+
+func (r *Runner) loop(ctx context.Context) {
+	for {
+		r.mu.Lock()
+		cfg, err := r.refreshConfigLocked()
+		r.mu.Unlock()
+		if err != nil {
+			r.setLastError("failed to load dispatcher config")
+			common.SysError(common.LogText("dispatcher config load error: %s", err.Error()))
+		} else if cfg.Enabled {
+			if initErr := r.ensureInitialized(); initErr != nil {
+				r.setLastError(SafeFailure(initErr))
+				common.SysError(common.LogText("dispatcher init error: %s", initErr.Error()))
+			} else {
+				r.runCycle(ctx, cfg)
+			}
+		}
+
+		interval := time.Duration(max(1, cfg.PollIntervalSeconds)) * time.Second
+		if !cfg.Enabled {
+			interval = 10 * time.Second
+		}
+		timer := time.NewTimer(interval)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-r.reload:
+			timer.Stop()
+		case <-timer.C:
+		}
+	}
+}
+
+func (r *Runner) runCycle(ctx context.Context, cfg model.DispatchConfig) {
+	if err := r.Tick(ctx, cfg); err != nil {
+		r.setLastError(SafeFailure(err))
+		common.SysError(common.LogText("dispatcher tick error: %s", err.Error()))
+	} else {
+		r.setLastError("")
+	}
+	if ctx.Err() != nil {
+		return
+	}
+	now := time.Now()
+	if cfg.UsageSyncEnabled {
+		r.scheduleUsageSync(ctx, cfg, now)
+	}
+	if cfg.GroupSyncEnabled && (r.lastGroupSync.IsZero() || now.Sub(r.lastGroupSync) >= time.Duration(cfg.GroupSyncIntervalSeconds)*time.Second) {
+		r.lastGroupSync = now
+		r.wg.Go(func() {
+			if err := r.GroupSync(ctx, cfg); err != nil {
+				common.SysError(common.LogText("dispatcher group sync error: %s", err.Error()))
+			}
+		})
+	}
+	if cfg.AzureSyncEnabled && (r.lastAzureNew.IsZero() || now.Sub(r.lastAzureNew) >= azureNewProbeInterval) {
+		r.lastAzureNew = now
+		r.startAzureProbe(ctx, cfg)
+	}
+	if cfg.DashboardSyncEnabled && (r.lastDashboardSync.IsZero() || now.Sub(r.lastDashboardSync) >= time.Duration(cfg.DashboardSyncIntervalSeconds)*time.Second) {
+		r.lastDashboardSync = now
+		r.startDashboardSync(ctx, cfg)
+	}
+}
+
+// Trigger executes a specific dispatcher action on demand for Root operators.
+func (r *Runner) Trigger(ctx context.Context, action string) error {
+	r.mu.Lock()
+	cfg, err := r.refreshConfigLocked()
+	r.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	if err := r.ensureInitialized(); err != nil {
+		return err
+	}
+	switch action {
+	case "tick":
+		return r.Tick(ctx, cfg)
+	case "usage_sync":
+		_, err := r.UsageSync(ctx, cfg, false, nil)
+		return err
+	case "dashboard_sync":
+		if err := RunDashboardSyncOnce(ctx, cfg); err != nil {
+			return err
+		}
+		r.statusMu.Lock()
+		r.status.LastDashboardSyncAt = time.Now().Unix()
+		r.statusMu.Unlock()
+		return nil
+	case "group_sync":
+		return r.GroupSync(ctx, cfg)
+	case "azure_probe":
+		return r.AzureNewProbe(ctx, cfg)
+	default:
+		return errors.New("unsupported dispatcher action")
+	}
+}
+
+func (r *Runner) Tick(ctx context.Context, cfg model.DispatchConfig) error {
+	if err := r.Rescan(cfg); err != nil {
+		return err
+	}
+	if err := r.ProcessBindings(ctx, cfg); err != nil {
+		return err
+	}
+	if err := r.ProcessRepush(ctx, cfg); err != nil {
+		return err
+	}
+	if err := r.RetryOrphans(); err != nil {
+		return err
+	}
+	if err := r.Deliver(ctx, cfg); err != nil {
+		return err
+	}
+	if err := r.SyncDispatchInfo(cfg); err != nil {
+		return err
+	}
+	r.statusMu.Lock()
+	r.status.LastTickAt = time.Now().Unix()
+	r.statusMu.Unlock()
+	return nil
+}
+
+func registeredGroupsSet() map[string]bool {
+	groups := ratio_setting.GetGroupRatioCopy()
+	out := make(map[string]bool, len(groups))
+	for name := range groups {
+		out[name] = true
+	}
+	return out
+}
+
+func (r *Runner) deliveryAllowed(cfg model.DispatchConfig, channelID int, ds string, group string) bool {
+	var ch model.Channel
+	if err := model.DB.Select("id", "type", "group", "azure_meta").First(&ch, channelID).Error; err != nil {
+		return false
+	}
+	registered := registeredGroupsSet()
+	validGroups := make([]string, 0)
+	for g := range strings.SplitSeq(ch.Group, ",") {
+		g = strings.TrimSpace(g)
+		if g != "" && registered[g] {
+			validGroups = append(validGroups, g)
+		}
+	}
+	routes := cfg.RoutesFor(strings.Join(validGroups, ","), ch.Type, model.ParseAzureMinTier(ch.AzureMeta), true)
+	for _, route := range routes {
+		if route.Downstream == ds && route.DownstreamGroup == group {
+			return true
+		}
+	}
+	return false
+}
+
+func (r *Runner) Rescan(cfg model.DispatchConfig) error {
+	registered := registeredGroupsSet()
+	var channels []model.Channel
+	if err := model.DB.Select("id", "group", "type", "azure_meta").Find(&channels).Error; err != nil {
+		return err
+	}
+	currentIDs := make(map[int]bool, len(channels))
+	guardBlocked := make(map[int][]guardBlockedEntry)
+
+	for _, ch := range channels {
+		currentIDs[ch.Id] = true
+		group := ch.Group
+		originalGroups := make([]string, 0)
+		removed := false
+		for part := range strings.SplitSeq(group, ",") {
+			part = strings.TrimSpace(part)
+			if part == "" {
+				continue
+			}
+			originalGroups = append(originalGroups, part)
+			if !registered[part] {
+				removed = true
+			}
+		}
+		if removed {
+			cleanedParts := make([]string, 0, len(originalGroups))
+			for _, g := range originalGroups {
+				if registered[g] {
+					cleanedParts = append(cleanedParts, g)
+				}
+			}
+			cleaned := strings.Join(cleanedParts, ",")
+			ok, err := model.RemoveInvalidChannelGroups(ch.Id, group, cleaned)
+			if err != nil || !ok {
+				continue
+			}
+			group = cleaned
+		}
+
+		tier := model.ParseAzureMinTier(ch.AzureMeta)
+		seenGroup, hasSeen, err := model.GetDispatchGroupSeen(ch.Id)
+		if err != nil {
+			return err
+		}
+		routes := cfg.RoutesFor(group, ch.Type, tier, true)
+		allowedSet := make(map[[2]string]bool, len(routes))
+		for _, rt := range routes {
+			allowedSet[[2]string{rt.Downstream, rt.DownstreamGroup}] = true
+		}
+		allRoutes := cfg.RoutesFor(group, ch.Type, tier, false)
+		for _, rt := range allRoutes {
+			if !allowedSet[[2]string{rt.Downstream, rt.DownstreamGroup}] {
+				reason := "等级门禁：Azure Tier 未知（待检测）"
+				if tier != nil {
+					reason = fmt.Sprintf("等级门禁：Azure Tier %d < %d", *tier, cfg.AzureGuardMinTier)
+				}
+				guardBlocked[ch.Id] = append(guardBlocked[ch.Id], guardBlockedEntry{
+					Downstream: rt.Downstream,
+					Group:      rt.DownstreamGroup,
+					Reason:     reason,
+				})
+			}
+		}
+
+		baselineGroup := "default"
+		if hasSeen {
+			baselineGroup = seenGroup
+		}
+		changed := group != baselineGroup
+		if !hasSeen || changed {
+			if err := model.SetDispatchGroupSeen(ch.Id, group); err != nil {
+				return err
+			}
+		}
+		if changed {
+			targets := make([][2]string, 0, len(routes))
+			for _, rt := range routes {
+				targets = append(targets, [2]string{rt.Downstream, rt.DownstreamGroup})
+			}
+			if err := model.ResumeManualDispatchRoutes(ch.Id, targets); err != nil {
+				return err
+			}
+			if err := r.reconcileChannel(ch.Id, routes); err != nil {
+				return err
+			}
+		}
+		if len(routes) == 0 {
+			if err := r.ejectGuarded(cfg, ch.Id, group, ch.Type, tier); err != nil {
+				return err
+			}
+			if changed || !hasSeen {
+				existingRows, err := model.DispatchMappingsForChannel(ch.Id)
+				if err != nil {
+					return err
+				}
+				if len(existingRows) == 0 {
+					if err := model.MarkDispatchWaiting(ch.Id, fmt.Sprintf("group='%s' 暂不推送", group)); err != nil {
+						return err
+					}
+				}
+			}
+			continue
+		}
+		if changed {
+			if err := model.ClearDispatchWaiting(ch.Id); err != nil {
+				return err
+			}
+		}
+	}
+
+	r.mu.Lock()
+	r.guardBlocked = guardBlocked
+	r.mu.Unlock()
+
+	tracked, err := model.AllDispatchTrackedChannelIDs()
+	if err != nil {
+		return err
+	}
+	for _, cid := range tracked {
+		if !currentIDs[cid] {
+			_ = model.ForgetDispatchChannel(cid)
+		}
+	}
+	return nil
+}
+
+func (r *Runner) reconcileChannel(channelID int, routes []model.DispatchRoute) error {
+	target := make(map[[2]string]bool, len(routes))
+	for _, rt := range routes {
+		target[[2]string{rt.Downstream, rt.DownstreamGroup}] = true
+	}
+	rows, err := model.DispatchMappingsForChannel(channelID)
+	if err != nil {
+		return err
+	}
+	existing := make(map[[2]string]bool, len(rows))
+	for _, row := range rows {
+		if row.Status != "orphan" {
+			existing[[2]string{row.Downstream, row.DownstreamGroup}] = true
+		}
+	}
+	toCreate := make(map[[2]string]bool)
+	for k := range target {
+		if !existing[k] {
+			toCreate[k] = true
+		}
+	}
+	toDelete := make(map[[2]string]bool)
+	for k := range existing {
+		if !target[k] {
+			toDelete[k] = true
+		}
+	}
+
+	delsByDS := make(map[string][]string)
+	addsByDS := make(map[string][]string)
+	for k := range toDelete {
+		delsByDS[k[0]] = append(delsByDS[k[0]], k[1])
+	}
+	for k := range toCreate {
+		addsByDS[k[0]] = append(addsByDS[k[0]], k[1])
+	}
+	for ds, dels := range delsByDS {
+		adds := addsByDS[ds]
+		slices.Sort(dels)
+		slices.Sort(adds)
+		for len(dels) > 0 && len(adds) > 0 {
+			gOld := dels[len(dels)-1]
+			dels = dels[:len(dels)-1]
+			gNew := adds[len(adds)-1]
+			adds = adds[:len(adds)-1]
+			ok, err := model.CanRetargetDispatchGroup(channelID, ds, gOld)
+			if err != nil || !ok {
+				continue
+			}
+			if err := model.RenameDispatchGroupMapping(channelID, ds, gOld, gNew); err != nil {
+				return err
+			}
+			delete(toDelete, [2]string{ds, gOld})
+			delete(toCreate, [2]string{ds, gNew})
+		}
+	}
+
+	for k := range toCreate {
+		if _, err := model.ReconcileDispatchRoute(channelID, k[0], k[1]); err != nil {
+			return err
+		}
+	}
+	for k := range toDelete {
+		if err := model.ArchiveDispatchMapping(channelID, k[0], k[1]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (r *Runner) ejectGuarded(cfg model.DispatchConfig, channelID int, group string, channelType int, tier *int) error {
+	full := cfg.RoutesFor(group, channelType, tier, false)
+	if len(full) == 0 {
+		return nil
+	}
+	blocked := make(map[[2]string]bool, len(full))
+	for _, rt := range full {
+		blocked[[2]string{rt.Downstream, rt.DownstreamGroup}] = true
+	}
+	rows, err := model.DispatchMappingsForChannel(channelID)
+	if err != nil {
+		return err
+	}
+	for _, row := range rows {
+		if blocked[[2]string{row.Downstream, row.DownstreamGroup}] {
+			if err := model.ArchiveDispatchMapping(channelID, row.Downstream, row.DownstreamGroup); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (r *Runner) RetryOrphans() error {
+	orphans, err := model.OrphanDispatchMappings()
+	if err != nil {
+		return err
+	}
+	for _, o := range orphans {
+		if err := model.ArchiveDispatchMapping(o.ChannelId, o.Downstream, o.DownstreamGroup); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (r *Runner) Deliver(ctx context.Context, cfg model.DispatchConfig) error {
+	dsMap := cfg.DownstreamMap()
+	due, err := model.ClaimDueDispatchMappings(cfg.DeliveryBatch, cfg.EnabledDownstreamNames())
+	if err != nil {
+		return err
+	}
+	for _, item := range due {
+		if ctx.Err() != nil {
+			return nil
+		}
+		ds, ok := dsMap[item.Downstream]
+		if !ok || !ds.Enabled {
+			continue
+		}
+		if !r.deliveryAllowed(cfg, item.ChannelId, item.Downstream, item.DownstreamGroup) {
+			_ = model.ArchiveDispatchMapping(item.ChannelId, item.Downstream, item.DownstreamGroup)
+			continue
+		}
+
+		client, err := r.getClient(cfg, item.Downstream)
+		if err != nil {
+			_ = model.MarkDispatchRetry(item.ChannelId, item.Downstream, item.DownstreamGroup, SafeFailure(err), time.Now().Unix()+int64(cfg.RetryMaxDelaySeconds), true)
+			continue
+		}
+
+		// In-place group update for already-created remote channels.
+		if item.RemoteChannelId != nil {
+			res := client.UpdateChannelGroup(ctx, *item.RemoteChannelId, item.DownstreamGroup)
+			if res.OK {
+				_ = model.MarkDispatchOK(item.ChannelId, item.Downstream, item.DownstreamGroup, item.RemoteChannelId, nil)
+			} else if res.Retryable && item.Attempts+1 < cfg.RetryMaxAttempts {
+				delay := int64(cfg.RetryBaseDelaySeconds) * (1 << min(item.Attempts, 20))
+				delay = min(delay, int64(cfg.RetryMaxDelaySeconds))
+				_ = model.MarkDispatchRetry(item.ChannelId, item.Downstream, item.DownstreamGroup, res.Message, time.Now().Unix()+delay, true)
+			} else {
+				_ = model.MarkDispatchExhausted(item.ChannelId, item.Downstream, item.DownstreamGroup, res.Message)
+			}
+			continue
+		}
+
+		var row model.Channel
+		if err := model.DB.First(&row, item.ChannelId).Error; err != nil {
+			_ = model.MarkDispatchExhausted(item.ChannelId, item.Downstream, item.DownstreamGroup, "master 渠道已不存在")
+			continue
+		}
+
+		r.deliverCreate(ctx, cfg, ds, client, item, &row)
+	}
+	return nil
+}
+
+func (r *Runner) deliverCreate(ctx context.Context, cfg model.DispatchConfig, ds model.DispatchDownstreamConfig, client *DownstreamClient, item model.DispatchDueItem, row *model.Channel) {
+	stage := "准备派发身份"
+	action := "本轮未提交创建"
+	failRetry := func(err error) {
+		due := time.Now().Unix() + int64(cfg.RetryMaxDelaySeconds)
+		retryAt := time.Unix(due, 0).Format("01-02 15:04:05 -0700")
+		msg := fmt.Sprintf("%s：%s；%s；下次重试 %s", stage, SafeFailure(err), action, retryAt)
+		_ = model.MarkDispatchRetry(item.ChannelId, item.Downstream, item.DownstreamGroup, msg, due, true)
+	}
+
+	var creatorRemark string
+	if row.CreatorId > 0 {
+		var u model.User
+		if err := model.DB.Select("remark").First(&u, row.CreatorId).Error; err == nil {
+			creatorRemark = strings.TrimSpace(u.Remark)
+		}
+	}
+	prefix := cfg.TransformNamePrefix
+	if creatorRemark != "" {
+		prefix = fmt.Sprintf("mang-%s-", creatorRemark)
+	}
+
+	identity, err := model.ReserveDispatchIdentity(item.ChannelId, item.Downstream, item.DownstreamGroup, prefix)
+	if err != nil {
+		failRetry(err)
+		return
+	}
+	if row.Status != common.ChannelStatusEnabled {
+		_ = model.MarkDispatchExhausted(item.ChannelId, item.Downstream, item.DownstreamGroup, "主站渠道已禁用，不派发")
+		return
+	}
+
+	stage = "创建前查重"
+	if identity.Attempted {
+		stage = "核对创建结果"
+		action = "只查询，不重复创建"
+	}
+	remoteID, err := client.FindDispatchChannel(ctx, identity.Name, item.DownstreamGroup)
+	if err != nil {
+		failRetry(err)
+		return
+	}
+	if remoteID == nil {
+		if identity.Attempted {
+			failRetry(newDispatchError("下游仍未查到已尝试创建的渠道"))
+			return
+		}
+		settingOverrides := make(map[string]any)
+		if rawSetting, ok := ds.Overrides["setting"].(map[string]any); ok {
+			for k, v := range rawSetting {
+				settingOverrides[k] = v
+			}
+		}
+		useNoahProxyPool := item.Downstream == "noahgrape" && row.Type != constant.ChannelTypeOpenAI
+		var expectedProxy *string
+		if useNoahProxyPool {
+			stage = "选择派发代理"
+			selected, pErr := r.proxyPool.selectProxy(identity)
+			if pErr != nil {
+				_ = model.MarkDispatchRetry(item.ChannelId, item.Downstream, item.DownstreamGroup, SafeFailure(pErr), time.Now().Unix()+30, false)
+				return
+			}
+			assigned, aErr := model.AssignDispatchIdentityProxy(identity.Id, selected.ID, selected.Proxy)
+			if aErr != nil {
+				failRetry(aErr)
+				return
+			}
+			if !assigned {
+				failRetry(newDispatchError("创建结果待核对，未更换代理"))
+				return
+			}
+			settingOverrides["proxy"] = selected.Proxy
+			pCopy := selected.Proxy
+			expectedProxy = &pCopy
+		} else {
+			delete(settingOverrides, "proxy")
+		}
+
+		payload, pErr := BuildPayload(row, item.DownstreamGroup, BuildPayloadOptions{
+			SettingOverrides:        settingOverrides,
+			OverrideName:            identity.Name,
+			ManagedSocks5Proxy:      useNoahProxyPool,
+			SupplierSecurityGateway: item.Downstream == "man",
+		})
+		if pErr != nil {
+			failRetry(pErr)
+			return
+		}
+
+		if !r.deliveryAllowed(cfg, item.ChannelId, item.Downstream, item.DownstreamGroup) {
+			_ = model.ArchiveDispatchMapping(item.ChannelId, item.Downstream, item.DownstreamGroup)
+			return
+		}
+		var current model.Channel
+		if err := model.DB.Select("id", "status").First(&current, item.ChannelId).Error; err != nil || current.Status != common.ChannelStatusEnabled {
+			_ = model.MarkDispatchExhausted(item.ChannelId, item.Downstream, item.DownstreamGroup, "主站渠道已禁用，不派发")
+			return
+		}
+
+		okBegin, bErr := model.BeginDispatchIdentityPost(identity.Id, expectedProxy)
+		if bErr != nil {
+			failRetry(bErr)
+			return
+		}
+		if !okBegin {
+			stage = "核对创建结果"
+			action = "只查询，不重复创建"
+			failRetry(newDispatchError("下游仍未查到已尝试创建的渠道"))
+			return
+		}
+
+		stage = "提交创建请求"
+		action = "结果待确认，只查询，不重复创建"
+		res := client.CreateChannel(ctx, payload, false)
+		if !res.OK {
+			if !res.Uncertain {
+				_ = model.ReleaseRejectedDispatchPost(identity.Id)
+				stage = "创建被拒绝"
+				action = "允许重试创建"
+				if !res.Retryable || item.Attempts+1 >= cfg.RetryMaxAttempts {
+					_ = model.MarkDispatchExhausted(item.ChannelId, item.Downstream, item.DownstreamGroup, fmt.Sprintf("创建被拒绝：%s；已停止自动重试", truncateString(res.Message, 120)))
+					return
+				}
+			}
+			failRetry(newDispatchError(truncateString(res.Message, 100)))
+			return
+		}
+
+		stage = "确认下游渠道 ID"
+		remoteID = res.RemoteID
+		if remoteID == nil {
+			remoteID, err = client.FindDispatchChannel(ctx, identity.Name, item.DownstreamGroup)
+			if err != nil {
+				failRetry(err)
+				return
+			}
+		}
+		if remoteID == nil {
+			failRetry(newDispatchError("创建已被接受，尚未查到渠道 ID"))
+			return
+		}
+	}
+
+	stage = "保存下游渠道 ID"
+	action = "下次重新核对渠道 ID"
+	if err := model.MarkDispatchOK(item.ChannelId, item.Downstream, item.DownstreamGroup, remoteID, nil); err != nil {
+		failRetry(err)
+	}
+}
+
+func (r *Runner) SyncDispatchInfo(cfg model.DispatchConfig) error {
+	if !cfg.DispatchInfoEnabled {
+		return nil
+	}
+	currentRows, historyRows, err := model.AllDispatchDisplayRows()
+	if err != nil {
+		return err
+	}
+	perChannel := make(map[int][]model.DispatchDisplayRow)
+	for _, row := range currentRows {
+		if row.Status == "orphan" {
+			continue
+		}
+		perChannel[row.ChannelId] = append(perChannel[row.ChannelId], row)
+	}
+	historyByChannel := make(map[int][]model.DispatchDisplayRow)
+	for _, row := range historyRows {
+		historyByChannel[row.ChannelId] = append(historyByChannel[row.ChannelId], row)
+	}
+
+	r.mu.Lock()
+	guardBlocked := make(map[int][]guardBlockedEntry, len(r.guardBlocked))
+	for cid, entries := range r.guardBlocked {
+		guardBlocked[cid] = slices.Clone(entries)
+	}
+	r.mu.Unlock()
+
+	allCIDs := make(map[int]bool)
+	for cid := range perChannel {
+		allCIDs[cid] = true
+	}
+	for cid := range historyByChannel {
+		allCIDs[cid] = true
+	}
+	for cid := range guardBlocked {
+		allCIDs[cid] = true
+	}
+
+	qpu := float64(cfg.QuotaPerUnit)
+	if qpu <= 0 {
+		qpu = 500000
+	}
+	updates := make(map[int]string, len(allCIDs))
+	shown := make(map[int]bool, len(allCIDs))
+	for cid := range allCIDs {
+		rows := perChannel[cid]
+		real := make(map[[2]string]model.DispatchDisplayRow)
+		keysSet := make(map[[2]string]bool)
+		for _, row := range rows {
+			if row.Downstream != "-" {
+				k := [2]string{row.Downstream, row.DownstreamGroup}
+				real[k] = row
+				keysSet[k] = true
+			}
+		}
+		hist := historyByChannel[cid]
+		for _, h := range hist {
+			keysSet[[2]string{h.Downstream, h.DownstreamGroup}] = true
+		}
+		keys := make([][2]string, 0, len(keysSet))
+		for k := range keysSet {
+			keys = append(keys, k)
+		}
+		slices.SortFunc(keys, func(a, b [2]string) int {
+			if a[0] != b[0] {
+				return strings.Compare(a[0], b[0])
+			}
+			return strings.Compare(a[1], b[1])
+		})
+
+		entries := make([]map[string]any, 0)
+		for _, k := range keys {
+			cur, hasCur := real[k]
+			for _, h := range hist {
+				if h.Downstream == k[0] && h.DownstreamGroup == k[1] {
+					e := formatDispatchEntry(h, qpu)
+					e["old"] = 1
+					if !hasCur {
+						e["off"] = 1
+					}
+					entries = append(entries, e)
+				}
+			}
+			if !hasCur {
+				continue
+			}
+			e := formatDispatchEntry(cur, qpu)
+			if cur.Status == "failed" && cur.LastError != nil && *cur.LastError != "" {
+				e["err"] = strings.TrimPrefix(*cur.LastError, "[exhausted] ")
+			}
+			entries = append(entries, e)
+		}
+		for _, gb := range guardBlocked[cid] {
+			entries = append(entries, map[string]any{
+				"ds":  gb.Downstream,
+				"g":   gb.Group,
+				"st":  "blocked",
+				"err": gb.Reason,
+			})
+		}
+		if len(entries) == 0 {
+			st := "waiting"
+			if len(rows) > 0 {
+				st = rows[0].Status
+			}
+			entry := map[string]any{"st": st}
+			if len(rows) > 0 && rows[0].LastError != nil && *rows[0].LastError != "" {
+				entry["rsn"] = *rows[0].LastError
+			}
+			entries = append(entries, entry)
+		}
+		encoded, err := common.Marshal(entries)
+		if err != nil {
+			return err
+		}
+		updates[cid] = string(encoded)
+		shown[cid] = true
+	}
+
+	tracked, err := model.AllDispatchTrackedChannelIDs()
+	if err != nil {
+		return err
+	}
+	for _, cid := range tracked {
+		if !shown[cid] {
+			updates[cid] = ""
+		}
+	}
+	if len(updates) > 0 {
+		_, err = model.UpdateChannelDispatchInfoBatch(updates)
+		return err
+	}
+	return nil
+}
+
+func formatDispatchEntry(row model.DispatchDisplayRow, qpu float64) map[string]any {
+	e := map[string]any{
+		"ds": row.Downstream,
+		"st": row.Status,
+	}
+	switch row.Status {
+	case "paused":
+		e["rsn"] = "自动派发已暂停，等待修改分组或绑定下游 ID"
+	case "pending":
+		e["rsn"] = "排队等待派发，尚未确认下游渠道"
+	case "ok":
+		if row.LastError != nil && *row.LastError != "" {
+			e["rsn"] = *row.LastError
+		}
+	}
+	if row.DownstreamGroup != "" {
+		e["g"] = row.DownstreamGroup
+	}
+	if row.RemoteName != "" {
+		e["name"] = row.RemoteName
+	}
+	if row.UsedQuota != nil {
+		e["usd"] = math.Round((float64(*row.UsedQuota)/qpu)*100) / 100
+	}
+	if row.RemoteChannelId != nil {
+		e["rid"] = *row.RemoteChannelId
+	}
+	if row.BanReason != nil && *row.BanReason != "" {
+		e["rsn"] = *row.BanReason
+	}
+	if row.BanTime != nil && *row.BanTime > 0 {
+		e["t"] = *row.BanTime
+	}
+	return e
+}
+
+func (r *Runner) ProcessRepush(ctx context.Context, cfg model.DispatchConfig) error {
+	requests, err := model.FetchPendingDispatchRequests()
+	if err != nil {
+		return err
+	}
+	for _, req := range requests {
+		if err := r.repushOne(ctx, cfg, req.ChannelId, req.Downstream, req.DownstreamGroup, req.Id); err != nil {
+			return err
+		}
+		if err := model.DeleteDispatchRequest(req.Id); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (r *Runner) repushOne(ctx context.Context, cfg model.DispatchConfig, cid int, ds string, group string, requestID int) error {
+	if rawLast, ok, err := model.GetDispatchMeta(model.DispatchMetaLastRepushRequest); err == nil && ok {
+		if lastID, parseErr := strconv.Atoi(rawLast); parseErr == nil && requestID <= lastID {
+			return nil
+		}
+	}
+	registered := registeredGroupsSet()
+	allowedGroups := make([]string, 0, len(registered))
+	for g := range registered {
+		if g != cfg.UsageDeadGroup {
+			allowedGroups = append(allowedGroups, g)
+		}
+	}
+	permitted := cfg.RoutesFor(strings.Join(allowedGroups, ","), 0, nil, false)
+	isPermitted := false
+	for _, rt := range permitted {
+		if rt.Downstream == ds && rt.DownstreamGroup == group {
+			isPermitted = true
+			break
+		}
+	}
+	if !isPermitted {
+		return nil
+	}
+
+	row, err := model.GetDispatchMapping(cid, ds, group)
+	if err != nil {
+		return err
+	}
+	histIDs, err := model.DispatchHistoryRemoteIDs(cid, ds, group)
+	if err != nil {
+		return err
+	}
+	offGroup := row == nil && len(histIDs) > 0
+	if !offGroup && (row == nil || (row.Status != "ok" && row.Status != "dead" && row.Status != "failed" && row.Status != "paused")) {
+		return nil
+	}
+
+	var masterCh model.Channel
+	if err := model.DB.Select("id", "type", "status", "group").First(&masterCh, cid).Error; err != nil {
+		return nil
+	}
+	masterGroups := make([]string, 0)
+	for g := range strings.SplitSeq(masterCh.Group, ",") {
+		if g = strings.TrimSpace(g); g != "" {
+			masterGroups = append(masterGroups, g)
+		}
+	}
+
+	groupStr := masterCh.Group
+	if offGroup {
+		routed := cfg.RoutesFor(groupStr, masterCh.Type, nil, false)
+		hasTarget := false
+		for _, rt := range routed {
+			if rt.Downstream == ds && rt.DownstreamGroup == group {
+				hasTarget = true
+				break
+			}
+		}
+		prefix, hasPrefix := cfg.PrefixForDownstream(ds)
+		if !hasTarget && hasPrefix && !slices.Contains(masterGroups, cfg.UsageDeadGroup) {
+			nextGroups := make([]string, 0, len(masterGroups)+1)
+			for _, g := range masterGroups {
+				if g != "default" {
+					nextGroups = append(nextGroups, g)
+				}
+			}
+			nextGroups = append(nextGroups, prefix+cfg.RouteSeparator+group)
+			groupStr = strings.Join(nextGroups, ",")
+			_, _ = model.SetChannelGroupDirect(cid, groupStr)
+		}
+	} else if row.RemoteChannelId != nil {
+		if dsCfg, ok := cfg.DownstreamMap()[ds]; ok && dsCfg.Enabled {
+			if client, cErr := r.getClient(cfg, ds); cErr == nil {
+				if stats := client.GetChannelStats(ctx, *row.RemoteChannelId); stats != nil {
+					_ = model.SetDispatchStats(cid, ds, group, stats.UsedQuota, stats.BanReason, stats.BanTime)
+				}
+			}
+		}
+	}
+
+	if cfg.UsageDeadGroup != "" && slices.Contains(masterGroups, cfg.UsageDeadGroup) {
+		restored := r.groupBeforeDead(cfg, cid, masterCh.Type, ds, group)
+		_, _ = model.RestoreMasterChannel(cid, restored)
+		_ = model.SetDispatchGroupSeen(cid, restored)
+	} else if masterCh.Status != common.ChannelStatusEnabled {
+		_, _ = model.RestoreMasterChannel(cid, groupStr)
+	}
+
+	if offGroup {
+		if err := model.AddPendingDispatchMapping(cid, ds, group); err != nil {
+			return err
+		}
+	}
+	reqID := requestID
+	return model.ArchiveAndResetDispatchMapping(cid, ds, group, &reqID)
+}
+
+func (r *Runner) groupBeforeDead(cfg model.DispatchConfig, cid int, channelType int, ds string, group string) string {
+	var groups []string
+	if recorded, ok, _ := model.GetDispatchGroupBeforeDead(cid); ok && recorded != "" {
+		for g := range strings.SplitSeq(recorded, ",") {
+			if g = strings.TrimSpace(g); g != "" {
+				groups = append(groups, g)
+			}
+		}
+	} else {
+		rows, _ := model.DispatchMappingsForChannel(cid)
+		for _, row := range rows {
+			if row.RemoteChannelId != nil {
+				if prefix, ok := cfg.PrefixForDownstream(row.Downstream); ok {
+					eff := prefix + cfg.RouteSeparator + row.DownstreamGroup
+					if !slices.Contains(groups, eff) {
+						groups = append(groups, eff)
+					}
+				}
+			}
+		}
+	}
+	routed := cfg.RoutesFor(strings.Join(groups, ","), channelType, nil, false)
+	found := false
+	for _, rt := range routed {
+		if rt.Downstream == ds && rt.DownstreamGroup == group {
+			found = true
+			break
+		}
+	}
+	if !found {
+		if prefix, ok := cfg.PrefixForDownstream(ds); ok {
+			groups = append(groups, prefix+cfg.RouteSeparator+group)
+		}
+	}
+	registered := registeredGroupsSet()
+	out := make([]string, 0, len(groups))
+	for _, g := range groups {
+		if registered[g] {
+			out = append(out, g)
+		}
+	}
+	return strings.Join(out, ",")
+}
+
+func (r *Runner) ProcessBindings(ctx context.Context, cfg model.DispatchConfig) error {
+	requests, err := model.FetchPendingDispatchBindingRequests()
+	if err != nil {
+		return err
+	}
+	registered := registeredGroupsSet()
+	dsMap := cfg.DownstreamMap()
+	for _, req := range requests {
+		message := ""
+		var ch model.Channel
+		hasChannel := model.DB.Select("id").First(&ch, req.ChannelId).Error == nil
+		routes := cfg.RoutesFor(req.MasterGroup, 0, nil, false)
+		switch {
+		case !hasChannel:
+			message = "Channel does not exist"
+		case !registered[req.MasterGroup] || len(routes) != 1:
+			message = "Select a registered downstream group"
+		default:
+			route := routes[0]
+			_ = model.PauseDispatchBindingTarget(req.ChannelId, route.Downstream, route.DownstreamGroup)
+			ds, ok := dsMap[route.Downstream]
+			if !ok || !ds.Enabled {
+				message = "Downstream is disabled"
+			} else {
+				client, cErr := r.getClient(cfg, route.Downstream)
+				if cErr != nil {
+					message = "Unable to verify downstream channel ID or access permission"
+				} else {
+					stats := client.GetChannelStats(ctx, req.RemoteChannelId)
+					if stats == nil || stats.Status == nil || (*stats.Status != 1 && *stats.Status != 2 && *stats.Status != 3) {
+						message = "Unable to verify downstream channel ID or access permission"
+					} else {
+						groupMatched := false
+						for part := range strings.SplitSeq(stats.Group, ",") {
+							if strings.TrimSpace(part) == route.DownstreamGroup {
+								groupMatched = true
+								break
+							}
+						}
+						if !groupMatched {
+							message = "Downstream channel group does not match the selected group"
+						} else if err := model.BindExistingDispatchChannel(req.ChannelId, route.Downstream, route.DownstreamGroup, req.RemoteChannelId, model.DispatchBindStats{
+							Status:            *stats.Status,
+							ActivationPending: stats.ActivationPending,
+							UsedQuota:         stats.UsedQuota,
+							BanReason:         stats.BanReason,
+							BanTime:           stats.BanTime,
+							Name:              stats.Name,
+						}); err != nil {
+							message = err.Error()
+						}
+					}
+				}
+			}
+		}
+		status := "bound"
+		if message != "" {
+			status = "failed"
+		}
+		if err := model.FinishDispatchBindingRequest(req.Id, status, message); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (r *Runner) scheduleUsageSync(ctx context.Context, cfg model.DispatchConfig, now time.Time) {
+	r.scheduleManUsageSync(ctx, cfg, now)
+
+	r.mu.Lock()
+	if r.usageRunning || (!r.lastUsageSync.IsZero() && now.Sub(r.lastUsageSync) < time.Duration(cfg.UsageSyncIntervalSeconds)*time.Second) {
+		r.mu.Unlock()
+		return
+	}
+	r.usageRunning = true
+	r.mu.Unlock()
+
+	r.wg.Go(func() {
+		defer func() {
+			r.mu.Lock()
+			r.usageRunning = false
+			r.lastUsageSync = time.Now()
+			r.mu.Unlock()
+		}()
+		targets := r.collectUsageTargets(cfg, false)
+		snapshot := r.fetchUsageBatch(ctx, cfg, targets, 4)
+		if _, err := r.UsageSync(ctx, cfg, false, snapshot); err != nil {
+			common.SysError(common.LogText("dispatcher usage sync error: %s", err.Error()))
+			return
+		}
+		r.statusMu.Lock()
+		r.status.LastUsageSyncAt = time.Now().Unix()
+		r.statusMu.Unlock()
+	})
+}
+
+func (r *Runner) scheduleManUsageSync(ctx context.Context, cfg model.DispatchConfig, now time.Time) {
+	ds, ok := cfg.DownstreamMap()["man"]
+	if !ok || !ds.Enabled {
+		return
+	}
+	r.mu.Lock()
+	if r.manUsageRunning || (!r.lastManUsageStart.IsZero() && now.Sub(r.lastManUsageStart) < manUsageBatchInterval) {
+		r.mu.Unlock()
+		return
+	}
+	r.manUsageRunning = true
+	r.lastManUsageStart = now
+	r.mu.Unlock()
+
+	r.wg.Go(func() {
+		defer func() {
+			r.mu.Lock()
+			r.manUsageRunning = false
+			r.mu.Unlock()
+		}()
+		allMan := r.collectUsageTargets(cfg, true)
+		if len(allMan) == 0 {
+			return
+		}
+		nowSec := time.Now().Unix()
+		r.mu.Lock()
+		activeSet := make(map[int]bool, len(allMan))
+		for _, t := range allMan {
+			activeSet[t.remoteID] = true
+		}
+		for rid := range r.manUsageAttempted {
+			if !activeSet[rid] {
+				delete(r.manUsageAttempted, rid)
+			}
+		}
+		slices.SortFunc(allMan, func(a, b usageTarget) int {
+			ta, tb := r.manUsageAttempted[a.remoteID], r.manUsageAttempted[b.remoteID]
+			if ta != tb {
+				if ta < tb {
+					return -1
+				}
+				return 1
+			}
+			return b.remoteID - a.remoteID
+		})
+		if len(allMan) > manUsageBatchSize {
+			allMan = allMan[:manUsageBatchSize]
+		}
+		for _, t := range allMan {
+			r.manUsageAttempted[t.remoteID] = nowSec
+		}
+		r.mu.Unlock()
+
+		snapshot := r.fetchUsageBatch(ctx, cfg, allMan, 1)
+		if _, err := r.UsageSync(ctx, cfg, false, snapshot); err != nil {
+			common.SysError(common.LogText("dispatcher man usage sync error: %s", err.Error()))
+			return
+		}
+		r.statusMu.Lock()
+		r.status.LastManUsageSyncAt = time.Now().Unix()
+		r.statusMu.Unlock()
+	})
+}
+
+type usageTarget struct {
+	downstream string
+	remoteID   int
+}
+
+func (r *Runner) collectUsageTargets(cfg model.DispatchConfig, onlyMan bool) []usageTarget {
+	enabled := make(map[string]bool)
+	for _, ds := range cfg.Downstreams {
+		if !ds.Enabled {
+			continue
+		}
+		if onlyMan && ds.Name != "man" {
+			continue
+		}
+		if !onlyMan && ds.Name == "man" {
+			continue
+		}
+		enabled[ds.Name] = true
+	}
+	if len(enabled) == 0 {
+		return nil
+	}
+	seen := make(map[usageTarget]bool)
+	if okRows, err := model.OKDispatchMappings(); err == nil {
+		for _, m := range okRows {
+			if m.RemoteChannelId != nil && enabled[m.Downstream] {
+				seen[usageTarget{downstream: m.Downstream, remoteID: *m.RemoteChannelId}] = true
+			}
+		}
+	}
+	if liveHist, err := model.LiveDispatchHistoryRows(); err == nil {
+		for _, h := range liveHist {
+			if enabled[h.Downstream] {
+				seen[usageTarget{downstream: h.Downstream, remoteID: h.RemoteChannelId}] = true
+			}
+		}
+	}
+	if deadRows, err := model.DeadDispatchUsageRows(false, enabled); err == nil {
+		for _, d := range deadRows {
+			if enabled[d.Downstream] {
+				seen[usageTarget{downstream: d.Downstream, remoteID: d.RemoteChannelId}] = true
+			}
+		}
+	}
+	out := make([]usageTarget, 0, len(seen))
+	for t := range seen {
+		out = append(out, t)
+	}
+	slices.SortFunc(out, func(a, b usageTarget) int {
+		if a.downstream != b.downstream {
+			return strings.Compare(a.downstream, b.downstream)
+		}
+		return a.remoteID - b.remoteID
+	})
+	return out
+}
+
+func (r *Runner) fetchUsageBatch(ctx context.Context, cfg model.DispatchConfig, targets []usageTarget, workers int) map[usageTarget]*ChannelStats {
+	snapshot := make(map[usageTarget]*ChannelStats, len(targets))
+	if len(targets) == 0 {
+		return snapshot
+	}
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, max(1, workers))
+	for _, t := range targets {
+		wg.Go(func() {
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			var stats *ChannelStats
+			if client, err := r.getUsageClient(cfg, t.downstream); err == nil {
+				stats = client.GetChannelStats(ctx, t.remoteID)
+			}
+			mu.Lock()
+			snapshot[t] = stats
+			mu.Unlock()
+		})
+	}
+	wg.Wait()
+	return snapshot
+}
+
+func (r *Runner) UsageSync(ctx context.Context, cfg model.DispatchConfig, force bool, snapshot map[usageTarget]*ChannelStats) (UsageSyncReport, error) {
+	report := UsageSyncReport{}
+	dsMap := cfg.DownstreamMap()
+	enabledDS := make(map[string]bool)
+	for _, ds := range cfg.Downstreams {
+		if ds.Enabled {
+			enabledDS[ds.Name] = true
+		}
+	}
+
+	okRows, err := model.OKDispatchMappings()
+	if err != nil {
+		return report, err
+	}
+	byChannel := make(map[int][]model.DispatchMapping)
+	for _, m := range okRows {
+		byChannel[m.ChannelId] = append(byChannel[m.ChannelId], m)
+	}
+	liveHistRows, err := model.LiveDispatchHistoryRows()
+	if err != nil {
+		return report, err
+	}
+	liveHistByChannel := make(map[int][]model.DispatchHistory)
+	for _, h := range liveHistRows {
+		liveHistByChannel[h.ChannelId] = append(liveHistByChannel[h.ChannelId], h)
+		if _, exists := byChannel[h.ChannelId]; !exists {
+			byChannel[h.ChannelId] = nil
+		}
+	}
+
+	observations := make(map[usageTarget]*ChannelStats)
+	if snapshot != nil {
+		for k, v := range snapshot {
+			observations[k] = v
+		}
+	}
+
+	recomputeCIDs := make(map[int]bool)
+	for masterID, legs := range byChannel {
+		for _, h := range liveHistByChannel[masterID] {
+			ds, ok := dsMap[h.Downstream]
+			if !ok || !ds.Enabled {
+				continue
+			}
+			key := usageTarget{downstream: h.Downstream, remoteID: h.RemoteChannelId}
+			var stats *ChannelStats
+			if snapshot != nil {
+				val, inSnap := snapshot[key]
+				if !inSnap {
+					continue
+				}
+				stats = val
+			} else if client, cErr := r.getClient(cfg, h.Downstream); cErr == nil {
+				stats = client.GetChannelStats(ctx, h.RemoteChannelId)
+			}
+			observations[key] = stats
+			if stats == nil {
+				continue
+			}
+			stDead := stats.Status != nil && (*stats.Status == 2 || *stats.Status == 3) && !stats.ActivationPending
+			nextStatus := "ok"
+			if stDead {
+				nextStatus = "dead"
+			}
+			_ = model.UpdateDispatchHistoryStats(h.Id, stats.UsedQuota, stats.BanReason, stats.BanTime, nextStatus)
+		}
+
+		for _, leg := range legs {
+			ds, ok := dsMap[leg.Downstream]
+			if !ok || !ds.Enabled {
+				continue
+			}
+			rid := leg.RemoteChannelId
+			if rid == nil {
+				if leg.IdentityId == nil {
+					continue
+				}
+				identity, iErr := model.GetDispatchIdentity(*leg.IdentityId)
+				if iErr != nil || identity == nil {
+					continue
+				}
+				client, cErr := r.getClient(cfg, leg.Downstream)
+				if cErr != nil {
+					continue
+				}
+				foundID, fErr := client.FindDispatchChannel(ctx, identity.Name, leg.DownstreamGroup)
+				if fErr != nil || foundID == nil {
+					continue
+				}
+				_ = model.SetDispatchRemoteID(masterID, leg.Downstream, leg.DownstreamGroup, *foundID)
+				rid = foundID
+			}
+			key := usageTarget{downstream: leg.Downstream, remoteID: *rid}
+			var stats *ChannelStats
+			if snapshot != nil {
+				val, inSnap := snapshot[key]
+				if !inSnap {
+					continue
+				}
+				stats = val
+			} else if client, cErr := r.getClient(cfg, leg.Downstream); cErr == nil {
+				stats = client.GetChannelStats(ctx, *rid)
+			}
+			observations[key] = stats
+			if stats == nil {
+				continue
+			}
+			_ = model.SetDispatchStats(masterID, leg.Downstream, leg.DownstreamGroup, stats.UsedQuota, stats.BanReason, stats.BanTime)
+			if stats.Status != nil && (*stats.Status == 2 || *stats.Status == 3) && !stats.ActivationPending {
+				_ = model.MarkDispatchDead(masterID, leg.Downstream, leg.DownstreamGroup)
+			}
+		}
+		recomputeCIDs[masterID] = true
+	}
+
+	deadRows, err := model.DeadDispatchUsageRows(force, enabledDS)
+	if err != nil {
+		return report, err
+	}
+	for _, h := range deadRows {
+		key := usageTarget{downstream: h.Downstream, remoteID: h.RemoteChannelId}
+		if snapshot != nil {
+			if _, inSnap := snapshot[key]; !inSnap {
+				continue
+			}
+		}
+		ds, ok := dsMap[h.Downstream]
+		if !ok || !ds.Enabled {
+			report.DisabledDownstream++
+			continue
+		}
+		nowSec := time.Now().Unix()
+		due, dErr := model.DispatchSettlementDue(h.Downstream, h.RemoteChannelId, h.BanTime, nowSec)
+		if dErr != nil {
+			continue
+		}
+		report.DeadRequested++
+		var stats *ChannelStats
+		if snapshot != nil {
+			stats = snapshot[key]
+		} else if client, cErr := r.getClient(cfg, h.Downstream); cErr == nil {
+			stats = client.GetChannelStats(ctx, h.RemoteChannelId)
+		}
+		observations[key] = stats
+		if stats == nil {
+			report.DeadFailed++
+			continue
+		}
+		fetchedSec := stats.FetchedAtMs / 1000
+		if fetchedSec <= 0 {
+			fetchedSec = nowSec
+		}
+		remoteDisabled := stats.Status != nil && (*stats.Status == 2 || *stats.Status == 3) && !stats.ActivationPending
+		remoteActive := stats.Status != nil && *stats.Status == 1 && !stats.ActivationPending
+		if !remoteDisabled {
+			_ = model.ReopenDispatchSettlement(h.Downstream, h.RemoteChannelId, fetchedSec+1800)
+		} else if stats.BanTime != nil && *stats.BanTime > 0 && *stats.BanTime <= fetchedSec && *stats.BanTime+1800 > due {
+			due = *stats.BanTime + 1800
+			_ = model.ReopenDispatchSettlement(h.Downstream, h.RemoteChannelId, due)
+		}
+		usageFinal := stats.UsageFinal && (stats.UsageSnapshotMs == nil || *stats.UsageSnapshotMs >= due*1000)
+		if !usageFinal {
+			_ = model.ReopenDispatchSettlement(h.Downstream, h.RemoteChannelId, due)
+		}
+		if h.SourceTable == "dispatch_history" {
+			_ = model.UpdateDispatchHistoryStats(h.HistoryId, stats.UsedQuota, stats.BanReason, stats.BanTime, "dead")
+		} else {
+			_ = model.SetDispatchStats(h.ChannelId, h.Downstream, h.DownstreamGroup, stats.UsedQuota, stats.BanReason, stats.BanTime)
+		}
+		if remoteActive {
+			if n, rErr := model.RestoreActiveDispatchMapping(h.Downstream, h.RemoteChannelId); rErr == nil {
+				report.Reactivated += int(n)
+			}
+		}
+		recomputeCIDs[h.ChannelId] = true
+		report.DeadRefreshed++
+		if remoteDisabled && stats.UsedQuota != nil && fetchedSec >= due && usageFinal {
+			_ = model.CompleteDispatchSettlement(h.Downstream, h.RemoteChannelId, nowSec)
+			report.Settled++
+		}
+	}
+
+	nowMs := time.Now().UnixMilli()
+	healthObs := make([]model.DispatchHealthObservation, 0, len(observations))
+	observedKeys := make(map[[2]string]bool, len(observations))
+	for key, stats := range observations {
+		observedKeys[[2]string{key.downstream, strconv.Itoa(key.remoteID)}] = true
+		var st *int
+		checkedMs := nowMs
+		if stats != nil {
+			if stats.FetchedAtMs > 0 {
+				checkedMs = stats.FetchedAtMs
+			}
+			if !stats.ActivationPending && stats.Status != nil && (*stats.Status == 1 || *stats.Status == 2 || *stats.Status == 3) {
+				v := *stats.Status
+				st = &v
+			}
+		}
+		healthObs = append(healthObs, model.DispatchHealthObservation{
+			Downstream:      key.downstream,
+			RemoteChannelId: key.remoteID,
+			Status:          st,
+			CheckedAtMs:     checkedMs,
+		})
+	}
+	if err := model.RecordDispatchDownstreamHealth(healthObs); err != nil {
+		return report, err
+	}
+
+	if cfg.UsageDeadHandling {
+		candidates, err := model.DispatchAutoDisableCandidates(observedKeys, enabledDS, time.Now().UnixMilli())
+		if err == nil {
+			for _, masterID := range candidates {
+				_, _ = model.AutoDisableMasterChannel(masterID)
+			}
+		}
+	}
+
+	quotaUpdates := make(map[int]int64, len(recomputeCIDs))
+	overflowCount := 0
+	for cid := range recomputeCIDs {
+		total, overflow, err := model.DispatchChannelTotalQuota(cid)
+		if err != nil {
+			continue
+		}
+		if overflow {
+			overflowCount++
+			continue
+		}
+		quotaUpdates[cid] = total
+	}
+	if overflowCount > 0 {
+		common.SysError(common.LogText("dispatcher quota sum exceeded int64 range for %d channels", overflowCount))
+	}
+	if len(quotaUpdates) > 0 {
+		if _, err := model.UpdateChannelUsedQuotaBatch(quotaUpdates); err != nil {
+			return report, err
+		}
+	}
+	return report, nil
+}
+
+func (r *Runner) GroupSync(ctx context.Context, cfg model.DispatchConfig) error {
+	skip := make(map[string]bool, len(cfg.GroupSyncSkip))
+	for _, g := range cfg.GroupSyncSkip {
+		skip[g] = true
+	}
+	dsMap := cfg.DownstreamMap()
+	desired := make(map[string]bool)
+	for prefix, dsName := range cfg.RoutePrefixes {
+		ds, ok := dsMap[dsName]
+		if !ok || !ds.Enabled {
+			continue
+		}
+		client, err := r.getClient(cfg, dsName)
+		if err != nil {
+			continue
+		}
+		groups, err := client.GetGroups(ctx)
+		if err != nil {
+			continue
+		}
+		for _, g := range groups {
+			if skip[g] {
+				continue
+			}
+			desired[prefix+cfg.RouteSeparator+g] = true
+		}
+	}
+	if len(desired) == 0 {
+		return nil
+	}
+	current := ratio_setting.GetGroupRatioCopy()
+	changed := false
+	for name := range desired {
+		if _, exists := current[name]; !exists {
+			current[name] = cfg.GroupSyncDefaultRatio
+			changed = true
+		}
+	}
+	if changed {
+		encoded, err := common.Marshal(current)
+		if err != nil {
+			return err
+		}
+		if err := model.UpdateOption("GroupRatio", string(encoded)); err != nil {
+			return err
+		}
+	}
+	r.statusMu.Lock()
+	r.status.LastGroupSyncAt = time.Now().Unix()
+	r.statusMu.Unlock()
+	return nil
+}
+
+func (r *Runner) startAzureProbe(ctx context.Context, cfg model.DispatchConfig) {
+	r.mu.Lock()
+	if r.azureRunning {
+		r.mu.Unlock()
+		return
+	}
+	r.azureRunning = true
+	r.mu.Unlock()
+
+	r.wg.Go(func() {
+		defer func() {
+			r.mu.Lock()
+			r.azureRunning = false
+			r.mu.Unlock()
+		}()
+		if err := r.AzureNewProbe(ctx, cfg); err != nil {
+			common.SysError(common.LogText("dispatcher azure probe error: %s", err.Error()))
+		}
+	})
+}
+
+func (r *Runner) AzureNewProbe(ctx context.Context, cfg model.DispatchConfig) error {
+	table, err := model.GetAzureTierTable()
+	if err != nil {
+		return err
+	}
+	var channels []model.Channel
+	if err := model.DB.Where("type = ? AND (azure_meta IS NULL OR azure_meta = '')", constant.ChannelTypeAzure).
+		Order("id DESC").Find(&channels).Error; err != nil {
+		return err
+	}
+	for _, ch := range channels {
+		if ctx.Err() != nil {
+			break
+		}
+		if ch.AzureMeta != nil && strings.TrimSpace(*ch.AzureMeta) != "" {
+			continue
+		}
+		baseURL := strings.TrimSpace(ptrStringValue(ch.BaseURL))
+		if ch.Key == "" || baseURL == "" || strings.TrimSpace(ch.Models) == "" {
+			continue
+		}
+		firstModel := ""
+		for m := range strings.SplitSeq(ch.Models, ",") {
+			if m = strings.TrimSpace(m); m != "" {
+				firstModel = m
+				break
+			}
+		}
+		if firstModel == "" {
+			continue
+		}
+		apiVersion := strings.TrimSpace(ch.Other)
+		if apiVersion == "" {
+			apiVersion = cfg.AzureDefaultAPIVersion
+		}
+		res := ProbeAzure(ctx, baseURL, ch.Key, firstModel, apiVersion, table, 10*time.Second)
+		entry := map[string]any{
+			"model":     firstModel,
+			"probed_at": time.Now().Unix(),
+		}
+		if res.Tier != nil {
+			entry["tier"] = *res.Tier
+		}
+		if res.Region != "" {
+			entry["region"] = res.Region
+		}
+		if res.TPM != nil {
+			entry["tpm"] = *res.TPM
+		}
+		if res.RPM != nil {
+			entry["rpm"] = *res.RPM
+		}
+		if res.Offer != "" {
+			entry["offer"] = res.Offer
+		}
+		if res.Version != "" {
+			entry["version"] = res.Version
+		}
+		if res.Status != nil {
+			entry["status"] = *res.Status
+		}
+		if res.Error != "" {
+			entry["err"] = truncateString(res.Error, 120)
+		}
+		encoded, err := common.Marshal([]map[string]any{entry})
+		if err != nil {
+			continue
+		}
+		_, _ = model.SetChannelAzureMetaIfEmpty(ch.Id, string(encoded))
+	}
+	r.statusMu.Lock()
+	r.status.LastAzureProbeAt = time.Now().Unix()
+	r.statusMu.Unlock()
+	return nil
+}
+
+func (r *Runner) startDashboardSync(ctx context.Context, cfg model.DispatchConfig) {
+	r.mu.Lock()
+	if r.dashRunning {
+		r.mu.Unlock()
+		return
+	}
+	r.dashRunning = true
+	r.mu.Unlock()
+
+	r.wg.Go(func() {
+		defer func() {
+			r.mu.Lock()
+			r.dashRunning = false
+			r.mu.Unlock()
+		}()
+		if err := RunDashboardSyncOnce(ctx, cfg); err != nil {
+			common.SysError(common.LogText("dispatcher dashboard sync error: %s", err.Error()))
+			return
+		}
+		r.statusMu.Lock()
+		r.status.LastDashboardSyncAt = time.Now().Unix()
+		r.statusMu.Unlock()
+	})
+}

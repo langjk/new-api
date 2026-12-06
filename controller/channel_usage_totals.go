@@ -6,6 +6,7 @@ import (
 	"sort"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/model"
 	"github.com/gin-gonic/gin"
 )
 
@@ -138,29 +139,41 @@ func GetChannelUsageTotals(c *gin.Context) {
 		selection.RequestedStart, selection.RequestedEnd = start, end
 		selection.Status = "complete"
 	}
-	path := os.Getenv("DOWNSTREAM_USAGE_SNAPSHOT")
-	if path == "" {
-		path = "/data/downstream-usage.json"
+	type channelTotalsPayload struct {
+		Metric      string                 `json:"metric"`
+		UpdatedAt   int64                  `json:"updated_at"`
+		WindowStart int64                  `json:"window_start"`
+		WindowEnd   int64                  `json:"window_end"`
+		Error       string                 `json:"error"`
+		RecentError string                 `json:"recent_error"`
+		Rows        []channelUsageGroup    `json:"rows"`
+		Users       []channelUsageUser     `json:"users"`
+		History     []channelUsageInterval `json:"history"`
 	}
-	raw, err := os.ReadFile(path)
-	var snapshot struct {
-		Totals *struct {
-			Metric      string                 `json:"metric"`
-			UpdatedAt   int64                  `json:"updated_at"`
-			WindowStart int64                  `json:"window_start"`
-			WindowEnd   int64                  `json:"window_end"`
-			Error       string                 `json:"error"`
-			RecentError string                 `json:"recent_error"`
-			Rows        []channelUsageGroup    `json:"rows"`
-			Users       []channelUsageUser     `json:"users"`
-			History     []channelUsageInterval `json:"history"`
-		} `json:"channel_totals"`
+	var data *channelTotalsPayload
+	if model.DB != nil {
+		if rawDB, err := model.GetDispatchSnapshot(model.DispatchSnapshotChannelTotals); err == nil && rawDB != "" {
+			var parsed channelTotalsPayload
+			if common.UnmarshalJsonStr(rawDB, &parsed) == nil && parsed.UpdatedAt > 0 {
+				data = &parsed
+			}
+		}
 	}
-	if err != nil || common.Unmarshal(raw, &snapshot) != nil || snapshot.Totals == nil || snapshot.Totals.UpdatedAt == 0 {
-		common.ApiErrorT(c, "Downstream statistics are not available yet")
-		return
+	if data == nil {
+		path := os.Getenv("DOWNSTREAM_USAGE_SNAPSHOT")
+		if path == "" {
+			path = "/data/downstream-usage.json"
+		}
+		raw, err := os.ReadFile(path)
+		var snapshot struct {
+			Totals *channelTotalsPayload `json:"channel_totals"`
+		}
+		if err != nil || common.Unmarshal(raw, &snapshot) != nil || snapshot.Totals == nil || snapshot.Totals.UpdatedAt == 0 {
+			common.ApiErrorT(c, "Downstream statistics are not available yet")
+			return
+		}
+		data = snapshot.Totals
 	}
-	data := snapshot.Totals
 	allUsers := c.GetInt("role") >= common.RoleRootUser
 	owners := map[int]*channelUsageGroup{}
 	sources := map[string]*channelUsageGroup{}

@@ -1,0 +1,198 @@
+package controller
+
+import (
+	"errors"
+	"net/http"
+	"strings"
+
+	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/service/dispatcher"
+	"github.com/gin-gonic/gin"
+)
+
+func GetDispatcherConfig(c *gin.Context) {
+	cfg, err := model.GetDispatchConfig()
+	if err != nil {
+		common.ApiErrorStatus(c, http.StatusInternalServerError, common.NewMessage("Failed to load dispatcher configuration"))
+		return
+	}
+	var status dispatcher.RuntimeStatus
+	if runner := dispatcher.Global(); runner != nil {
+		status = runner.Status()
+	} else {
+		counts, _ := model.DispatchStatusCounts()
+		if counts == nil {
+			counts = map[string]int64{}
+		}
+		status = dispatcher.RuntimeStatus{Enabled: cfg.Enabled, Counts: counts}
+	}
+	common.ApiSuccess(c, gin.H{
+		"config": model.RedactDispatchConfig(cfg),
+		"status": status,
+	})
+}
+
+func UpdateDispatcherConfig(c *gin.Context) {
+	var cfg model.DispatchConfig
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 2<<20)
+	if err := common.DecodeJson(c.Request.Body, &cfg); err != nil {
+		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid parameters"))
+		return
+	}
+	saved, err := model.SaveDispatchConfig(cfg, true)
+	if err != nil {
+		switch {
+		case errors.Is(err, model.ErrDispatchConfigInvalid):
+			common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage(model.ErrDispatchConfigInvalid.Error()))
+		case errors.Is(err, model.ErrDispatchConfigConflict):
+			common.ApiErrorStatus(c, http.StatusConflict, common.NewMessage(model.ErrDispatchConfigConflict.Error()))
+		default:
+			common.ApiErrorStatus(c, http.StatusInternalServerError, common.NewMessage("Failed to save dispatcher configuration"))
+		}
+		return
+	}
+	if runner := dispatcher.Global(); runner != nil {
+		runner.ReloadConfig()
+	}
+	recordManageAudit(c, "dispatcher.config_update", map[string]any{
+		"enabled":     saved.Enabled,
+		"downstreams": len(saved.Downstreams),
+		"revision":    saved.Revision,
+	})
+	common.ApiSuccess(c, gin.H{
+		"config": model.RedactDispatchConfig(saved),
+	})
+}
+
+func GetDispatcherStatus(c *gin.Context) {
+	if runner := dispatcher.Global(); runner != nil {
+		common.ApiSuccess(c, runner.Status())
+		return
+	}
+	cfg, err := model.GetDispatchConfig()
+	if err != nil {
+		common.ApiErrorStatus(c, http.StatusInternalServerError, common.NewMessage("Failed to load dispatcher status"))
+		return
+	}
+	counts, _ := model.DispatchStatusCounts()
+	if counts == nil {
+		counts = map[string]int64{}
+	}
+	common.ApiSuccess(c, dispatcher.RuntimeStatus{
+		Enabled: cfg.Enabled,
+		Running: false,
+		Counts:  counts,
+	})
+}
+
+func TriggerDispatcherAction(c *gin.Context) {
+	var req struct {
+		Action string `json:"action"`
+	}
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 4096)
+	if err := common.DecodeJson(c.Request.Body, &req); err != nil {
+		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid parameters"))
+		return
+	}
+	req.Action = strings.TrimSpace(req.Action)
+	switch req.Action {
+	case "tick", "usage_sync", "dashboard_sync", "group_sync", "azure_probe":
+	default:
+		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid parameters"))
+		return
+	}
+	runner := dispatcher.Global()
+	if runner == nil {
+		runner = dispatcher.NewRunner()
+	}
+	if err := runner.Trigger(c.Request.Context(), req.Action); err != nil {
+		common.ApiErrorStatus(c, http.StatusInternalServerError, common.NewMessage(dispatcher.SafeFailure(err)))
+		return
+	}
+	recordManageAudit(c, "dispatcher.trigger", map[string]any{"action": req.Action})
+	common.ApiSuccess(c, runner.Status())
+}
+
+func TestDispatcherDownstream(c *gin.Context) {
+	var input model.DispatchDownstreamConfig
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 64<<10)
+	if err := common.DecodeJson(c.Request.Body, &input); err != nil {
+		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid parameters"))
+		return
+	}
+	input.Name = strings.TrimSpace(input.Name)
+	input.BaseURL = strings.TrimRight(strings.TrimSpace(input.BaseURL), "/")
+	if input.AuthMode == "" {
+		input.AuthMode = "token"
+	}
+	// If testing an existing saved downstream without re-entering its token, reuse the stored token.
+	if input.Token == "" && input.TokenConfigured && input.Name != "" {
+		if cfg, err := model.GetDispatchConfig(); err == nil {
+			if existing, ok := cfg.DownstreamMap()[input.Name]; ok {
+				input.Token = existing.Token
+			}
+		}
+	}
+	if input.BaseURL == "" || input.Token == "" {
+		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Base URL and token are required"))
+		return
+	}
+	client, err := dispatcher.NewDownstreamClient(input)
+	if err != nil {
+		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage(dispatcher.SafeFailure(err)))
+		return
+	}
+	defer client.Close()
+	latencyMs, groupCount, errMsg := client.TestConnection(c.Request.Context())
+	common.ApiSuccess(c, gin.H{
+		"reachable":   errMsg == "",
+		"latency_ms":  latencyMs,
+		"group_count": groupCount,
+		"message":     errMsg,
+	})
+}
+
+func ImportDispatcherConfigYAML(c *gin.Context) {
+	var input struct {
+		YAML     string `json:"yaml"`
+		Revision string `json:"revision"`
+		Enable   bool   `json:"enable"`
+	}
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, 1<<20)
+	if err := common.DecodeJson(c.Request.Body, &input); err != nil || strings.TrimSpace(input.YAML) == "" {
+		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid parameters"))
+		return
+	}
+	// HTTP imports never expand host environment variables to prevent secret exfiltration.
+	cfg, err := dispatcher.ParseLegacyConfigYAML([]byte(input.YAML), false)
+	if err != nil {
+		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage(err.Error()))
+		return
+	}
+	cfg.Revision = input.Revision
+	cfg.Enabled = input.Enable
+	saved, err := model.SaveDispatchConfig(cfg, false)
+	if err != nil {
+		switch {
+		case errors.Is(err, model.ErrDispatchConfigInvalid):
+			common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage(model.ErrDispatchConfigInvalid.Error()))
+		case errors.Is(err, model.ErrDispatchConfigConflict):
+			common.ApiErrorStatus(c, http.StatusConflict, common.NewMessage(model.ErrDispatchConfigConflict.Error()))
+		default:
+			common.ApiErrorStatus(c, http.StatusInternalServerError, common.NewMessage("Failed to save dispatcher configuration"))
+		}
+		return
+	}
+	if runner := dispatcher.Global(); runner != nil {
+		runner.ReloadConfig()
+	}
+	recordManageAudit(c, "dispatcher.config_import", map[string]any{
+		"enabled":     saved.Enabled,
+		"downstreams": len(saved.Downstreams),
+		"revision":    saved.Revision,
+	})
+	common.ApiSuccess(c, gin.H{
+		"config": model.RedactDispatchConfig(saved),
+	})
+}

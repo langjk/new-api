@@ -1,0 +1,467 @@
+package dispatcher
+
+import (
+	"bytes"
+	"context"
+	"database/sql"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/setting/ratio_setting"
+	"github.com/glebarez/sqlite"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
+)
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+func setupDispatcherTestDB(t *testing.T) {
+	t.Helper()
+	oldDB := model.DB
+	oldMainType := common.MainDatabaseType()
+	oldLogType := common.LogDatabaseType()
+	oldSQLitePath := common.SQLitePath
+	t.Cleanup(func() {
+		if model.DB != nil {
+			if sqlDB, err := model.DB.DB(); err == nil {
+				_ = sqlDB.Close()
+			}
+		}
+		model.DB = oldDB
+		common.SetDatabaseTypes(oldMainType, oldLogType)
+		common.SQLitePath = oldSQLitePath
+	})
+
+	dbPath := filepath.Join(t.TempDir(), "dispatcher-test.db")
+	db, err := gorm.Open(sqlite.Open(dbPath), &gorm.Config{
+		Logger: logger.Default.LogMode(logger.Silent),
+	})
+	require.NoError(t, err)
+	model.DB = db
+	common.SetDatabaseTypes(common.DatabaseTypeSQLite, common.DatabaseTypeSQLite)
+	common.SQLitePath = dbPath
+
+	// Run AutoMigrate twice to prove schema idempotency.
+	for pass := range 2 {
+		require.NoError(t, db.AutoMigrate(
+			&model.Option{},
+			&model.User{},
+			&model.Channel{},
+			&model.DispatchRequest{},
+			&model.DispatchBindingRequest{},
+			&model.DispatchMapping{},
+			&model.DispatchHistory{},
+			&model.DispatchIdentity{},
+			&model.DispatchRemoteName{},
+			&model.DispatchChannelGroup{},
+			&model.DispatchUsageSettlement{},
+			&model.DispatchDownstreamHealth{},
+			&model.DispatchMeta{},
+			&model.DispatchSnapshot{},
+		), "AutoMigrate pass %d", pass+1)
+	}
+}
+
+func TestDispatchConfigPersistenceAndTokenPreservation(t *testing.T) {
+	setupDispatcherTestDB(t)
+
+	cfg := model.DefaultDispatchConfig()
+	cfg.Enabled = true
+	cfg.Downstreams = []model.DispatchDownstreamConfig{
+		{
+			Name:           "noahgrape",
+			BaseURL:        "https://noah.example.com/",
+			AuthMode:       "token",
+			Token:          "secret-noah-token",
+			UserID:         "55",
+			SendUserHeader: true,
+			Enabled:        true,
+			StatisticsMode: "data",
+		},
+	}
+	cfg.RoutePrefixes = map[string]string{"noahgrape": "noahgrape"}
+
+	saved, err := model.SaveDispatchConfig(cfg, false)
+	require.NoError(t, err)
+	require.NotEmpty(t, saved.Revision)
+	assert.Equal(t, "https://noah.example.com", saved.Downstreams[0].BaseURL)
+
+	// Redacted view removes secret token but flags token_configured.
+	redacted := model.RedactDispatchConfig(saved)
+	assert.Empty(t, redacted.Downstreams[0].Token)
+	assert.True(t, redacted.Downstreams[0].TokenConfigured)
+
+	// Saving redacted payload preserves stored token.
+	redacted.PollIntervalSeconds = 12
+	saved2, err := model.SaveDispatchConfig(redacted, true)
+	require.NoError(t, err)
+	assert.NotEqual(t, saved.Revision, saved2.Revision)
+	assert.Equal(t, "secret-noah-token", saved2.Downstreams[0].Token)
+	assert.Equal(t, 12, saved2.PollIntervalSeconds)
+
+	// Stale revision is rejected with ErrDispatchConfigConflict.
+	_, err = model.SaveDispatchConfig(redacted, true)
+	assert.ErrorIs(t, err, model.ErrDispatchConfigConflict)
+}
+
+func TestBuildPayloadNoahAndManContracts(t *testing.T) {
+	settingJSON := `{"proxy":"socks5h://u1:p1@1.2.3.4:1080","socks5_proxy_level":"high","security_gateway_random_egress":true,"force_format":true}`
+	ch := &model.Channel{
+		Id:      10,
+		Type:    14,
+		Name:    "src",
+		Key:     "sk-test-secret",
+		Models:  "claude-opus-4-6",
+		Setting: &settingJSON,
+	}
+
+	// Noahgrape non-OpenAI uses managed_socks5 and strips pool/gateway keys.
+	noahPayload, err := BuildPayload(ch, "anthropic", BuildPayloadOptions{
+		OverrideName:       "mang-u1-abc",
+		ManagedSocks5Proxy: true,
+	})
+	require.NoError(t, err)
+	noahCh := noahPayload["channel"].(map[string]any)
+	var noahSetting map[string]any
+	require.NoError(t, common.UnmarshalJsonStr(noahCh["setting"].(string), &noahSetting))
+	assert.Equal(t, "managed_socks5", noahSetting["mode"])
+	assert.Equal(t, "socks5h://u1:p1@1.2.3.4:1080", noahSetting["proxy"])
+	assert.Equal(t, true, noahSetting["force_format"])
+	assert.NotContains(t, noahSetting, "socks5_proxy_level")
+	assert.NotContains(t, noahSetting, "security_gateway_random_egress")
+
+	// Reject domain proxy for Noahgrape managed_socks5.
+	badSetting := `{"proxy":"socks5://proxy.example.com:1080"}`
+	badCh := &model.Channel{Id: 11, Type: 14, Key: "k", Setting: &badSetting}
+	_, err = BuildPayload(badCh, "anthropic", BuildPayloadOptions{ManagedSocks5Proxy: true})
+	require.Error(t, err)
+
+	// Man uses top-level security_gateway + deterministic UUIDv5 request_id.
+	manPayload1, err := BuildPayload(ch, "claude", BuildPayloadOptions{
+		OverrideName:            "mang-u1-abc",
+		SupplierSecurityGateway: true,
+	})
+	require.NoError(t, err)
+	manPayload2, err := BuildPayload(ch, "claude", BuildPayloadOptions{
+		OverrideName:            "mang-u1-abc",
+		SupplierSecurityGateway: true,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, manPayload1["request_id"], manPayload2["request_id"])
+	gw := manPayload1["security_gateway"].(map[string]any)
+	assert.Equal(t, "custom", gw["mode"])
+	assert.Equal(t, "socks5h://u1:p1@1.2.3.4:1080", gw["proxy_address"])
+	var manSetting map[string]any
+	require.NoError(t, common.UnmarshalJsonStr(manPayload1["channel"].(map[string]any)["setting"].(string), &manSetting))
+	assert.Equal(t, "", manSetting["proxy"])
+}
+
+func TestRunnerEndToEndDeliveryRepushBindingAndHealthLinkage(t *testing.T) {
+	setupDispatcherTestDB(t)
+
+	ratio_setting.UpdateGroupRatioByJSONString(`{"default":1,"ds-gpt":1,"ds-gpt2":1}`)
+
+	var mu sync.Mutex
+	nextRemoteID := 100
+	type remoteChannel struct {
+		ID        int
+		Name      string
+		Group     string
+		Status    int
+		UsedQuota int64
+		OtherInfo string
+	}
+	remotes := map[int]*remoteChannel{}
+	postCount := 0
+	putCount := 0
+
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/channel/search":
+			kw := r.URL.Query().Get("keyword")
+			items := make([]map[string]any, 0)
+			for _, rc := range remotes {
+				if rc.Name == kw {
+					items = append(items, map[string]any{"id": rc.ID, "name": rc.Name, "group": rc.Group})
+				}
+			}
+			raw, _ := common.Marshal(map[string]any{"success": true, "data": map[string]any{"items": items, "total": len(items)}})
+			_, _ = w.Write(raw)
+		case r.Method == http.MethodPost && r.URL.Path == "/api/channel/":
+			postCount++
+			var body struct {
+				Channel struct {
+					Name  string `json:"name"`
+					Group string `json:"group"`
+				} `json:"channel"`
+			}
+			_ = common.DecodeJson(r.Body, &body)
+			nextRemoteID++
+			id := nextRemoteID
+			remotes[id] = &remoteChannel{ID: id, Name: body.Channel.Name, Group: body.Channel.Group, Status: 1, UsedQuota: 0}
+			raw, _ := common.Marshal(map[string]any{"success": true, "data": map[string]any{"id": id}})
+			_, _ = w.Write(raw)
+		case r.Method == http.MethodPut && r.URL.Path == "/api/channel/":
+			putCount++
+			var body struct {
+				ID    int    `json:"id"`
+				Group string `json:"group"`
+			}
+			_ = common.DecodeJson(r.Body, &body)
+			if rc, ok := remotes[body.ID]; ok {
+				rc.Group = body.Group
+			}
+			raw, _ := common.Marshal(map[string]any{"success": true, "message": ""})
+			_, _ = w.Write(raw)
+		case r.Method == http.MethodGet && len(r.URL.Path) > len("/api/channel/"):
+			var id int
+			_, _ = fmt.Sscanf(r.URL.Path, "/api/channel/%d", &id)
+			rc, ok := remotes[id]
+			if !ok {
+				raw, _ := common.Marshal(map[string]any{"success": false, "message": "not found"})
+				_, _ = w.Write(raw)
+				return
+			}
+			raw, _ := common.Marshal(map[string]any{
+				"success": true,
+				"data": map[string]any{
+					"id":         rc.ID,
+					"name":       rc.Name,
+					"group":      rc.Group,
+					"status":     rc.Status,
+					"used_quota": rc.UsedQuota,
+					"other_info": rc.OtherInfo,
+				},
+			})
+			_, _ = w.Write(raw)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+
+	require.NoError(t, model.DB.Create(&model.User{Id: 2, Username: "alice", Password: "p", AffCode: "a", Remark: "al"}).Error)
+	ch := &model.Channel{Id: 1, CreatorId: 2, Type: 1, Name: "test-ch", Key: "sk-1", Models: "gpt-4o", Status: 1, Group: "default"}
+	require.NoError(t, model.DB.Create(ch).Error)
+
+	cfg := model.DefaultDispatchConfig()
+	cfg.Enabled = true
+	cfg.Downstreams = []model.DispatchDownstreamConfig{
+		{Name: "ds", BaseURL: "http://mock-ds.local", AuthMode: "token", Token: "tok", UserID: "1", SendUserHeader: true, Enabled: true, StatisticsMode: "data"},
+	}
+	cfg.RoutePrefixes = map[string]string{"ds": "ds"}
+	savedCfg, err := model.SaveDispatchConfig(cfg, false)
+	require.NoError(t, err)
+
+	runner := NewRunner()
+	defer runner.closeClients()
+	mockClient := &DownstreamClient{
+		baseURL:        "http://mock-ds.local",
+		authMode:       "token",
+		token:          "tok",
+		userID:         "1",
+		sendUserHeader: true,
+		httpClient: &http.Client{
+			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				rec := httptest.NewRecorder()
+				handler.ServeHTTP(rec, req)
+				resp := rec.Result()
+				if resp.Body == nil {
+					resp.Body = io.NopCloser(bytes.NewReader(nil))
+				}
+				return resp, nil
+			}),
+		},
+	}
+	runner.clients["ds"] = mockClient
+	runner.usageClient["ds"] = mockClient
+	require.NoError(t, runner.ensureInitialized())
+
+	// 1. Default group stays waiting, no remote creation.
+	ctx := context.Background()
+	require.NoError(t, runner.Tick(ctx, savedCfg))
+	assert.Equal(t, 0, postCount)
+
+	// 2. Manual group edit triggers creation with unique mang-<remark>-<hex> identity.
+	require.NoError(t, model.DB.Model(&model.Channel{}).Where("id = ?", 1).Update("group", "ds-gpt").Error)
+	require.NoError(t, runner.Tick(ctx, savedCfg))
+	assert.Equal(t, 1, postCount)
+	mapping, err := model.GetDispatchMapping(1, "ds", "gpt")
+	require.NoError(t, err)
+	require.NotNil(t, mapping)
+	assert.Equal(t, "ok", mapping.Status, "last_error=%s", ptrStringValue(mapping.LastError))
+	require.NotNil(t, mapping.RemoteChannelId)
+	firstRemoteID := *mapping.RemoteChannelId
+
+	// 3. In-place group rename on same downstream uses PUT, not POST.
+	require.NoError(t, model.DB.Model(&model.Channel{}).Where("id = ?", 1).Update("group", "ds-gpt2").Error)
+	require.NoError(t, runner.Tick(ctx, savedCfg))
+	assert.Equal(t, 1, postCount)
+	assert.Equal(t, 1, putCount)
+	renamed, err := model.GetDispatchMapping(1, "ds", "gpt2")
+	require.NoError(t, err)
+	require.NotNil(t, renamed)
+	require.NotNil(t, renamed.RemoteChannelId)
+	assert.Equal(t, firstRemoteID, *renamed.RemoteChannelId)
+
+	// 4. Usage sync writes back used_quota and does NOT auto-disable master while remote is manually disabled (status=2).
+	mu.Lock()
+	remotes[firstRemoteID].UsedQuota = 250000
+	remotes[firstRemoteID].Status = 2
+	remotes[firstRemoteID].OtherInfo = `{"status_reason":"manual stop","status_time":1700000000}`
+	mu.Unlock()
+	_, err = runner.UsageSync(ctx, savedCfg, false, nil)
+	require.NoError(t, err)
+	var updatedCh model.Channel
+	require.NoError(t, model.DB.First(&updatedCh, 1).Error)
+	assert.Equal(t, int64(250000), updatedCh.UsedQuota)
+	assert.Equal(t, common.ChannelStatusEnabled, updatedCh.Status, "manual disable on downstream must not auto-disable master")
+
+	// 5. Transitioning remote to explicit auto-disable (status=3) auto-disables master (1 -> 3).
+	mu.Lock()
+	remotes[firstRemoteID].Status = 3
+	remotes[firstRemoteID].UsedQuota = 300000
+	mu.Unlock()
+	_, err = runner.UsageSync(ctx, savedCfg, true, nil)
+	require.NoError(t, err)
+	require.NoError(t, model.DB.First(&updatedCh, 1).Error)
+	assert.Equal(t, int64(300000), updatedCh.UsedQuota)
+	assert.Equal(t, common.ChannelStatusAutoDisabled, updatedCh.Status)
+
+	// 6. Repush archives old remote, re-enables master, creates second remote channel.
+	require.NoError(t, runner.SyncDispatchInfo(savedCfg))
+	require.NoError(t, model.CreateDispatchRequest(1, "ds", "gpt2", 1))
+	require.NoError(t, runner.Tick(ctx, savedCfg))
+	assert.Equal(t, 2, postCount)
+	require.NoError(t, model.DB.First(&updatedCh, 1).Error)
+	assert.Equal(t, common.ChannelStatusEnabled, updatedCh.Status)
+	histIDs, err := model.DispatchHistoryRemoteIDs(1, "ds", "gpt2")
+	require.NoError(t, err)
+	assert.Equal(t, []int{firstRemoteID}, histIDs)
+
+	// 7. Manual binding adopts an existing remote ID on a new channel without creating one.
+	ch2 := &model.Channel{Id: 2, CreatorId: 2, Type: 1, Name: "bind-ch", Key: "sk-2", Models: "gpt-4o", Status: 1, Group: "default"}
+	require.NoError(t, model.DB.Create(ch2).Error)
+	mu.Lock()
+	remotes[999] = &remoteChannel{ID: 999, Name: "existing-999", Group: "gpt", Status: 1, UsedQuota: 12345}
+	mu.Unlock()
+	_, err = model.RequestDispatchBinding(2, "ds-gpt", 999, 1)
+	require.NoError(t, err)
+	require.NoError(t, runner.Tick(ctx, savedCfg))
+	assert.Equal(t, 2, postCount)
+	bound, err := model.GetDispatchMapping(2, "ds", "gpt")
+	require.NoError(t, err)
+	require.NotNil(t, bound)
+	require.NotNil(t, bound.RemoteChannelId)
+	assert.Equal(t, 999, *bound.RemoteChannelId)
+	assert.Equal(t, "ok", bound.Status)
+}
+
+func TestLegacyImportersYAMLAndSQLite(t *testing.T) {
+	setupDispatcherTestDB(t)
+
+	// 1. YAML import with ${ENV} expansion in CLI mode vs rejection in HTTP mode.
+	t.Setenv("TEST_DS_TOKEN", "expanded-secret")
+	yamlContent := []byte(`
+master:
+  poll_interval_seconds: 7
+downstreams:
+  "23000":
+    base_url: http://10.0.0.1:23000/
+    auth:
+      mode: token
+      token: ${TEST_DS_TOKEN}
+    user_id: 129
+    enabled: true
+routing:
+  mode: prefix
+  separator: "-"
+  prefixes:
+    "23000": "23000"
+transform:
+  name_prefix: "mang-"
+`)
+	_, err := ParseLegacyConfigYAML(yamlContent, false)
+	require.Error(t, err, "HTTP import must reject unresolved ${ENV} placeholders")
+
+	parsedCfg, err := ParseLegacyConfigYAML(yamlContent, true)
+	require.NoError(t, err)
+	assert.Equal(t, 7, parsedCfg.PollIntervalSeconds)
+	require.Len(t, parsedCfg.Downstreams, 1)
+	assert.Equal(t, "expanded-secret", parsedCfg.Downstreams[0].Token)
+	assert.Equal(t, "http://10.0.0.1:23000", parsedCfg.Downstreams[0].BaseURL)
+
+	// 2. Legacy dispatch-state.sqlite3 import (including s101 -> 23000 & Inf -> exhausted).
+	legacyPath := filepath.Join(t.TempDir(), "dispatch-state.sqlite3")
+	legacyDB, err := sql.Open("sqlite", legacyPath)
+	require.NoError(t, err)
+	_, err = legacyDB.Exec(`
+		CREATE TABLE dispatch_identity (id INTEGER PRIMARY KEY AUTOINCREMENT, channel_id INTEGER, sequence INTEGER, name TEXT UNIQUE, attempted INTEGER, proxy_pool_id TEXT, proxy_url TEXT);
+		CREATE TABLE dispatch (channel_id INTEGER, downstream TEXT, downstream_group TEXT, status TEXT, remote_channel_id INTEGER, used_quota INTEGER, ban_reason TEXT, ban_time INTEGER, identity_id INTEGER, attempts INTEGER, next_attempt_at REAL, last_error TEXT, created_at REAL, updated_at REAL, PRIMARY KEY(channel_id, downstream, downstream_group));
+		CREATE TABLE dispatch_history (id INTEGER PRIMARY KEY AUTOINCREMENT, channel_id INTEGER, downstream TEXT, downstream_group TEXT, status TEXT, remote_channel_id INTEGER, used_quota INTEGER, ban_reason TEXT, ban_time INTEGER, retired_at REAL);
+		CREATE TABLE dispatch_remote_names (downstream TEXT, remote_channel_id INTEGER, name TEXT, PRIMARY KEY(downstream, remote_channel_id));
+		CREATE TABLE channel_group (channel_id INTEGER PRIMARY KEY, group_seen TEXT, group_before_dead TEXT, updated_at REAL);
+		CREATE TABLE usage_settlement (downstream TEXT, remote_channel_id INTEGER, due_at REAL, completed_at REAL, PRIMARY KEY(downstream, remote_channel_id));
+		CREATE TABLE downstream_health (downstream TEXT, remote_channel_id INTEGER, status INTEGER, checked_at REAL, PRIMARY KEY(downstream, remote_channel_id));
+		CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
+
+		INSERT INTO dispatch_identity(id, channel_id, sequence, name, attempted, proxy_pool_id, proxy_url) VALUES (5, 42, 1, 'mang-legacy-hex', 1, 'p1', 'socks5://1.2.3.4:1080');
+		INSERT INTO dispatch VALUES (42, 's101', 'gpt', 'failed', NULL, 1000, NULL, NULL, 5, 8, 9e999, '[exhausted] fail', 1700000000, 1700000010);
+		INSERT INTO dispatch_history(channel_id, downstream, downstream_group, status, remote_channel_id, used_quota, retired_at) VALUES (42, 's101', 'gpt', 'dead', 88, 5000, 1700000005);
+		INSERT INTO dispatch_remote_names VALUES ('s101', 88, 'mang-old');
+		INSERT INTO channel_group VALUES (42, '23000-gpt', NULL, 1700000010);
+		INSERT INTO usage_settlement VALUES ('s101', 88, 1700001800, 1700002000);
+		INSERT INTO downstream_health VALUES ('s101', 88, 3, 1700001900.5);
+		INSERT INTO meta VALUES ('manual_dispatch_v1', '1');
+	`)
+	require.NoError(t, err)
+	require.NoError(t, legacyDB.Close())
+
+	report1, err := ImportLegacyStateSQLite(legacyPath)
+	require.NoError(t, err)
+	assert.Equal(t, 1, report1.Identities)
+	assert.Equal(t, 1, report1.Mappings)
+	assert.Equal(t, 1, report1.Histories)
+
+	// Re-importing is idempotent.
+	report2, err := ImportLegacyStateSQLite(legacyPath)
+	require.NoError(t, err)
+	assert.Equal(t, 0, report2.Identities)
+	assert.Equal(t, 0, report2.Histories)
+
+	imported, err := model.GetDispatchMapping(42, "23000", "gpt")
+	require.NoError(t, err)
+	require.NotNil(t, imported)
+	assert.True(t, imported.Exhausted)
+	require.NotNil(t, imported.IdentityId)
+
+	// 3. ChannelTotals aggregation and DB snapshot storage.
+	now := time.Now().Unix()
+	totals, err := AggregateChannelTotals(
+		[]ChannelUsageInputRow{{ID: 42, Type: 1, UsedQuota: 6000, CreatorID: 2, Username: "alice"}},
+		[]ChannelTotalsUser{{ID: 2, Username: "alice"}},
+		nil,
+		now,
+		map[int]map[string]int64{42: {"23000": 5000}},
+	)
+	require.NoError(t, err)
+	assert.Equal(t, "awaiting_baseline", totals.RecentError)
+	require.Len(t, totals.Rows, 1)
+	assert.Equal(t, int64(6000), totals.Rows[0].Quota)
+}

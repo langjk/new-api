@@ -1,0 +1,1050 @@
+package dispatcher
+
+import (
+	"bytes"
+	"context"
+	"crypto/tls"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"net"
+	"net/http"
+	"net/url"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/model"
+	"golang.org/x/net/proxy"
+)
+
+type CreateResult struct {
+	OK        bool
+	RemoteID  *int
+	Message   string
+	Retryable bool
+	Uncertain bool
+}
+
+type ChannelStats struct {
+	UsedQuota         *int64
+	Status            *int
+	BanReason         *string
+	BanTime           *int64
+	UsageFinal        bool
+	UsageSnapshotMs   *int64
+	ActivationPending bool
+	Name              string
+	Group             string
+	FetchedAtMs       int64
+}
+
+type AzureProbeResult struct {
+	Status  *int
+	Region  string
+	TPM     *int64
+	RPM     *int64
+	Tier    *int
+	Offer   string
+	Version string
+	Error   string
+}
+
+type DownstreamHourlyRow struct {
+	CreatedAt int64  `json:"created_at"`
+	ModelName string `json:"model_name"`
+	Quota     int64  `json:"quota"`
+	TokenUsed int64  `json:"token_used"`
+	Count     int64  `json:"count"`
+}
+
+type DownstreamClient struct {
+	baseURL        string
+	authMode       string
+	token          string
+	userID         string
+	sendUserHeader bool
+	gatewaySummary bool
+	supplierQuota  bool
+	httpClient     *http.Client
+
+	usageMu          sync.Mutex
+	usageNextRequest time.Time
+	lastUsageWarning string
+}
+
+func buildHTTPClient(proxyRaw string, timeout time.Duration, allowRedirect bool) (*http.Client, error) {
+	transport := &http.Transport{
+		DialContext:           (&net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+		TLSHandshakeTimeout:   15 * time.Second,
+		ResponseHeaderTimeout: timeout,
+		MaxIdleConns:          16,
+		IdleConnTimeout:       60 * time.Second,
+	}
+	if strings.TrimSpace(proxyRaw) != "" {
+		parsed, err := url.Parse(strings.TrimSpace(proxyRaw))
+		if err != nil {
+			return nil, newDispatchError("代理 URL 无效")
+		}
+		switch parsed.Scheme {
+		case "http", "https":
+			transport.Proxy = http.ProxyURL(parsed)
+		case "socks5", "socks5h":
+			var auth *proxy.Auth
+			if parsed.User != nil {
+				pwd, _ := parsed.User.Password()
+				auth = &proxy.Auth{User: parsed.User.Username(), Password: pwd}
+			}
+			dialer, err := proxy.SOCKS5("tcp", parsed.Host, auth, &net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second})
+			if err != nil {
+				return nil, newDispatchError("代理初始化失败")
+			}
+			if ctxDialer, ok := dialer.(proxy.ContextDialer); ok {
+				transport.DialContext = ctxDialer.DialContext
+			} else {
+				transport.DialContext = func(_ context.Context, network, addr string) (net.Conn, error) {
+					return dialer.Dial(network, addr)
+				}
+			}
+		default:
+			return nil, newDispatchError("不支持的代理协议")
+		}
+	}
+	client := &http.Client{
+		Transport: transport,
+		Timeout:   timeout,
+	}
+	if !allowRedirect {
+		client.CheckRedirect = func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		}
+	}
+	return client, nil
+}
+
+func NewDownstreamClient(ds model.DispatchDownstreamConfig) (*DownstreamClient, error) {
+	if ds.AuthMode != "token" && ds.AuthMode != "bearer" && ds.AuthMode != "cookie" {
+		return nil, newDispatchError("未知鉴权模式：" + ds.AuthMode)
+	}
+	httpClient, err := buildHTTPClient(ds.Proxy, 60*time.Second, false)
+	if err != nil {
+		return nil, err
+	}
+	isMan := ds.Name == "man"
+	return &DownstreamClient{
+		baseURL:        strings.TrimRight(ds.BaseURL, "/"),
+		authMode:       ds.AuthMode,
+		token:          ds.Token,
+		userID:         ds.UserID,
+		sendUserHeader: ds.SendUserHeader,
+		gatewaySummary: isMan,
+		supplierQuota:  isMan,
+		httpClient:     httpClient,
+	}, nil
+}
+
+func (c *DownstreamClient) Close() {
+	if c != nil && c.httpClient != nil {
+		c.httpClient.CloseIdleConnections()
+	}
+}
+
+func (c *DownstreamClient) applyHeaders(req *http.Request) {
+	switch c.authMode {
+	case "token", "bearer":
+		req.Header.Set("Authorization", "Bearer "+c.token)
+	case "cookie":
+		req.Header.Set("Cookie", "session="+c.token)
+	}
+	if c.userID != "" && c.sendUserHeader {
+		req.Header.Set("New-API-User", c.userID)
+	}
+	req.Header.Set("Content-Type", "application/json")
+}
+
+func SafeFailure(err error) string {
+	if err == nil {
+		return ""
+	}
+	var de *DispatchError
+	if errors.As(err, &de) {
+		return de.Message
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "请求超时"
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return "请求超时"
+	}
+	var tlsErr tls.RecordHeaderError
+	if errors.As(err, &tlsErr) {
+		return "TLS 握手或证书验证失败"
+	}
+	msg := err.Error()
+	if strings.Contains(msg, "legacy attempt has no unique identity; manual reconciliation required") {
+		return "旧派发记录缺少唯一名称，需要人工核对"
+	}
+	if strings.Contains(strings.ToLower(msg), "x509:") || strings.Contains(strings.ToLower(msg), "tls:") {
+		return "TLS 握手或证书验证失败"
+	}
+	if strings.Contains(strings.ToLower(msg), "proxy") || strings.Contains(strings.ToLower(msg), "socks") {
+		return "代理连接失败"
+	}
+	var opErr *net.OpError
+	if errors.As(err, &opErr) {
+		return "网络连接失败"
+	}
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		return "HTTP 请求异常"
+	}
+	return "内部异常"
+}
+
+func httpStatusHint(code int) string {
+	switch code {
+	case 401:
+		return "认证失败"
+	case 403:
+		return "权限不足"
+	case 407:
+		return "代理认证失败"
+	case 429:
+		return "请求被限流"
+	case 502:
+		return "网关错误"
+	case 503:
+		return "服务不可用"
+	case 504:
+		return "网关超时"
+	default:
+		return "请求失败"
+	}
+}
+
+func (c *DownstreamClient) doRequest(ctx context.Context, method string, fullURL string, body []byte, timeout time.Duration) (*http.Response, []byte, error) {
+	reqCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	var bodyReader io.Reader
+	if body != nil {
+		bodyReader = bytes.NewReader(body)
+	}
+	req, err := http.NewRequestWithContext(reqCtx, method, fullURL, bodyReader)
+	if err != nil {
+		return nil, nil, err
+	}
+	c.applyHeaders(req)
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	if err != nil {
+		return resp, nil, err
+	}
+	return resp, data, nil
+}
+
+func (c *DownstreamClient) usageGet(ctx context.Context, fullURL string, timeout time.Duration) (*http.Response, []byte, error) {
+	if c.supplierQuota {
+		c.usageMu.Lock()
+		wait := time.Until(c.usageNextRequest)
+		c.usageMu.Unlock()
+		if wait > 0 {
+			timer := time.NewTimer(wait)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return nil, nil, ctx.Err()
+			case <-timer.C:
+			}
+		}
+	}
+	resp, data, err := c.doRequest(ctx, http.MethodGet, fullURL, nil, timeout)
+	if c.supplierQuota {
+		delay := 600 * time.Millisecond
+		if resp != nil && resp.StatusCode == http.StatusTooManyRequests {
+			delay = 180 * time.Second
+			if retryHeader := strings.TrimSpace(resp.Header.Get("Retry-After")); retryHeader != "" {
+				if sec, parseErr := strconv.Atoi(retryHeader); parseErr == nil {
+					delay = time.Duration(max(180, min(900, sec))) * time.Second
+				}
+			}
+		}
+		c.usageMu.Lock()
+		c.usageNextRequest = time.Now().Add(delay)
+		c.usageMu.Unlock()
+	}
+	return resp, data, err
+}
+
+func parseJSONInt(v any) (int, bool) {
+	switch val := v.(type) {
+	case float64:
+		if math.Trunc(val) == val && val >= math.MinInt32 && val <= math.MaxInt32 {
+			return int(val), true
+		}
+	case int:
+		return val, true
+	case int64:
+		if val >= math.MinInt32 && val <= math.MaxInt32 {
+			return int(val), true
+		}
+	}
+	return 0, false
+}
+
+func parseJSONInt64(v any) (int64, bool) {
+	switch val := v.(type) {
+	case float64:
+		if math.Trunc(val) == val && val >= -9007199254740991 && val <= 9007199254740991 {
+			return int64(val), true
+		}
+	case int:
+		return int64(val), true
+	case int64:
+		return val, true
+	}
+	return 0, false
+}
+
+func parseSupplierUsage(data map[string]any) (*int64, bool, *int64) {
+	quotaObj, ok := data["channel_display_quota"].(map[string]any)
+	if !ok {
+		return nil, false, nil
+	}
+	status, _ := quotaObj["status"].(string)
+	if status != "ready" && status != "updating" && status != "partial" {
+		return nil, false, nil
+	}
+	start, okStart := parseJSONInt64(quotaObj["from_ms"])
+	snapshot, okSnap := parseJSONInt64(quotaObj["snapshot_at_ms"])
+	if !okStart || start < 1 || !okSnap || snapshot < start {
+		return nil, false, nil
+	}
+	if start > 1 {
+		created, okCreated := parseJSONInt64(data["created_time"])
+		if !okCreated || created <= 0 || start > created*1000 {
+			return nil, false, nil
+		}
+	}
+	valStr, okVal := quotaObj["confirmed_quota"].(string)
+	if !okVal || valStr == "" || len(valStr) > 19 {
+		return nil, false, &snapshot
+	}
+	for i := range len(valStr) {
+		if valStr[i] < '0' || valStr[i] > '9' {
+			return nil, false, &snapshot
+		}
+	}
+	used, err := strconv.ParseInt(valStr, 10, 64)
+	if err != nil || used < 0 {
+		return nil, false, &snapshot
+	}
+	pending, okPending := parseJSONInt64(quotaObj["pending_count"])
+	final := status == "ready" && okPending && pending == 0
+	return &used, final, &snapshot
+}
+
+func activationPending(data map[string]any) bool {
+	sources := []map[string]any{data}
+	for _, field := range []string{"setting", "channel_info", "security_gateway"} {
+		switch v := data[field].(type) {
+		case string:
+			var parsed map[string]any
+			if common.UnmarshalJsonStr(v, &parsed) == nil && parsed != nil {
+				sources = append(sources, parsed)
+			}
+		case map[string]any:
+			sources = append(sources, v)
+		}
+	}
+	for _, src := range sources {
+		actState, _ := src["activation_state"].(string)
+		if actState == "security_gateway_pending" || actState == "security_gateway_updating" || actState == "security_gateway_reconfiguring" {
+			return true
+		}
+		lc, _ := src["security_gateway_lifecycle_state"].(string)
+		if lc == "" {
+			lc, _ = src["lifecycle_state"].(string)
+		}
+		switch lc {
+		case "pending_acquire", "acquiring", "acquired_pending_finalize", "pending_update", "updating", "pending_reconfigure", "reconfiguring":
+			return true
+		}
+	}
+	return false
+}
+
+func (c *DownstreamClient) FindDispatchChannel(ctx context.Context, name string, group string) (*int, error) {
+	q := url.Values{}
+	q.Set("keyword", name)
+	q.Set("p", "0")
+	q.Set("page_size", "100")
+	resp, data, err := c.doRequest(ctx, http.MethodGet, c.baseURL+"/api/channel/search?"+q.Encode(), nil, 20*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode >= 400 {
+		return nil, newDispatchError(fmt.Sprintf("HTTP %d（%s）", resp.StatusCode, httpStatusHint(resp.StatusCode)))
+	}
+	var body map[string]any
+	if err := common.Unmarshal(data, &body); err != nil || body == nil {
+		return nil, newDispatchError("下游返回的不是有效 JSON")
+	}
+	success, _ := body["success"].(bool)
+	if !success {
+		reason := strings.ToLower(fmt.Sprint(body["message"]))
+		if strings.Contains(reason, "unauthorized") || strings.Contains(reason, "invalid access token") {
+			return nil, newDispatchError("下游拒绝查询：管理令牌无效或无权访问")
+		}
+		return nil, newDispatchError("下游拒绝查询（未返回成功状态）")
+	}
+	var items []any
+	total := -1
+	switch rawData := body["data"].(type) {
+	case map[string]any:
+		items, _ = rawData["items"].([]any)
+		if t, ok := parseJSONInt(rawData["total"]); ok {
+			total = t
+		}
+	case []any:
+		items = rawData
+	}
+	if items == nil {
+		return nil, newDispatchError("下游查询缺少渠道列表")
+	}
+	if len(items) >= 100 || (total >= 0 && total > len(items)) {
+		return nil, newDispatchError("查重结果不完整，无法确认渠道唯一性")
+	}
+	matches := make(map[int]bool)
+	for _, rawItem := range items {
+		item, ok := rawItem.(map[string]any)
+		if !ok {
+			continue
+		}
+		itemName, _ := item["name"].(string)
+		if itemName != name {
+			continue
+		}
+		id, okID := parseJSONInt(item["id"])
+		if !okID || id <= 0 {
+			continue
+		}
+		itemGroup, _ := item["group"].(string)
+		foundGroup := false
+		for part := range strings.SplitSeq(itemGroup, ",") {
+			if strings.TrimSpace(part) == group {
+				foundGroup = true
+				break
+			}
+		}
+		if foundGroup {
+			matches[id] = true
+		}
+	}
+	if len(matches) > 1 {
+		return nil, newDispatchError("同名同组匹配到多个渠道，需要人工核对")
+	}
+	for id := range matches {
+		v := id
+		return &v, nil
+	}
+	return nil, nil
+}
+
+func (c *DownstreamClient) GetGroups(ctx context.Context) ([]string, error) {
+	resp, data, err := c.doRequest(ctx, http.MethodGet, c.baseURL+"/api/group/", nil, 20*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode >= 400 {
+		return nil, newDispatchError(fmt.Sprintf("HTTP %d（%s）", resp.StatusCode, httpStatusHint(resp.StatusCode)))
+	}
+	var body struct {
+		Success bool     `json:"success"`
+		Data    []string `json:"data"`
+	}
+	if err := common.Unmarshal(data, &body); err != nil {
+		return nil, newDispatchError("下游返回的不是有效 JSON")
+	}
+	out := make([]string, 0, len(body.Data))
+	for _, g := range body.Data {
+		if g != "" {
+			out = append(out, g)
+		}
+	}
+	return out, nil
+}
+
+func (c *DownstreamClient) TestConnection(ctx context.Context) (int, int, string) {
+	start := time.Now()
+	groups, err := c.GetGroups(ctx)
+	latencyMs := int(time.Since(start).Milliseconds())
+	if err == nil {
+		return latencyMs, len(groups), ""
+	}
+	// Fallback to /api/channel/?p=0&page_size=1 for supplier tokens where /api/group/ is restricted.
+	resp, data, fallbackErr := c.doRequest(ctx, http.MethodGet, c.baseURL+"/api/channel/?p=0&page_size=1", nil, 15*time.Second)
+	latencyMs = int(time.Since(start).Milliseconds())
+	if fallbackErr != nil {
+		return latencyMs, 0, SafeFailure(fallbackErr)
+	}
+	if resp.StatusCode >= 400 {
+		return latencyMs, 0, fmt.Sprintf("HTTP %d（%s）", resp.StatusCode, httpStatusHint(resp.StatusCode))
+	}
+	var body map[string]any
+	if common.Unmarshal(data, &body) != nil || body["success"] != true {
+		return latencyMs, 0, "下游认证失败或接口返回异常"
+	}
+	return latencyMs, 0, ""
+}
+
+func (c *DownstreamClient) GetChannelStats(ctx context.Context, channelID int) *ChannelStats {
+	startedMs := time.Now().UnixMilli()
+	resp, data, err := c.usageGet(ctx, fmt.Sprintf("%s/api/channel/%d", c.baseURL, channelID), 20*time.Second)
+	if err != nil || resp.StatusCode >= 400 {
+		if c.supplierQuota {
+			var warn string
+			if err != nil {
+				warn = SafeFailure(err)
+			} else {
+				warn = fmt.Sprintf("HTTP %d（%s）", resp.StatusCode, httpStatusHint(resp.StatusCode))
+			}
+			c.usageMu.Lock()
+			changed := warn != c.lastUsageWarning
+			c.lastUsageWarning = warn
+			c.usageMu.Unlock()
+			if changed {
+				common.SysLog(common.LogText("supplier usage read failed: %s", warn))
+			}
+		}
+		return nil
+	}
+	var body map[string]any
+	if err := common.Unmarshal(data, &body); err != nil || body == nil {
+		return nil
+	}
+	if ok, _ := body["success"].(bool); !ok {
+		return nil
+	}
+	chData, ok := body["data"].(map[string]any)
+	if !ok {
+		return nil
+	}
+	gotID, okID := parseJSONInt(chData["id"])
+	if !okID || gotID != channelID {
+		return nil
+	}
+	if c.supplierQuota {
+		c.usageMu.Lock()
+		c.lastUsageWarning = ""
+		c.usageMu.Unlock()
+	}
+
+	usageFinal := true
+	var usedQuota *int64
+	var usageSnapshotMs *int64
+	if c.supplierQuota {
+		usedQuota, usageFinal, usageSnapshotMs = parseSupplierUsage(chData)
+	} else if uq, okUQ := parseJSONInt64(chData["used_quota"]); okUQ {
+		usedQuota = &uq
+	}
+
+	var status *int
+	if st, okSt := parseJSONInt(chData["status"]); okSt {
+		status = &st
+	}
+
+	var baseReason *string
+	var banTime *int64
+	if oiStr, okOI := chData["other_info"].(string); okOI && strings.TrimSpace(oiStr) != "" {
+		var oi map[string]any
+		if common.UnmarshalJsonStr(oiStr, &oi) == nil && oi != nil {
+			if r, okR := oi["status_reason"].(string); okR && r != "" {
+				baseReason = &r
+			}
+			if t, okT := parseJSONInt64(oi["status_time"]); okT && t > 0 {
+				banTime = &t
+			}
+		}
+	}
+
+	var reason *string
+	if status != nil && (*status == 2 || *status == 3) {
+		kind := "手动禁用"
+		if *status == 3 {
+			kind = "自动禁用"
+		}
+		r := "[" + kind + "]"
+		if baseReason != nil && *baseReason != "" {
+			r = "[" + kind + "] " + *baseReason
+		}
+		reason = &r
+	} else {
+		reason = baseReason
+	}
+
+	pending := activationPending(chData)
+	if c.gatewaySummary && status != nil && (*status == 2 || *status == 3) {
+		gwPending, okGW := c.gatewayPending(ctx, channelID)
+		if !okGW {
+			status = nil
+			reason = nil
+			banTime = nil
+		} else {
+			pending = pending || gwPending
+		}
+	}
+	if pending || (status != nil && *status == 1) {
+		reason = nil
+		banTime = nil
+	}
+	name, _ := chData["name"].(string)
+	group, _ := chData["group"].(string)
+	return &ChannelStats{
+		UsedQuota:         usedQuota,
+		Status:            status,
+		BanReason:         reason,
+		BanTime:           banTime,
+		UsageFinal:        usageFinal,
+		UsageSnapshotMs:   usageSnapshotMs,
+		ActivationPending: pending,
+		Name:              name,
+		Group:             group,
+		FetchedAtMs:       startedMs,
+	}
+}
+
+func (c *DownstreamClient) gatewayPending(ctx context.Context, channelID int) (bool, bool) {
+	q := url.Values{}
+	q.Set("channel_ids", strconv.Itoa(channelID))
+	resp, data, err := c.usageGet(ctx, c.baseURL+"/api/channel/security_gateway/summary?"+q.Encode(), 20*time.Second)
+	if err != nil || resp.StatusCode >= 400 {
+		return false, false
+	}
+	var body map[string]any
+	if err := common.Unmarshal(data, &body); err != nil || body == nil || body["success"] != true {
+		return false, false
+	}
+	dataObj, ok := body["data"].(map[string]any)
+	if !ok {
+		return false, false
+	}
+	items, ok := dataObj["items"].([]any)
+	if !ok {
+		return false, false
+	}
+	if len(items) == 0 {
+		return false, true
+	}
+	if len(items) != 1 {
+		return false, false
+	}
+	item, ok := items[0].(map[string]any)
+	if !ok {
+		return false, false
+	}
+	cid, okID := parseJSONInt(item["channel_id"])
+	if !okID || cid != channelID {
+		return false, false
+	}
+	if item["last_status"] == "failed" || item["binding_status"] == "failed" {
+		return false, true
+	}
+	if req, okReq := item["security_gateway_required"].(bool); okReq && !req {
+		return false, true
+	}
+	phase, _ := item["phase"].(string)
+	switch phase {
+	case "creating", "replacing", "health_verifying":
+		return true, true
+	case "ready", "active", "disabled_retained", "absent", "releasing":
+		return false, true
+	default:
+		return false, false
+	}
+}
+
+func (c *DownstreamClient) UpdateChannelGroup(ctx context.Context, channelID int, downstreamGroup string) CreateResult {
+	payload := map[string]any{
+		"id":     channelID,
+		"group":  downstreamGroup,
+		"groups": []string{downstreamGroup},
+	}
+	raw, err := common.Marshal(payload)
+	if err != nil {
+		return CreateResult{OK: false, Message: "序列化改组请求失败", Retryable: false}
+	}
+	resp, data, err := c.doRequest(ctx, http.MethodPut, c.baseURL+"/api/channel/", raw, 30*time.Second)
+	if err != nil {
+		return CreateResult{OK: false, Message: "网络错误：" + SafeFailure(err), Retryable: true}
+	}
+	if resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests {
+		return CreateResult{OK: false, Message: fmt.Sprintf("HTTP %d（%s）", resp.StatusCode, httpStatusHint(resp.StatusCode)), Retryable: true}
+	}
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		return CreateResult{OK: false, Message: fmt.Sprintf("意外重定向 HTTP %d", resp.StatusCode), Retryable: false}
+	}
+	var body map[string]any
+	if err := common.Unmarshal(data, &body); err != nil || body == nil {
+		return CreateResult{OK: false, Message: fmt.Sprintf("非 JSON 响应 HTTP %d", resp.StatusCode), Retryable: false}
+	}
+	if ok, _ := body["success"].(bool); ok {
+		rid := channelID
+		msg, _ := body["message"].(string)
+		return CreateResult{OK: true, RemoteID: &rid, Message: msg}
+	}
+	msg, _ := body["message"].(string)
+	retryable := resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden
+	return CreateResult{OK: false, Message: "下游拒绝：" + truncateString(msg, 300), Retryable: retryable}
+}
+
+func (c *DownstreamClient) CreateChannel(ctx context.Context, payload map[string]any, gatewayFallback bool) CreateResult {
+	raw, err := common.Marshal(payload)
+	if err != nil {
+		return CreateResult{OK: false, Message: "序列化创建请求失败", Retryable: false, Uncertain: false}
+	}
+	resp, data, err := c.doRequest(ctx, http.MethodPost, c.baseURL+"/api/channel/", raw, 60*time.Second)
+	if err != nil {
+		return CreateResult{OK: false, Message: SafeFailure(err), Retryable: true, Uncertain: true}
+	}
+	if resp.StatusCode >= 500 {
+		return CreateResult{OK: false, Message: fmt.Sprintf("creation HTTP %d; outcome unknown", resp.StatusCode), Retryable: true, Uncertain: true}
+	}
+	switch resp.StatusCode {
+	case 301, 302, 307, 308, 401, 403, 429:
+		retryable := resp.StatusCode == 401 || resp.StatusCode == 403 || resp.StatusCode == 429
+		return CreateResult{OK: false, Message: fmt.Sprintf("creation rejected: HTTP %d", resp.StatusCode), Retryable: retryable, Uncertain: false}
+	}
+	var body map[string]any
+	if err := common.Unmarshal(data, &body); err != nil || body == nil {
+		return CreateResult{OK: false, Message: fmt.Sprintf("invalid creation response: HTTP %d", resp.StatusCode), Retryable: false, Uncertain: true}
+	}
+	successVal, hasSuccess := body["success"]
+	if !hasSuccess {
+		return CreateResult{OK: false, Message: "creation response has no success flag", Retryable: false, Uncertain: true}
+	}
+	successBool, isBool := successVal.(bool)
+	if !isBool {
+		return CreateResult{OK: false, Message: "creation response has no success flag", Retryable: false, Uncertain: true}
+	}
+	if successBool {
+		rid := extractRemoteID(body["data"])
+		if rid == nil {
+			rid = extractRemoteID(body)
+		}
+		return CreateResult{OK: true, RemoteID: rid, Retryable: false, Uncertain: false}
+	}
+
+	message, _ := body["message"].(string)
+	if message == "" {
+		message = "unspecified rejection"
+	}
+	channelObj, _ := payload["channel"].(map[string]any)
+	if gatewayFallback && channelObj != nil && channelObj["mode"] == "security_gateway" && strings.Contains(message, "安全网关已关闭") {
+		var setting map[string]any
+		settingStr, _ := channelObj["setting"].(string)
+		if common.UnmarshalJsonStr(settingStr, &setting) == nil && setting != nil {
+			if proxyStr, ok := setting["security_gateway_custom_proxy_address"].(string); ok && proxyStr != "" {
+				ordinary := make(map[string]any, len(channelObj))
+				for k, v := range channelObj {
+					ordinary[k] = v
+				}
+				cleanedSetting := make(map[string]any, len(setting)+2)
+				for k, v := range setting {
+					if !strings.HasPrefix(k, "security_gateway_") {
+						cleanedSetting[k] = v
+					}
+				}
+				cleanedSetting["proxy"] = proxyStr
+				cleanedSetting["mode"] = "managed_socks5"
+				if encoded, err := common.Marshal(cleanedSetting); err == nil {
+					ordinary["setting"] = string(encoded)
+					ordinary["mode"] = "managed_socks5"
+					delete(ordinary, "security_gateway_timeline")
+					fallbackPayload := make(map[string]any, len(payload))
+					for k, v := range payload {
+						fallbackPayload[k] = v
+					}
+					fallbackPayload["channel"] = ordinary
+					return c.CreateChannel(ctx, fallbackPayload, false)
+				}
+			}
+		}
+	}
+
+	message = redactCreationError(message, payload)
+	lowerMsg := strings.ToLower(message)
+	retryable := strings.Contains(lowerMsg, "unauthorized") ||
+		strings.Contains(lowerMsg, "invalid access token") ||
+		strings.Contains(lowerMsg, "rate limit") ||
+		strings.Contains(lowerMsg, "too many") ||
+		strings.Contains(message, "频繁") ||
+		strings.Contains(message, "限流")
+	return CreateResult{
+		OK:        false,
+		Message:   "downstream rejected creation: " + message,
+		Retryable: retryable,
+		Uncertain: false,
+	}
+}
+
+func redactCreationError(message string, payload map[string]any) string {
+	channelObj, _ := payload["channel"].(map[string]any)
+	if channelObj != nil {
+		for _, field := range []string{"key", "openai_organization", "base_url", "setting", "settings"} {
+			if val, ok := channelObj[field].(string); ok && val != "" {
+				message = strings.ReplaceAll(message, val, "[redacted]")
+				if field == "key" {
+					for line := range strings.SplitSeq(val, "\n") {
+						line = strings.TrimSpace(line)
+						if line != "" {
+							message = strings.ReplaceAll(message, line, "[redacted]")
+						}
+					}
+				}
+			}
+		}
+		var proxyValues []string
+		if settingStr, ok := channelObj["setting"].(string); ok && settingStr != "" {
+			var setting map[string]any
+			if common.UnmarshalJsonStr(settingStr, &setting) == nil && setting != nil {
+				if p, ok := setting["proxy"].(string); ok && p != "" {
+					proxyValues = append(proxyValues, p)
+				}
+				if p, ok := setting["security_gateway_custom_proxy_address"].(string); ok && p != "" {
+					proxyValues = append(proxyValues, p)
+				}
+			}
+		}
+		if gw, ok := payload["security_gateway"].(map[string]any); ok && gw != nil {
+			if p, ok := gw["proxy_address"].(string); ok && p != "" {
+				proxyValues = append(proxyValues, p)
+			}
+		}
+		for _, proxyRaw := range proxyValues {
+			secrets := make(map[string]bool)
+			secrets[proxyRaw] = true
+			secrets[strings.ReplaceAll(proxyRaw, "/", `\/`)] = true
+			if unescaped, err := url.QueryUnescape(proxyRaw); err == nil && unescaped != "" {
+				secrets[unescaped] = true
+			}
+			if parsed, err := url.Parse(proxyRaw); err == nil {
+				if parsed.Host != "" {
+					secrets[parsed.Host] = true
+				}
+				if parsed.User != nil {
+					if u := parsed.User.Username(); u != "" {
+						secrets[u] = true
+					}
+					if p, ok := parsed.User.Password(); ok && p != "" {
+						secrets[p] = true
+					}
+					secrets[parsed.User.String()+"@"+parsed.Host] = true
+				}
+			}
+			ordered := make([]string, 0, len(secrets))
+			for s := range secrets {
+				if s != "" {
+					ordered = append(ordered, s)
+				}
+			}
+			slices.SortFunc(ordered, func(a, b string) int { return len(b) - len(a) })
+			for _, s := range ordered {
+				message = strings.ReplaceAll(message, s, "[redacted]")
+			}
+		}
+	}
+	message = strings.ReplaceAll(message, "\n", " ")
+	message = strings.ReplaceAll(message, "\r", " ")
+	return truncateString(message, 500)
+}
+
+func extractRemoteID(data any) *int {
+	switch v := data.(type) {
+	case map[string]any:
+		for _, key := range []string{"channel_id", "id"} {
+			if id, ok := parseJSONInt(v[key]); ok && id > 0 {
+				return &id
+			}
+		}
+		if ids, ok := v["ids"].([]any); ok && len(ids) == 1 {
+			if id, okID := parseJSONInt(ids[0]); okID && id > 0 {
+				return &id
+			}
+		}
+		return extractRemoteID(v["items"])
+	case []any:
+		if len(v) == 1 {
+			return extractRemoteID(v[0])
+		}
+	}
+	return nil
+}
+
+func (c *DownstreamClient) GetHourlyData(ctx context.Context, start int64, end int64) ([]DownstreamHourlyRow, error) {
+	q := url.Values{}
+	q.Set("start_timestamp", strconv.FormatInt(start, 10))
+	q.Set("end_timestamp", strconv.FormatInt(end-1, 10))
+	q.Set("default_time", "hour")
+	resp, data, err := c.doRequest(ctx, http.MethodGet, c.baseURL+"/api/data/?"+q.Encode(), nil, 30*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode >= 400 {
+		return nil, newDispatchError("statistics unavailable")
+	}
+	var body struct {
+		Success bool                  `json:"success"`
+		Data    []DownstreamHourlyRow `json:"data"`
+	}
+	if err := common.Unmarshal(data, &body); err != nil || !body.Success {
+		return nil, newDispatchError("statistics unavailable")
+	}
+	return body.Data, nil
+}
+
+func (c *DownstreamClient) GetLogStatQuota(ctx context.Context, start int64, end int64) (int64, error) {
+	q := url.Values{}
+	q.Set("type", "2")
+	q.Set("start_timestamp", strconv.FormatInt(start, 10))
+	q.Set("end_timestamp", strconv.FormatInt(end-1, 10))
+	resp, data, err := c.doRequest(ctx, http.MethodGet, c.baseURL+"/api/log/stat?"+q.Encode(), nil, 30*time.Second)
+	if err != nil {
+		return 0, err
+	}
+	if resp.StatusCode >= 400 {
+		return 0, newDispatchError("statistics unavailable")
+	}
+	var body map[string]any
+	if err := common.Unmarshal(data, &body); err != nil || body == nil || body["success"] != true {
+		return 0, newDispatchError("statistics unavailable")
+	}
+	dataObj, ok := body["data"].(map[string]any)
+	if !ok {
+		return 0, newDispatchError("statistics unavailable")
+	}
+	quotaVal, okQ := parseJSONInt64(dataObj["quota"])
+	if !okQ {
+		return 0, newDispatchError("statistics unavailable")
+	}
+	return quotaVal, nil
+}
+
+// ProbeAzure sends a minimal probe request to an Azure OpenAI deployment to capture
+// region, offer type, TPM/RPM limits, and classify GlobalStandard Tier using table.
+func ProbeAzure(ctx context.Context, baseURL string, key string, modelName string, apiVersion string, table model.AzureTierTable, timeout time.Duration) AzureProbeResult {
+	var out AzureProbeResult
+	lowerModel := strings.ToLower(modelName)
+	useResponses := strings.HasPrefix(lowerModel, "gpt-6.1-sol") || strings.HasPrefix(lowerModel, "gpt-6-sol") || strings.Contains(lowerModel, "codex")
+	targetURL := fmt.Sprintf("%s/openai/deployments/%s/chat/completions?api-version=%s", strings.TrimRight(baseURL, "/"), url.PathEscape(modelName), url.QueryEscape(apiVersion))
+	if useResponses {
+		targetURL = strings.TrimRight(baseURL, "/") + "/openai/v1/responses"
+	}
+	client, err := buildHTTPClient("", timeout, true)
+	if err != nil {
+		out.Error = SafeFailure(err)
+		return out
+	}
+	defer client.CloseIdleConnections()
+
+	fire := func(tokenParam string) (*http.Response, []byte, error) {
+		var payload map[string]any
+		if useResponses {
+			payload = map[string]any{
+				"model":             modelName,
+				"input":             []map[string]any{{"role": "user", "content": "hi"}},
+				"max_output_tokens": 64,
+			}
+		} else {
+			payload = map[string]any{
+				"messages": []map[string]any{{"role": "user", "content": "hi"}},
+				tokenParam: 64,
+			}
+		}
+		raw, err := common.Marshal(payload)
+		if err != nil {
+			return nil, nil, err
+		}
+		reqCtx, cancel := context.WithTimeout(ctx, timeout)
+		defer cancel()
+		req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, targetURL, bytes.NewReader(raw))
+		if err != nil {
+			return nil, nil, err
+		}
+		req.Header.Set("api-key", key)
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := client.Do(req)
+		if err != nil {
+			return nil, nil, err
+		}
+		defer resp.Body.Close()
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		return resp, body, nil
+	}
+
+	resp, body, err := fire("max_completion_tokens")
+	if err == nil && !useResponses && resp.StatusCode == http.StatusBadRequest && strings.Contains(string(body), "max_completion_tokens") {
+		resp, body, err = fire("max_tokens")
+	}
+	if err != nil {
+		out.Error = SafeFailure(err)
+		return out
+	}
+	st := resp.StatusCode
+	out.Status = &st
+	out.Region = strings.ToLower(strings.Join(strings.Fields(resp.Header.Get("x-ms-region")), ""))
+	out.Offer = strings.TrimSpace(resp.Header.Get("azureai-fe-offer-type"))
+	if tpm, err := strconv.ParseInt(strings.TrimSpace(resp.Header.Get("x-ratelimit-limit-tokens")), 10, 64); err == nil {
+		out.TPM = &tpm
+	}
+	if rpm, err := strconv.ParseInt(strings.TrimSpace(resp.Header.Get("x-ratelimit-limit-requests")), 10, 64); err == nil {
+		out.RPM = &rpm
+	}
+	if !strings.EqualFold(out.Offer, "ptum") && out.TPM != nil && *out.TPM > 0 {
+		out.Tier = classifyAzureTier(table, modelName, *out.TPM)
+	}
+	if resp.StatusCode == http.StatusOK {
+		var parsed map[string]any
+		if common.Unmarshal(body, &parsed) == nil && parsed != nil {
+			if version, ok := parsed["model"].(string); ok {
+				out.Version = version
+			}
+		}
+	}
+	if resp.StatusCode == http.StatusUnauthorized {
+		out.Error = "401 鉴权失败（key 失效/无效）"
+	} else if resp.StatusCode >= 400 {
+		out.Error = fmt.Sprintf("HTTP %d（%s）", resp.StatusCode, httpStatusHint(resp.StatusCode))
+	}
+	return out
+}
+
+func classifyAzureTier(table model.AzureTierTable, modelName string, tpm int64) *int {
+	if modelName == "" || tpm <= 0 {
+		return nil
+	}
+	trimmed := strings.TrimSpace(modelName)
+	for _, row := range table.Rows {
+		if !strings.EqualFold(row.Model, trimmed) {
+			continue
+		}
+		tier := 1
+		var reached int64
+		for i, limit := range row.TPM {
+			if limit > reached && limit <= tpm {
+				tier = i + 1
+				reached = limit
+			}
+		}
+		return &tier
+	}
+	return nil
+}

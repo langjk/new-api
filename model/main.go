@@ -378,6 +378,15 @@ func migrateDB() error {
 		&UserAccessToken{},
 		&DispatchRequest{},
 		&DispatchBindingRequest{},
+		&DispatchMapping{},
+		&DispatchHistory{},
+		&DispatchIdentity{},
+		&DispatchRemoteName{},
+		&DispatchChannelGroup{},
+		&DispatchUsageSettlement{},
+		&DispatchDownstreamHealth{},
+		&DispatchMeta{},
+		&DispatchSnapshot{},
 	)
 	if err != nil {
 		return err
