@@ -89,9 +89,9 @@ export function AuditLogDetailsDialog(props: { entry: AuditLog }) {
         <p className='text-sm leading-relaxed font-medium break-words'>
           {detail.summary}
         </p>
-        {detail.operation?.description && (
+        {detail.description && (
           <p className='text-muted-foreground text-sm leading-relaxed break-words'>
-            {detail.operation.description}
+            {detail.description}
           </p>
         )}
         <div className='flex flex-wrap items-center gap-2 text-xs'>

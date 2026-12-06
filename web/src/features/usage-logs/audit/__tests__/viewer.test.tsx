@@ -394,6 +394,84 @@ it.each([
   }
 )
 
+it('displays clear event labels and category wording for access token calls in Chinese', async () => {
+  const i18n = createInstance()
+  await i18n.init({ lng: 'zh', fallbackLng: false, resources: { zh } })
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  })
+  vi.spyOn(api, 'get').mockResolvedValue({
+    data: {
+      success: true,
+      data: {
+        total: 2,
+        items: [
+          {
+            event_id: 'pat-channel-list',
+            created_at: 1788600600,
+            username: 'fengyu',
+            actor_role: 10,
+            category: 'access_token',
+            action: '',
+            auth_method: 'access_token',
+            method: 'GET',
+            route: '/api/channel/',
+            ip: '163.181.83.157',
+            user_agent: 'Go-http-client/1.1',
+            status: 200,
+            success: true,
+            content: '',
+            other: {},
+          },
+          {
+            event_id: 'pat-user-detail',
+            created_at: 1788600601,
+            username: 'root',
+            actor_role: 100,
+            category: 'access_token',
+            action: 'access_token.request',
+            auth_method: 'access_token',
+            method: 'GET',
+            route: '/api/user/:id',
+            ip: '163.181.83.176',
+            user_agent: '',
+            status: 200,
+            success: true,
+            content: '',
+            other: {},
+          },
+        ],
+      },
+    },
+  })
+  render(
+    <I18nextProvider i18n={i18n}>
+      <QueryClientProvider client={client}>
+        <AuditLogViewer scope='all' />
+      </QueryClientProvider>
+    </I18nextProvider>
+  )
+  const channelCell = await screen.findByRole('cell', {
+    name: /查询渠道列表/,
+  })
+  expect(channelCell).toHaveTextContent('查询渠道列表')
+  expect(channelCell).toHaveTextContent('通过访问令牌调用')
+  const userCell = screen.getByRole('cell', { name: /查看用户详情/ })
+  expect(userCell).toHaveTextContent('查看用户详情')
+  expect(userCell).toHaveTextContent('通过访问令牌调用')
+  expect(
+    screen.queryByRole('cell', { name: '访问令牌' })
+  ).not.toBeInTheDocument()
+
+  await userEvent.click(screen.getByRole('combobox', { name: '分类' }))
+  expect(
+    await screen.findByRole('option', { name: '访问令牌调用' })
+  ).toBeVisible()
+  expect(
+    screen.queryByRole('option', { name: '访问令牌' })
+  ).not.toBeInTheDocument()
+})
+
 beforeEach(() => {
   vi.stubGlobal('localStorage', {
     getItem: () => null,

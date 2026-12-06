@@ -60,41 +60,44 @@ export function useAuditLogColumns(
           size: 360,
           accessorFn: (entry) => {
             const detail = buildAuditDetails(entry, t)
-            return [detail.summary, detail.operation?.description]
+            return [detail.summary, detail.description]
               .filter(Boolean)
               .join(' · ')
           },
           cell: ({ row, getValue }) => {
-            const operation = buildAuditDetails(row.original, t).operation
-            if (!operation) {
+            const detail = buildAuditDetails(row.original, t)
+            const operation = detail.operation
+            if (!operation && !detail.description) {
               return (
                 <TruncatedCell className='max-w-64'>
                   {getValue<string>()}
                 </TruncatedCell>
               )
             }
+            const headline = operation ? operation.headline : detail.summary
+            const tooltip = operation ? operation.summary : detail.summary
             return (
               <div className='min-w-0 space-y-1'>
                 <div className='flex min-w-0 items-baseline gap-1'>
                   <TruncatedCell
                     className='min-w-0 font-medium'
-                    tooltipContent={operation.summary}
+                    tooltipContent={tooltip}
                   >
-                    {operation.headline}
+                    {headline}
                   </TruncatedCell>
-                  {operation.identifier && (
+                  {operation?.identifier && (
                     <span className='shrink-0 whitespace-nowrap'>
                       {operation.identifier}
                     </span>
                   )}
                 </div>
-                {operation.description && (
+                {detail.description && (
                   <TruncatedCell
                     className='text-muted-foreground'
                     contentClassName='line-clamp-2 whitespace-normal break-words'
-                    tooltipContent={operation.description}
+                    tooltipContent={detail.description}
                   >
-                    {operation.description}
+                    {detail.description}
                   </TruncatedCell>
                 )}
               </div>

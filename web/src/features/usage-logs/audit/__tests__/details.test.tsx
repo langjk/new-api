@@ -490,7 +490,7 @@ it.each([
     'Logged in successfully via Password',
   ],
   ['security', 'user.2fa_enable', {}, 'Enabled two-factor authentication'],
-  ['access_token', 'access_token.request', {}, 'Access Token'],
+  ['access_token', 'access_token.request', {}, 'Update channel'],
 ])(
   'shows summary and result for %s records',
   async (category, action, params, summary) => {
@@ -959,3 +959,75 @@ it('does not load scope labels for other records', async () => {
   await openDetails()
   expect(get).not.toHaveBeenCalled()
 })
+
+it.each([
+  ['GET', '/api/channel/', '', undefined, '查询渠道列表', '通过访问令牌调用'],
+  [
+    'GET',
+    '/api/channel/:id',
+    '',
+    undefined,
+    '查看渠道详情',
+    '通过访问令牌调用',
+  ],
+  ['GET', '/api/user/:id', '', undefined, '查看用户详情', '通过访问令牌调用'],
+  [
+    'GET',
+    '/api/deployments/locations',
+    'access_token.request',
+    undefined,
+    '查询部署',
+    '通过访问令牌调用',
+  ],
+  [
+    'GET',
+    '/public',
+    'access_token.request',
+    undefined,
+    '请求 GET /public',
+    '通过访问令牌调用',
+  ],
+  ['GET', '', '', undefined, '访问令牌调用', ''],
+  [
+    'GET',
+    '/api/channel/',
+    'access_token.request',
+    'scope_denied',
+    '查询渠道列表',
+    '通过访问令牌调用 · 访问令牌缺少所需权限',
+  ],
+  ['GET', '', '', 'expired', '访问令牌调用', '访问令牌已过期'],
+] as const)(
+  'labels access token call %s %s clearly in Chinese',
+  async (
+    method,
+    route,
+    action,
+    failureReason,
+    expectedSummary,
+    expectedDescription
+  ) => {
+    const i18n = createInstance()
+    await i18n.init({ lng: 'zh', resources: { zh } })
+    const detail = buildAuditDetails(
+      {
+        ...entry,
+        category: 'access_token',
+        action,
+        auth_method: 'access_token',
+        method,
+        route,
+        content: '',
+        success: !failureReason,
+        status: failureReason ? 403 : 200,
+        other: failureReason
+          ? { op: { params: { failure_reason: failureReason } } }
+          : {},
+      },
+      i18n.t
+    )
+    expect(detail.summary).toBe(expectedSummary)
+    expect(detail.description).toBe(expectedDescription)
+    expect(detail.summary).not.toBe('访问令牌')
+  }
+)

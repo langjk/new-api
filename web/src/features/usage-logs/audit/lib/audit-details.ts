@@ -27,6 +27,10 @@ import { renderAuditContent } from '../../lib/format'
 import { buildQuotaAuditOperation } from '../../lib/quota-audit-operation'
 import type { LogOtherData } from '../../types'
 import type { AuditLog } from '../api'
+import {
+  describeAccessTokenFailureReason,
+  describeAccessTokenRequest,
+} from './audit-access-token-events'
 
 const AUDIT_ROLE_NAMES: Record<number, string> = {
   [ROLE.GUEST]: 'guest',
@@ -452,24 +456,45 @@ export function buildAuditDetails(
     summaryParams.role = AUDIT_ROLE_NAMES[summaryParams.role]
   }
 
+  const accessTokenFailureReason =
+    entry.category === 'access_token' &&
+    typeof params.failure_reason === 'string'
+      ? params.failure_reason
+      : undefined
+  const accessTokenRequest =
+    entry.category === 'access_token'
+      ? describeAccessTokenRequest(
+          entry.method,
+          entry.route,
+          accessTokenFailureReason,
+          t
+        )
+      : null
+
   let fallback = t('Operation audit')
   if (entry.category === 'login') fallback = t('Login')
   if (entry.category === 'security') fallback = t('Account security')
-  if (entry.category === 'access_token') fallback = t('Access Token')
-  const summary =
-    renderAuditContent(
-      {
-        op: { action, params: summaryParams },
-        audit_info: {
-          method: entry.method,
-          route: entry.route,
-          path: entry.route,
-          status: entry.status,
-          success: entry.success,
-        },
+  if (accessTokenRequest) fallback = accessTokenRequest.summary
+  const renderedSummary = renderAuditContent(
+    {
+      op: { action, params: summaryParams },
+      audit_info: {
+        method: entry.method,
+        route: entry.route,
+        path: entry.route,
+        status: entry.status,
+        success: entry.success,
       },
-      t
-    ) || (entry.content && entry.content !== action ? entry.content : fallback)
+    },
+    t
+  )
+  const hasExplicitContent = Boolean(entry.content && entry.content !== action)
+  const summary =
+    renderedSummary || (hasExplicitContent ? entry.content : fallback)
+  const description =
+    !renderedSummary && !hasExplicitContent && accessTokenRequest
+      ? accessTokenRequest.description
+      : ''
   const admin = isAuditDetailObject(metadata.admin_info)
     ? metadata.admin_info
     : {}
@@ -571,18 +596,11 @@ export function buildAuditDetails(
     })
     delete params.expires_at
   }
-  if (
-    entry.category === 'access_token' &&
-    typeof params.failure_reason === 'string'
-  ) {
-    const reasons: Record<string, string> = {
-      expired: t('Access token expired'),
-      scope_denied: t('The access token lacks the required permission'),
-      route_undeclared: t('Access tokens cannot use this feature'),
-      session_required: t('This feature requires signing in to the dashboard'),
-    }
-    params.failure_reason =
-      reasons[params.failure_reason] ?? params.failure_reason
+  if (accessTokenFailureReason !== undefined) {
+    params.failure_reason = describeAccessTokenFailureReason(
+      accessTokenFailureReason,
+      t
+    )
   }
   if (
     action === 'channel.status_update_batch' &&
@@ -634,6 +652,7 @@ export function buildAuditDetails(
   }
   return {
     summary: operation?.summary ?? summary,
+    description: operation ? operation.description : description,
     tokenOperation,
     quotaOperation,
     operation,
