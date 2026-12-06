@@ -12,6 +12,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/service/authz"
 	"github.com/QuantumNous/new-api/setting/system_setting"
 	"github.com/gin-gonic/gin"
@@ -736,9 +737,11 @@ func TestChannelCreatePolicyAndNonRootRestrictions(t *testing.T) {
 		}
 		require.NoError(t, ch.Insert())
 
-		// Changing proxy rejected for non-root, allowed for root.
+		// Changing proxy or type rejected for non-root, allowed for root.
 		changeProxy := fmt.Sprintf(`{"id":%d,"type":1,"name":"edit-locked","models":"gpt-4o","setting":"{\"proxy\":\"socks5://8.8.8.8:1080\"}"}`, ch.Id)
 		assert.Contains(t, putUpdateChannel(t, 2, common.RoleAdminUser, changeProxy).Body.String(), "Proxy cannot be changed after channel creation")
+		changeType := fmt.Sprintf(`{"id":%d,"type":14,"name":"edit-locked","models":"gpt-4o"}`, ch.Id)
+		assert.Contains(t, putUpdateChannel(t, 2, common.RoleAdminUser, changeType).Body.String(), "Channel type cannot be changed after channel creation")
 
 		// Resubmitting unchanged proxy + updating model_mapping succeeds for non-root.
 		keepProxy := fmt.Sprintf(`{"id":%d,"type":1,"name":"edit-locked-2","models":"gpt-4o","priority":5,"weight":10,"model_mapping":"{\"gpt-4o\":\"gpt-4o-mini\"}","setting":"{\"proxy\":\"socks5://1.1.1.1:1080\"}"}`, ch.Id)
@@ -777,5 +780,60 @@ func TestChannelCreatePolicyAndNonRootRestrictions(t *testing.T) {
 			FetchModels(ctx)
 			assert.Contains(t, rec.Body.String(), `"success":false`, "payload=%s", payload)
 		}
+
+		// Saved type-58 channel preview is also rejected for non-root admins.
+		advBase := "https://api.openai.com"
+		advCh := model.Channel{
+			Type:      constant.ChannelTypeAdvancedCustom,
+			Name:      "legacy-adv",
+			Key:       "sk-legacy",
+			BaseURL:   &advBase,
+			Models:    "gpt-4o",
+			Group:     "default",
+			CreatorId: 2,
+		}
+		advCh.SetOtherSettings(dto.ChannelOtherSettings{
+			AdvancedCustom: &dto.AdvancedCustomConfig{
+				Routes: []dto.AdvancedCustomRoute{
+					{
+						IncomingPath: dto.AdvancedCustomModelListPath,
+						UpstreamPath: "/v1/models",
+						Converter:    "none",
+					},
+				},
+			},
+		})
+		require.NoError(t, advCh.Insert())
+
+		savedRec := httptest.NewRecorder()
+		savedCtx, _ := gin.CreateTestContext(savedRec)
+		savedCtx.Set("id", 2)
+		savedCtx.Set("role", common.RoleAdminUser)
+		savedCtx.Request = httptest.NewRequest(http.MethodPost, "/api/channel/fetch_models", strings.NewReader(fmt.Sprintf(`{"channel_id":%d}`, advCh.Id)))
+		savedCtx.Request.Header.Set("Content-Type", "application/json")
+		FetchModels(savedCtx)
+		assert.Contains(t, savedRec.Body.String(), "Channel type is not allowed for non-root administrators")
+
+		// FetchUpstreamModels enforces SSRF protection for non-root saved channels.
+		ssrfProxy := `{"proxy":"http://127.0.0.1:8080"}`
+		ssrfCh := model.Channel{
+			Type:      constant.ChannelTypeOpenAI,
+			Name:      "legacy-ssrf",
+			Key:       "sk-ssrf",
+			Models:    "gpt-4o",
+			Group:     "default",
+			CreatorId: 2,
+			Setting:   &ssrfProxy,
+		}
+		require.NoError(t, ssrfCh.Insert())
+
+		upstreamRec := httptest.NewRecorder()
+		upstreamCtx, _ := gin.CreateTestContext(upstreamRec)
+		upstreamCtx.Set("id", 2)
+		upstreamCtx.Set("role", common.RoleAdminUser)
+		upstreamCtx.Params = gin.Params{{Key: "id", Value: fmt.Sprint(ssrfCh.Id)}}
+		upstreamCtx.Request = httptest.NewRequest(http.MethodGet, fmt.Sprintf("/api/channel/fetch_models/%d", ssrfCh.Id), nil)
+		FetchUpstreamModels(upstreamCtx)
+		assert.Contains(t, upstreamRec.Body.String(), `"success":false`)
 	})
 }

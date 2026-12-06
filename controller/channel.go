@@ -409,6 +409,10 @@ func FetchUpstreamModels(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
+	if err := validateAdminChannelURLs(c, channel, true, true); err != nil {
+		common.ApiError(c, err)
+		return
+	}
 
 	ids, err := fetchChannelUpstreamModelIDs(channel)
 	if err != nil {
@@ -2017,10 +2021,15 @@ func FetchModels(c *gin.Context) {
 			common.ApiError(c, err)
 			return
 		}
-		if err := validateAdminChannelURLs(c, channel, true, true); err != nil {
+	} else if c.GetInt("role") < common.RoleRootUser {
+		if _, err := validateNonRootChannelTypeAndBaseURL(channel.Type, channel.GetBaseURL()); err != nil {
 			common.ApiError(c, err)
 			return
 		}
+	}
+	if err := validateAdminChannelURLs(c, channel, true, true); err != nil {
+		common.ApiError(c, err)
+		return
 	}
 
 	models, err := fetchChannelUpstreamModelIDs(channel)

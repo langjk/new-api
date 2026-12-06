@@ -750,9 +750,7 @@ func validateNonRootChannelUpdate(
 		return common.NewMessage("Unauthorized, insufficient privileges")
 	}
 	if channel.Type != 0 && channel.Type != origin.Type {
-		if _, err := validateNonRootChannelTypeAndBaseURL(channel.Type, origin.GetBaseURL()); err != nil {
-			return err
-		}
+		return common.NewMessage("Channel type cannot be changed after channel creation")
 	}
 	if hasRequestFieldCaseInsensitive(requestData, "header_override") &&
 		normalizedOptionalText(channel.HeaderOverride) != normalizedOptionalText(origin.HeaderOverride) {

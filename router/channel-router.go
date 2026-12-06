@@ -58,6 +58,9 @@ func registerChannelRoutes(apiRouter *gin.RouterGroup) {
 		case strings.Contains(route.path, ":id"):
 			handlers = slices.Insert(handlers, 0, gin.HandlerFunc(controller.ChannelOwnerGuard))
 		}
+		if scope, limited := channelRateLimitedRoutes[route.method+" "+route.path]; limited {
+			handlers = slices.Insert(handlers, len(handlers)-1, middleware.UserCriticalRateLimit(scope))
+		}
 		handlePermissionRoute(channelRoute, route.method, route.path, route.permission, handlers...)
 	}
 }
@@ -75,6 +78,7 @@ var rootOnlyChannelRoutes = []string{
 	http.MethodGet + " /update_balance",
 	http.MethodGet + " /update_balance/task/:task_id",
 	http.MethodPost + " /priority/reorder",
+	http.MethodPost + " /copy/:id",
 	http.MethodDelete + " /:id",
 	http.MethodPost + " /batch",
 	http.MethodDelete + " /disabled",
@@ -84,6 +88,15 @@ var rootOnlyChannelRoutes = []string{
 	http.MethodPost + " /fix",
 	http.MethodPost + " /upstream_updates/apply_all",
 	http.MethodPost + " /upstream_updates/detect_all",
+}
+
+// channelRateLimitedRoutes applies per-user critical rate limits (resistant to
+// proxy IP rotation) to routes that trigger outbound upstream requests or clone
+// stored credentials.
+var channelRateLimitedRoutes = map[string]string{
+	http.MethodPost + " /fetch_models":    "channel-fetch-models",
+	http.MethodGet + " /fetch_models/:id": "channel-fetch-models",
+	http.MethodPost + " /copy/:id":        "channel-copy",
 }
 
 var channelPermissionRoutes = []permissionRoute{

@@ -310,14 +310,19 @@ func TestFetchModelsAdvancedCustomEditPreviewKeepsStoredDestination(t *testing.T
 				require.NoError(t, err)
 				before := requests.Load()
 				response, raw := callChannelAPIAs(t, 2, role, "preview-session", FetchModels, http.MethodPost, "/api/channel/fetch_models", string(body))
-				require.Equal(t, tc.ok, response.Success, raw)
+				wantOK := tc.ok && role >= common.RoleRootUser
+				require.Equal(t, wantOK, response.Success, raw)
 				assert.NotContains(t, raw, "enabled-saved-key")
 				assert.NotContains(t, raw, req.Key)
-				if tc.ok {
+				if wantOK {
 					assert.JSONEq(t, `["saved-model"]`, string(response.Data))
 					assert.Equal(t, before+1, requests.Load())
 				} else {
-					assert.Equal(t, "Channel connection settings cannot be changed in a saved-channel preview", response.Message)
+					if !tc.ok {
+						assert.Equal(t, "Channel connection settings cannot be changed in a saved-channel preview", response.Message)
+					} else {
+						assert.Equal(t, "Channel type is not allowed for non-root administrators", response.Message)
+					}
 					assert.Equal(t, before, requests.Load())
 				}
 				assert.Zero(t, attackerRequests.Load())
