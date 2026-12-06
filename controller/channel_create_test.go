@@ -3,14 +3,18 @@ package controller
 import (
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
@@ -365,4 +369,115 @@ func TestRejectUnregisteredChannelGroup(t *testing.T) {
 	require.Error(t, validateChannel(channel, true))
 	channel.Group = "default"
 	require.NoError(t, validateChannel(channel, true))
+}
+
+func TestRejectCreatingAdvancedCustomChannel(t *testing.T) {
+	t.Run("AddChannel rejects single and batch for all roles", func(t *testing.T) {
+		for _, mode := range []string{"single", "batch"} {
+			for _, role := range []int{common.RoleAdminUser, common.RoleRootUser} {
+				setupTaskPluginBindChannelTest(t)
+				body := fmt.Sprintf(
+					`{"mode":%q,"channel":{"type":%d,"name":"adv-custom","key":"sk-test","models":"gpt-4o","group":"default"}}`,
+					mode, constant.ChannelTypeAdvancedCustom,
+				)
+				response := postAddChannel(t, 1, role, body)
+				assert.Contains(t, response.Body.String(), `"success":false`)
+				assert.Contains(t, response.Body.String(), "Creating Advanced Custom channels is not allowed")
+
+				var count int64
+				require.NoError(t, model.DB.Model(&model.Channel{}).Count(&count).Error)
+				assert.Zero(t, count)
+			}
+		}
+	})
+
+	t.Run("CopyChannel rejects cloning existing Advanced Custom channel", func(t *testing.T) {
+		setupTaskPluginBindChannelTest(t)
+		origin := &model.Channel{
+			Type:   constant.ChannelTypeAdvancedCustom,
+			Name:   "existing-adv",
+			Key:    "sk-origin",
+			Models: "gpt-4o",
+			Group:  "default",
+			Status: common.ChannelStatusEnabled,
+		}
+		require.NoError(t, origin.Insert())
+
+		rec := httptest.NewRecorder()
+		ctx, _ := gin.CreateTestContext(rec)
+		ctx.Request = httptest.NewRequest(http.MethodPost, fmt.Sprintf("/api/channel/copy/%d", origin.Id), nil)
+		ctx.Params = gin.Params{{Key: "id", Value: strconv.Itoa(origin.Id)}}
+		ctx.Set("id", 1)
+		ctx.Set("role", common.RoleRootUser)
+		CopyChannel(ctx)
+
+		assert.Contains(t, rec.Body.String(), `"success":false`)
+		assert.Contains(t, rec.Body.String(), "Creating Advanced Custom channels is not allowed")
+
+		var count int64
+		require.NoError(t, model.DB.Model(&model.Channel{}).Count(&count).Error)
+		assert.Equal(t, int64(1), count)
+	})
+
+	t.Run("UpdateChannel blocks switching to type 58 but still edits existing type 58", func(t *testing.T) {
+		setupTaskPluginBindChannelTest(t)
+		openai := &model.Channel{
+			Type:   constant.ChannelTypeOpenAI,
+			Name:   "openai-ch",
+			Key:    "sk-openai",
+			Models: "gpt-4o",
+			Group:  "default",
+			Status: common.ChannelStatusEnabled,
+		}
+		require.NoError(t, openai.Insert())
+
+		switchResp := putUpdateChannel(
+			t,
+			1,
+			common.RoleRootUser,
+			fmt.Sprintf(`{"id":%d,"type":%d,"name":"converted"}`, openai.Id, constant.ChannelTypeAdvancedCustom),
+		)
+		assert.Contains(t, switchResp.Body.String(), `"success":false`)
+		assert.Contains(t, switchResp.Body.String(), "Creating Advanced Custom channels is not allowed")
+
+		storedOpenAI, err := model.GetChannelById(openai.Id, false)
+		require.NoError(t, err)
+		assert.Equal(t, constant.ChannelTypeOpenAI, storedOpenAI.Type)
+
+		baseURL := "https://api.example.com"
+		existingAdv := &model.Channel{
+			Type:    constant.ChannelTypeAdvancedCustom,
+			Name:    "existing-adv",
+			Key:     "sk-adv",
+			BaseURL: &baseURL,
+			Models:  "gpt-4o",
+			Group:   "default",
+			Status:  common.ChannelStatusEnabled,
+		}
+		existingAdv.SetOtherSettings(dto.ChannelOtherSettings{
+			AdvancedCustom: &dto.AdvancedCustomConfig{
+				Routes: []dto.AdvancedCustomRoute{
+					{
+						IncomingPath: "/v1/chat/completions",
+						UpstreamPath: "/v1/chat/completions",
+						Converter:    "none",
+					},
+				},
+			},
+		})
+		require.NoError(t, existingAdv.Insert())
+
+		editResp := putUpdateChannel(
+			t,
+			1,
+			common.RoleRootUser,
+			fmt.Sprintf(`{"id":%d,"type":%d,"name":"existing-adv-renamed","models":"gpt-4o","group":"default","settings":%q}`, existingAdv.Id, constant.ChannelTypeAdvancedCustom, existingAdv.OtherSettings),
+		)
+		assert.Contains(t, editResp.Body.String(), `"success":true`)
+
+		storedAdv, err := model.GetChannelById(existingAdv.Id, false)
+		require.NoError(t, err)
+		assert.Equal(t, constant.ChannelTypeAdvancedCustom, storedAdv.Type)
+		assert.Equal(t, "existing-adv-renamed", storedAdv.Name)
+	})
 }

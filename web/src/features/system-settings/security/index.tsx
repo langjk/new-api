@@ -16,6 +16,11 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import {
+  DEFAULT_CHANNEL_CREATE_MAX_BATCH_SIZE,
+  DEFAULT_CHANNEL_CREATE_PROVIDERS,
+} from '@/features/channels/lib/channel-create-policy'
+
 import { SettingsPage } from '../components/settings-page'
 import type { SecuritySettings } from '../types'
 import {
@@ -54,6 +59,8 @@ const defaultSecuritySettings: SecuritySettings = {
   'security_alert.auth_failure_threshold': 5,
   'security_alert.auth_failure_window_minutes': 5,
   'security_alert.quota_alert_threshold': 5000000,
+  'channel_create_policy.providers': DEFAULT_CHANNEL_CREATE_PROVIDERS,
+  'channel_create_policy.max_batch_size': DEFAULT_CHANNEL_CREATE_MAX_BATCH_SIZE,
 }
 
 export function SecuritySettings() {

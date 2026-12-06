@@ -178,6 +178,20 @@ beforeEach(() => {
     if (url === '/api/channel/models') {
       return { data: { success: true, data: [{ id: 'custom-model' }] } }
     }
+    if (url === '/api/channel/create_policy') {
+      return {
+        data: {
+          success: true,
+          data: {
+            restricted: true,
+            max_batch_size: 100,
+            providers: [
+              { type: 1, base_url_mode: 'optional', allowed_domains: ['api.openai.com'] },
+            ],
+          },
+        },
+      }
+    }
     if (url === '/api/channel/default_base_urls') {
       return {
         data: {
@@ -400,6 +414,20 @@ test('root reveals a saved key directly after the provider login UI merge', asyn
 test('an unavailable default URL endpoint leaves the saved address locked and allows other edits', async () => {
   const originalGet = vi.mocked(api.get).getMockImplementation()
   vi.mocked(api.get).mockImplementation(async (url, config) => {
+    if (url === '/api/channel/create_policy') {
+      return {
+        data: {
+          success: true,
+          data: {
+            restricted: true,
+            max_batch_size: 100,
+            providers: [
+              { type: 1, base_url_mode: 'optional', allowed_domains: ['api.openai.com'] },
+            ],
+          },
+        },
+      }
+    }
     if (url === '/api/channel/default_base_urls') {
       throw new Error('Endpoint unavailable')
     }
@@ -2310,38 +2338,32 @@ test('an operator without sensitive write permission can discover saved models a
   await screen.findByDisplayValue('Existing channel')
   expect(screen.getByRole('button', { name: 'Change provider' })).toBeDisabled()
   expect(screen.getByLabelText('API Key *')).toBeDisabled()
-  const quick = within(screen.getByRole('group', { name: 'Quick options' }))
-  for (const name of [
-    'Pass Through Body',
-    'Detect model updates',
-    'Responses WebSocket',
-  ]) {
-    const toggle = quick.getByRole('switch', { name })
-    expect(toggle).toHaveAttribute('aria-disabled', 'true')
-    await user.click(toggle)
-    expect(toggle).not.toBeChecked()
-  }
   expect(
-    quick.getByRole('switch', { name: 'Auto-disable channel' })
-  ).not.toHaveAttribute('aria-disabled', 'true')
+    screen.queryByRole('group', { name: 'Quick options' })
+  ).not.toBeInTheDocument()
   await user.click(screen.getByRole('button', { name: 'Fetch from Upstream' }))
   expect(
     await screen.findByRole('checkbox', { name: 'upstream-model' })
   ).toBeVisible()
-  await user.click(screen.getByRole('tab', { name: /Request & Response/ }))
-  const thinking = screen.getByRole('switch', { name: 'Thinking to Content' })
-  expect(thinking).toHaveAttribute('aria-disabled', 'true')
-  await user.click(thinking)
-  expect(thinking).not.toBeChecked()
+  expect(
+    screen.queryByRole('tab', { name: /Request & Response/ })
+  ).not.toBeInTheDocument()
   await user.click(screen.getByRole('tab', { name: /Other Settings/ }))
   expect(screen.getByLabelText('Proxy Address')).toBeDisabled()
   await user.click(screen.getByRole('tab', { name: /Routing & Mapping/ }))
-  fireEvent.change(screen.getByLabelText('Priority'), {
-    target: { value: '8' },
+  expect(screen.queryByLabelText('Priority')).not.toBeInTheDocument()
+  expect(screen.queryByLabelText('Weight')).not.toBeInTheDocument()
+  fireEvent.change(screen.getByLabelText('Test Model'), {
+    target: { value: 'gpt-4o-mini' },
   })
   await user.click(screen.getByRole('button', { name: 'Update Channel' }))
   await waitFor(() => expect(put).toHaveBeenCalled())
-  expect(put.mock.calls[0]?.[1]).toMatchObject({ id: 42, priority: 8 })
+  expect(put.mock.calls[0]?.[1]).toMatchObject({
+    id: 42,
+    test_model: 'gpt-4o-mini',
+  })
+  expect(put.mock.calls[0]?.[1]).not.toHaveProperty('priority')
+  expect(put.mock.calls[0]?.[1]).not.toHaveProperty('weight')
   expect(put.mock.calls[0]?.[1]).not.toHaveProperty('setting')
   expect(put.mock.calls[0]?.[1]).not.toHaveProperty('key')
 })

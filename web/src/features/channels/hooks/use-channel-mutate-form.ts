@@ -26,6 +26,7 @@ import {
   hasPermission,
 } from '@/lib/admin-permissions'
 import { handleServerError } from '@/lib/handle-server-error'
+import { ROLE } from '@/lib/roles'
 import { createServerError } from '@/lib/server-error-message'
 import { useAuthStore } from '@/stores/auth-store'
 
@@ -57,9 +58,18 @@ const SENSITIVE_UPDATE_FIELDS = [
   'other',
 ] satisfies (keyof Channel)[]
 
+const NON_ROOT_IMMUTABLE_UPDATE_FIELDS = [
+  'priority',
+  'weight',
+  'header_override',
+  'param_override',
+  'status_code_mapping',
+] satisfies (keyof Channel)[]
+
 export function useChannelMutateForm(props: UseChannelMutateFormParams) {
   const { t } = useTranslation()
   const currentUser = useAuthStore((s) => s.auth.user)
+  const isSuperAdmin = currentUser?.role === ROLE.SUPER_ADMIN
   const canEditSensitive = hasPermission(
     currentUser,
     ADMIN_PERMISSION_RESOURCES.CHANNEL,
@@ -80,6 +90,11 @@ export function useChannelMutateForm(props: UseChannelMutateFormParams) {
         }
         if (!canEditSensitive) {
           for (const field of SENSITIVE_UPDATE_FIELDS) {
+            delete payload[field]
+          }
+        }
+        if (!isSuperAdmin) {
+          for (const field of NON_ROOT_IMMUTABLE_UPDATE_FIELDS) {
             delete payload[field]
           }
         }

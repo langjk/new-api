@@ -55,6 +55,7 @@ import {
   ADMIN_PERMISSION_RESOURCES,
   hasPermission,
 } from '@/lib/admin-permissions'
+import { ROLE } from '@/lib/roles'
 import { useAuthStore } from '@/stores/auth-store'
 
 import {
@@ -62,6 +63,7 @@ import {
   useChannelModelFetchable,
 } from '../hooks/use-task-plugin-option'
 import {
+  CHANNEL_TYPE_ADVANCED_CUSTOM,
   channelsQueryKeys,
   handleTestChannel,
   handleToggleChannelStatus,
@@ -90,6 +92,8 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
 
   const isEnabled = isChannelEnabled(channel)
   const isMultiKey = isMultiKeyChannel(channel)
+  const isRoot = currentUser?.role === ROLE.SUPER_ADMIN
+  const canCopyChannel = isRoot && channel.type !== CHANNEL_TYPE_ADVANCED_CUSTOM
   const canEditSensitive = hasPermission(
     currentUser,
     ADMIN_PERMISSION_RESOURCES.CHANNEL,
@@ -321,22 +325,26 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
             </DropdownMenuItem>
           )}
 
-          <DropdownMenuSeparator />
+          {(canCopyChannel || isMultiKey) && <DropdownMenuSeparator />}
 
           {/* Copy Channel */}
-          <DropdownMenuItem
-            disabled={!canEditSensitive}
-            onClick={canEditSensitive ? handleCopy : undefined}
-          >
-            {t('Copy Channel')}
-            <DropdownMenuShortcut>
-              <Copy size={16} />
-            </DropdownMenuShortcut>
-          </DropdownMenuItem>
-          {!canEditSensitive && (
-            <DropdownMenuItem disabled className='text-xs normal-case'>
-              {t('No permission to perform this action')}
-            </DropdownMenuItem>
+          {canCopyChannel && (
+            <>
+              <DropdownMenuItem
+                disabled={!canEditSensitive}
+                onClick={canEditSensitive ? handleCopy : undefined}
+              >
+                {t('Copy Channel')}
+                <DropdownMenuShortcut>
+                  <Copy size={16} />
+                </DropdownMenuShortcut>
+              </DropdownMenuItem>
+              {!canEditSensitive && (
+                <DropdownMenuItem disabled className='text-xs normal-case'>
+                  {t('No permission to perform this action')}
+                </DropdownMenuItem>
+              )}
+            </>
           )}
 
           {/* Manage Keys (only for multi-key channels) */}

@@ -145,3 +145,62 @@ test.each([
     }
   }
 )
+
+test.each([
+  { name: 'a standard channel for root', type: 1, shown: true },
+  {
+    name: 'a standard channel for a non-root admin',
+    type: 1,
+    admin: true,
+    shown: false,
+  },
+  { name: 'an Advanced Custom channel for root', type: 58, shown: false },
+])(
+  '"Copy Channel" visibility matches role and type policy for $name',
+  async (item: { type: number; admin?: boolean; shown: boolean }) => {
+    if (item.admin) {
+      useAuthStore.setState({
+        auth: {
+          ...originalAuth,
+          user: { id: 2, username: 'admin', role: ROLE.ADMIN },
+        },
+      })
+    }
+    const channel: Channel = channelSchema.parse({
+      id: 4,
+      name: 'Channel',
+      type: item.type,
+      key: '',
+      status: 1,
+      created_time: 1,
+      test_time: 0,
+      response_time: 0,
+      balance_updated_time: 0,
+      setting: '',
+    })
+    const user = userEvent.setup()
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <ChannelsProvider>
+          <TooltipProvider>
+            <DataTableRowActions row={{ original: channel } as Row<Channel>} />
+          </TooltipProvider>
+        </ChannelsProvider>
+      </QueryClientProvider>
+    )
+
+    await user.click(screen.getByRole('button', { name: 'Open menu' }))
+    expect(
+      await screen.findByRole('menuitem', { name: 'Test Connection' })
+    ).toBeVisible()
+    if (item.shown) {
+      expect(
+        screen.getByRole('menuitem', { name: 'Copy Channel' })
+      ).toBeVisible()
+    } else {
+      expect(
+        screen.queryByRole('menuitem', { name: 'Copy Channel' })
+      ).not.toBeInTheDocument()
+    }
+  }
+)

@@ -27,6 +27,7 @@ import (
 	"github.com/QuantumNous/new-api/service/authz"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/QuantumNous/new-api/setting/request_plugin_setting"
+	"github.com/QuantumNous/new-api/setting/system_setting"
 
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
@@ -230,6 +231,15 @@ func GetChannelDefaultBaseURLs(c *gin.Context) {
 		}
 	}
 	common.ApiSuccess(c, baseURLs)
+}
+
+func GetChannelCreatePolicy(c *gin.Context) {
+	policy := system_setting.GetChannelCreatePolicySetting()
+	common.ApiSuccess(c, gin.H{
+		"restricted":     c.GetInt("role") < common.RoleRootUser,
+		"max_batch_size": policy.MaxBatchSize,
+		"providers":      policy.Providers,
+	})
 }
 
 func GetAllChannels(c *gin.Context) {
@@ -720,6 +730,9 @@ func validateChannel(channel *model.Channel, isAdd bool) error {
 	if channel == nil {
 		return fmt.Errorf("channel cannot be empty")
 	}
+	if isAdd && channel.Type == constant.ChannelTypeAdvancedCustom {
+		return common.NewMessage("Creating Advanced Custom channels is not allowed")
+	}
 
 	if defaults := defaultChannelModels(channel.Type); isAdd && defaults != "" && strings.TrimSpace(channel.Models) == "" {
 		channel.Models = defaults
@@ -1051,6 +1064,11 @@ func AddChannel(c *gin.Context) {
 		return
 	}
 
+	if err := validateNonRootChannelCreate(c, addChannelRequest.Channel, keys); err != nil {
+		common.ApiError(c, err)
+		return
+	}
+
 	creatorId := c.GetInt("id")
 	addChannelRequest.Channel.CreatorId = creatorId
 	channels := make([]model.Channel, 0, len(keys))
@@ -1059,7 +1077,7 @@ func AddChannel(c *gin.Context) {
 		if key == "" {
 			continue
 		}
-		localChannel := addChannelRequest.Channel
+		localChannel := *addChannelRequest.Channel
 		localChannel.Key = key
 		localChannel.CreatorId = creatorId
 		if addChannelRequest.BatchAddSetKeyPrefix2Name && len(keys) > 1 {
@@ -1069,7 +1087,7 @@ func AddChannel(c *gin.Context) {
 			}
 			localChannel.Name = fmt.Sprintf("%s %s", localChannel.Name, keyPrefix)
 		}
-		channels = append(channels, *localChannel)
+		channels = append(channels, localChannel)
 		channelInputIndices = append(channelInputIndices, []int{inputIndices[i]})
 	}
 	if keyless && len(channels) == 0 {
@@ -1407,6 +1425,10 @@ func UpdateChannel(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
+	if channel.Type == constant.ChannelTypeAdvancedCustom && originChannel.Type != constant.ChannelTypeAdvancedCustom {
+		common.ApiErrorT(c, "Creating Advanced Custom channels is not allowed")
+		return
+	}
 	// Match the JSON decoder's case-insensitive field matching. Omitted fields
 	// preserve the stored value; an explicit change is rejected for every role.
 	for field := range requestData {
@@ -1472,6 +1494,14 @@ func UpdateChannel(c *gin.Context) {
 	if c.GetInt("role") < common.RoleRootUser &&
 		channel.AutoBan != nil && *channel.AutoBan == 0 && originChannel.GetAutoBan() {
 		common.ApiErrorT(c, "Unauthorized, insufficient privileges")
+		return
+	}
+	if err := validateStoredPluginDestination(originChannel, &channel.Channel); err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	if err := validateNonRootChannelUpdate(c, &channel, originChannel, requestData, settingProvided, otherSettingsProvided, proxyChanged); err != nil {
+		common.ApiError(c, err)
 		return
 	}
 	if proxyChanged || otherSettingsProvided {
@@ -1604,10 +1634,6 @@ func UpdateChannel(c *gin.Context) {
 				return
 			}
 		}
-	}
-	if err := validateStoredPluginDestination(originChannel, &channel.Channel); err != nil {
-		common.ApiError(c, err)
-		return
 	}
 	if keyChanged && keptType == constant.ChannelTypeTaskPlugin {
 		checked := channel.Channel
@@ -1987,6 +2013,10 @@ func FetchModels(c *gin.Context) {
 		}
 	}
 	if req.ChannelID <= 0 {
+		if err := validateNonRootFetchModelsPreview(c, req); err != nil {
+			common.ApiError(c, err)
+			return
+		}
 		if err := validateAdminChannelURLs(c, channel, true, true); err != nil {
 			common.ApiError(c, err)
 			return
@@ -2101,6 +2131,10 @@ func CopyChannel(c *gin.Context) {
 		common.ApiErrorT(c, "Failed to fetch channel. Please try again later")
 		return
 	}
+	if origin.Type == constant.ChannelTypeAdvancedCustom {
+		common.ApiErrorT(c, "Creating Advanced Custom channels is not allowed")
+		return
+	}
 	originSetting := origin.GetSetting()
 	if (origin.Type == constant.ChannelTypeTaskPlugin ||
 		len(originSetting.TaskPluginBindings()) > 0 ||
@@ -2108,6 +2142,12 @@ func CopyChannel(c *gin.Context) {
 		!authz.Can(c.GetInt("id"), c.GetInt("role"), authz.TaskPluginBind) {
 		c.JSON(http.StatusOK, gin.H{"success": false, "message": "task plugin channels require the task_plugin.bind permission"})
 		return
+	}
+	if c.GetInt("role") < common.RoleRootUser {
+		if _, err := validateNonRootChannelTypeAndBaseURL(origin.Type, origin.GetBaseURL()); err != nil {
+			common.ApiError(c, err)
+			return
+		}
 	}
 
 	// clone channel
@@ -2122,6 +2162,12 @@ func CopyChannel(c *gin.Context) {
 	clone.BalanceDetail = nil
 	clone.OtherInfo = ""
 	clone.DispatchInfo = ""
+	if c.GetInt("role") < common.RoleRootUser {
+		zeroPriority := int64(0)
+		zeroWeight := uint(0)
+		clone.Priority = &zeroPriority
+		clone.Weight = &zeroWeight
+	}
 	if resetBalance {
 		clone.Balance = 0
 		clone.UsedQuota = 0

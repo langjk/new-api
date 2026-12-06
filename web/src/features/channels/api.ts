@@ -25,6 +25,7 @@ import { api, type ApiRequestConfig } from '@/lib/api'
 import type { LocalizedTextValue } from '@/lib/localized-text'
 import { requireServerSuccess } from '@/lib/server-error-message'
 
+import type { ChannelCreatePolicy } from './lib/channel-create-policy'
 import type { PriorityMove, PriorityOrder } from './lib/channel-priority-order'
 import type { InferenceStatus } from './lib/inference-status'
 import type {
@@ -241,6 +242,14 @@ export async function getChannelDefaultBaseURLs(): Promise<
     success: boolean
     data: Partial<Record<number, string>>
   }>('/api/channel/default_base_urls')
+  return requireServerSuccess(response.data).data
+}
+
+export async function getChannelCreatePolicy(): Promise<ChannelCreatePolicy> {
+  const response = await api.get<{
+    success: boolean
+    data: ChannelCreatePolicy
+  }>('/api/channel/create_policy')
   return requireServerSuccess(response.data).data
 }
 

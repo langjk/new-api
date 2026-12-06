@@ -21,6 +21,7 @@ import { SSRFSection } from '../request-limits/ssrf-section'
 import { TokenLimitSection } from '../request-limits/token-limit-section'
 import type { SecuritySettings } from '../types'
 import { createSectionRegistry } from '../utils/section-registry'
+import { ChannelCreatePolicySection } from './channel-create-policy-section'
 import { SecurityAlertSection } from './security-alert-section'
 
 const SECURITY_SECTIONS = [
@@ -112,6 +113,20 @@ const SECURITY_SECTIONS = [
             settings['security_alert.auth_failure_window_minutes'],
           'security_alert.quota_alert_threshold':
             settings['security_alert.quota_alert_threshold'],
+        }}
+      />
+    ),
+  },
+  {
+    id: 'channel-create-policy',
+    titleKey: 'Channel Creation Policy',
+    build: (settings: SecuritySettings) => (
+      <ChannelCreatePolicySection
+        defaultValues={{
+          'channel_create_policy.providers':
+            settings['channel_create_policy.providers'],
+          'channel_create_policy.max_batch_size':
+            settings['channel_create_policy.max_batch_size'],
         }}
       />
     ),

@@ -16,6 +16,8 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import type { ChannelProviderPolicy } from '@/features/channels/lib/channel-create-policy'
+
 export type SystemOption = {
   key: string
   value: string
@@ -438,6 +440,8 @@ export type SecuritySettings = {
   'security_alert.auth_failure_threshold': number
   'security_alert.auth_failure_window_minutes': number
   'security_alert.quota_alert_threshold': number
+  'channel_create_policy.providers': ChannelProviderPolicy[]
+  'channel_create_policy.max_batch_size': number
 }
 
 export type UpstreamChannel = {

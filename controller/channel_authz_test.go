@@ -10,8 +10,10 @@ import (
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service/authz"
+	"github.com/QuantumNous/new-api/setting/system_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -513,5 +515,267 @@ func TestChannelServerFieldsAutoBanCopyOwnerAndAdminSSRF(t *testing.T) {
 		TestDispatcherDownstream(ctx)
 		assert.Equal(t, http.StatusBadRequest, rec.Code)
 		assert.Contains(t, rec.Body.String(), "Token is required when changing the downstream base URL")
+	})
+}
+
+func TestChannelCreatePolicyAndNonRootRestrictions(t *testing.T) {
+	setupTaskPluginBindChannelTest(t)
+	require.NoError(t, authz.SetUserPermissions(2, authz.PermissionsMap{
+		authz.ResourceChannel: {
+			authz.ActionRead:           true,
+			authz.ActionWrite:          true,
+			authz.ActionSensitiveWrite: true,
+		},
+	}))
+
+	prevPolicy := system_setting.GetChannelCreatePolicySetting()
+	t.Cleanup(func() { system_setting.SetChannelCreatePolicySetting(prevPolicy) })
+	system_setting.SetChannelCreatePolicySetting(system_setting.DefaultChannelCreatePolicy())
+
+	t.Run("domain suffix normalization and matching", func(t *testing.T) {
+		norm, err := system_setting.NormalizeDomainSuffixRule(`  services\.ai\.azure\.com  `)
+		require.NoError(t, err)
+		assert.Equal(t, "services.ai.azure.com", norm)
+
+		normWildcard, err := system_setting.NormalizeDomainSuffixRule(`*.OpenAI.Azure.com.`)
+		require.NoError(t, err)
+		assert.Equal(t, "openai.azure.com", normWildcard)
+
+		_, err = system_setting.NormalizeDomainSuffixRule("127.0.0.1")
+		assert.Error(t, err)
+		_, err = system_setting.NormalizeDomainSuffixRule("com")
+		assert.Error(t, err)
+
+		rules := []string{"openai.azure.com", `services\.ai\.azure\.com`}
+		assert.True(t, system_setting.MatchAllowedDomainSuffix("openai.azure.com", rules))
+		assert.True(t, system_setting.MatchAllowedDomainSuffix("my-res.openai.azure.com", rules))
+		assert.True(t, system_setting.MatchAllowedDomainSuffix("demo.services.ai.azure.com", rules))
+		assert.False(t, system_setting.MatchAllowedDomainSuffix("evilopenai.azure.com", rules))
+		assert.False(t, system_setting.MatchAllowedDomainSuffix("openai.azure.com.evil.com", rules))
+		assert.False(t, system_setting.MatchAllowedDomainSuffix("10.0.0.1", rules))
+	})
+
+	t.Run("option validation rejects invalid policies", func(t *testing.T) {
+		assert.NoError(t, system_setting.ValidateChannelCreatePolicyOption(system_setting.ChannelCreatePolicyMaxBatchKey, "100"))
+		assert.Error(t, system_setting.ValidateChannelCreatePolicyOption(system_setting.ChannelCreatePolicyMaxBatchKey, "0"))
+		assert.Error(t, system_setting.ValidateChannelCreatePolicyOption(system_setting.ChannelCreatePolicyMaxBatchKey, "1001"))
+
+		assert.NoError(t, system_setting.ValidateChannelCreatePolicyOption(
+			system_setting.ChannelCreatePolicyProvidersKey,
+			`[{"type":1,"base_url_mode":"optional","allowed_domains":["api.openai.com"]},{"type":33,"base_url_mode":"forbidden","allowed_domains":[]}]`,
+		))
+		// Custom (8) and TaskPlugin (61) cannot be added.
+		assert.Error(t, system_setting.ValidateChannelCreatePolicyOption(
+			system_setting.ChannelCreatePolicyProvidersKey,
+			`[{"type":8,"base_url_mode":"required","allowed_domains":["example.com"]}]`,
+		))
+		assert.Error(t, system_setting.ValidateChannelCreatePolicyOption(
+			system_setting.ChannelCreatePolicyProvidersKey,
+			`[{"type":61,"base_url_mode":"required","allowed_domains":["example.com"]}]`,
+		))
+		// Required without domains rejected.
+		assert.Error(t, system_setting.ValidateChannelCreatePolicyOption(
+			system_setting.ChannelCreatePolicyProvidersKey,
+			`[{"type":3,"base_url_mode":"required","allowed_domains":[]}]`,
+		))
+		// Duplicate types rejected.
+		assert.Error(t, system_setting.ValidateChannelCreatePolicyOption(
+			system_setting.ChannelCreatePolicyProvidersKey,
+			`[{"type":1,"base_url_mode":"optional","allowed_domains":["api.openai.com"]},{"type":1,"base_url_mode":"optional","allowed_domains":["openai.com"]}]`,
+		))
+	})
+
+	t.Run("GetChannelCreatePolicy returns role-specific restricted flag", func(t *testing.T) {
+		for _, tc := range []struct {
+			role       int
+			restricted bool
+		}{
+			{common.RoleAdminUser, true},
+			{common.RoleRootUser, false},
+		} {
+			rec := httptest.NewRecorder()
+			ctx, _ := gin.CreateTestContext(rec)
+			ctx.Set("id", 2)
+			ctx.Set("role", tc.role)
+			ctx.Request = httptest.NewRequest(http.MethodGet, "/api/channel/create_policy", nil)
+			GetChannelCreatePolicy(ctx)
+			require.Equal(t, http.StatusOK, rec.Code)
+			assert.Contains(t, rec.Body.String(), fmt.Sprintf(`"restricted":%v`, tc.restricted))
+			assert.Contains(t, rec.Body.String(), `"max_batch_size":100`)
+		}
+	})
+
+	t.Run("non-root provider whitelist, base_url domain rules, and mandatory fields", func(t *testing.T) {
+		// Allowed: OpenAI with official base URL, model_mapping, and public proxy.
+		okOpenAI := `{"mode":"single","channel":{"type":1,"name":"oa-ok","key":"sk-1","base_url":"https://api.openai.com","models":"gpt-4o","model_mapping":"{\"gpt-4o\":\"gpt-4o-2024-08-06\"}","setting":"{\"proxy\":\"socks5://1.1.1.1:1080\"}"}}`
+		assert.Contains(t, postAddChannel(t, 2, common.RoleAdminUser, okOpenAI).Body.String(), `"success":true`)
+
+		// Allowed: Azure with matching suffix and API version.
+		okAzure := `{"mode":"single","channel":{"type":3,"name":"az-ok","key":"az-key","base_url":"https://my-res.services.ai.azure.com","other":"2025-04-01-preview","models":"gpt-4o"}}`
+		assert.Contains(t, postAddChannel(t, 2, common.RoleAdminUser, okAzure).Body.String(), `"success":true`)
+
+		// Allowed: Anthropic on Azure Foundry.
+		okClaudeAzure := `{"mode":"single","channel":{"type":14,"name":"claude-az","key":"ak-1","base_url":"https://my-res.services.ai.azure.com/anthropic","models":"claude-sonnet-4"}}`
+		assert.Contains(t, postAddChannel(t, 2, common.RoleAdminUser, okClaudeAzure).Body.String(), `"success":true`)
+
+		// Allowed: AWS with empty base URL and valid ak_sk format.
+		okAWS := `{"mode":"single","channel":{"type":33,"name":"aws-ok","key":"AKIA123|SECRET456|us-east-1","models":"claude-3-5-sonnet"}}`
+		assert.Contains(t, postAddChannel(t, 2, common.RoleAdminUser, okAWS).Body.String(), `"success":true`)
+
+		// Allowed: Vertex AI with empty base URL, JSON key, and deployment region.
+		okVertex := `{"mode":"single","channel":{"type":41,"name":"vx-ok","key":"{\"type\":\"service_account\",\"project_id\":\"p1\"}","other":"{\"default\":\"us-central1\"}","models":"gemini-2.5-pro"}}`
+		assert.Contains(t, postAddChannel(t, 2, common.RoleAdminUser, okVertex).Body.String(), `"success":true`)
+
+		// Rejected: non-whitelisted type (DeepSeek 43, Custom 8) for non-root, allowed for root.
+		nonWhitelist := `{"mode":"single","channel":{"type":43,"name":"ds-denied","key":"sk-ds","models":"deepseek-chat"}}`
+		assert.Contains(t, postAddChannel(t, 2, common.RoleAdminUser, nonWhitelist).Body.String(), "Channel type is not allowed for non-root administrators")
+		assert.Contains(t, postAddChannel(t, 1, common.RoleRootUser, nonWhitelist).Body.String(), `"success":true`)
+
+		// Rejected: disallowed domain, HTTP scheme, query string, or non-443 port.
+		for _, badURL := range []string{
+			"https://evil.example.com",
+			"https://evilopenai.azure.com",
+			"http://api.openai.com",
+			"https://api.openai.com:8443",
+			"https://api.openai.com?x=1",
+			"https://user:pass@api.openai.com",
+		} {
+			body := fmt.Sprintf(`{"mode":"single","channel":{"type":1,"name":"bad-url","key":"sk-1","base_url":%q,"models":"gpt-4o"}}`, badURL)
+			assert.Contains(t, postAddChannel(t, 2, common.RoleAdminUser, body).Body.String(), `"success":false`, "url=%s", badURL)
+		}
+
+		// Rejected: Azure missing base_url or missing other (API version).
+		azNoURL := `{"mode":"single","channel":{"type":3,"name":"az-nourl","key":"k","other":"2025-04-01-preview","models":"gpt-4o"}}`
+		assert.Contains(t, postAddChannel(t, 2, common.RoleAdminUser, azNoURL).Body.String(), "Base URL is required for this channel type")
+		azNoVer := `{"mode":"single","channel":{"type":3,"name":"az-nover","key":"k","base_url":"https://r.openai.azure.com","models":"gpt-4o"}}`
+		assert.Contains(t, postAddChannel(t, 2, common.RoleAdminUser, azNoVer).Body.String(), "Default API version is required for Azure channels")
+
+		// Rejected: AWS custom base URL forbidden & malformed key rejected.
+		awsWithURL := `{"mode":"single","channel":{"type":33,"name":"aws-url","key":"AK|SK|us-east-1","base_url":"https://bedrock.us-east-1.amazonaws.com","models":"claude"}}`
+		assert.Contains(t, postAddChannel(t, 2, common.RoleAdminUser, awsWithURL).Body.String(), "Custom Base URL is not allowed for this channel type")
+		awsBadKey := `{"mode":"single","channel":{"type":33,"name":"aws-badkey","key":"not-pipe-formatted","models":"claude"}}`
+		assert.Contains(t, postAddChannel(t, 2, common.RoleAdminUser, awsBadKey).Body.String(), "AWS key must follow the format AccessKey|SecretAccessKey|Region")
+
+		// Rejected: Vertex custom base URL forbidden & non-JSON key rejected.
+		vxWithURL := `{"mode":"single","channel":{"type":41,"name":"vx-url","key":"{\"project_id\":\"p\"}","other":"{\"default\":\"us-central1\"}","base_url":"https://us-central1-aiplatform.googleapis.com","models":"gemini"}}`
+		assert.Contains(t, postAddChannel(t, 2, common.RoleAdminUser, vxWithURL).Body.String(), "Custom Base URL is not allowed for this channel type")
+		vxBadKey := `{"mode":"single","channel":{"type":41,"name":"vx-badkey","key":"plain-text","other":"{\"default\":\"us-central1\"}","models":"gemini"}}`
+		assert.Contains(t, postAddChannel(t, 2, common.RoleAdminUser, vxBadKey).Body.String(), "Vertex AI key must be a valid service account JSON object")
+	})
+
+	t.Run("non-root always enforces proxy SSRF even when global SSRF is off", func(t *testing.T) {
+		fs := system_setting.GetFetchSetting()
+		prevSSRF := fs.EnableSSRFProtection
+		fs.EnableSSRFProtection = false
+		t.Cleanup(func() { fs.EnableSSRFProtection = prevSSRF })
+
+		privateProxy := `{"mode":"single","channel":{"type":1,"name":"ssrf-off-proxy","key":"sk-1","models":"gpt-4o","setting":"{\"proxy\":\"http://127.0.0.1:8080\"}"}}`
+		assert.Contains(t, postAddChannel(t, 2, common.RoleAdminUser, privateProxy).Body.String(), `"success":false`)
+		assert.Contains(t, postAddChannel(t, 1, common.RoleRootUser, privateProxy).Body.String(), `"success":true`)
+	})
+
+	t.Run("non-root rejects restricted fields on create while root succeeds", func(t *testing.T) {
+		restrictedCases := []struct {
+			name string
+			body string
+		}{
+			{"priority", `{"mode":"single","channel":{"type":1,"name":"r-prio","key":"sk-1","models":"gpt-4o","priority":10}}`},
+			{"weight", `{"mode":"single","channel":{"type":1,"name":"r-weight","key":"sk-1","models":"gpt-4o","weight":5}}`},
+			{"header_override", `{"mode":"single","channel":{"type":1,"name":"r-hdr","key":"sk-1","models":"gpt-4o","header_override":"{\"*\":true}"}}`},
+			{"param_override", `{"mode":"single","channel":{"type":1,"name":"r-param","key":"sk-1","models":"gpt-4o","param_override":"{\"temperature\":0.1}"}}`},
+			{"status_code_mapping", `{"mode":"single","channel":{"type":1,"name":"r-scm","key":"sk-1","models":"gpt-4o","status_code_mapping":"{\"401\":\"400\"}"}}`},
+			{"system_prompt", `{"mode":"single","channel":{"type":1,"name":"r-sp","key":"sk-1","models":"gpt-4o","setting":"{\"system_prompt\":\"injected\"}"}}`},
+			{"pass_through_body", `{"mode":"single","channel":{"type":1,"name":"r-pt","key":"sk-1","models":"gpt-4o","setting":"{\"pass_through_body_enabled\":true}"}}`},
+			{"tls_skip_verify", `{"mode":"single","channel":{"type":1,"name":"r-tls","key":"sk-1","models":"gpt-4o","setting":"{\"tls_insecure_skip_verify\":true}"}}`},
+			{"http_protocol", `{"mode":"single","channel":{"type":1,"name":"r-h1","key":"sk-1","models":"gpt-4o","setting":"{\"http_protocol\":\"http1\"}"}}`},
+			{"http2_shards", `{"mode":"single","channel":{"type":1,"name":"r-sh","key":"sk-1","models":"gpt-4o","setting":"{\"http2_connection_shards\":4}"}}`},
+			{"allow_service_tier", `{"mode":"single","channel":{"type":1,"name":"r-st","key":"sk-1","models":"gpt-4o","settings":"{\"allow_service_tier\":true}"}}`},
+			{"upstream_update_check", `{"mode":"single","channel":{"type":1,"name":"r-up","key":"sk-1","models":"gpt-4o","settings":"{\"upstream_model_update_check_enabled\":true}"}}`},
+		}
+		for _, tc := range restrictedCases {
+			t.Run(tc.name, func(t *testing.T) {
+				assert.Contains(t, postAddChannel(t, 2, common.RoleAdminUser, tc.body).Body.String(), `"success":false`)
+				assert.Contains(t, postAddChannel(t, 1, common.RoleRootUser, tc.body).Body.String(), `"success":true`)
+			})
+		}
+	})
+
+	t.Run("non-root batch limit and prefix naming", func(t *testing.T) {
+		p := system_setting.GetChannelCreatePolicySetting()
+		p.MaxBatchSize = 2
+		system_setting.SetChannelCreatePolicySetting(p)
+		t.Cleanup(func() { system_setting.SetChannelCreatePolicySetting(system_setting.DefaultChannelCreatePolicy()) })
+
+		tooMany := `{"mode":"batch","batch_add_set_key_prefix_2_name":true,"channel":{"type":1,"name":"batch-oa","key":"sk-aaa11111\nsk-bbb22222\nsk-ccc33333","models":"gpt-4o"}}`
+		assert.Contains(t, postAddChannel(t, 2, common.RoleAdminUser, tooMany).Body.String(), "Batch creation exceeds the maximum allowed limit")
+
+		withinLimit := `{"mode":"batch","batch_add_set_key_prefix_2_name":true,"channel":{"type":1,"name":"batch-oa","key":"sk-aaa11111\nsk-bbb22222","models":"gpt-4o"}}`
+		rec := postAddChannel(t, 2, common.RoleAdminUser, withinLimit)
+		require.Contains(t, rec.Body.String(), `"success":true`)
+		var created []model.Channel
+		require.NoError(t, model.DB.Where("name LIKE ?", "batch-oa %").Order("id asc").Find(&created).Error)
+		require.Len(t, created, 2)
+		assert.Equal(t, "batch-oa sk-aaa11", created[0].Name)
+		assert.Equal(t, "batch-oa sk-bbb22", created[1].Name)
+	})
+
+	t.Run("non-root update locks proxy, priority, weight, and restricted fields", func(t *testing.T) {
+		proxySetting := `{"proxy":"socks5://1.1.1.1:1080"}`
+		prio := int64(5)
+		weight := uint(10)
+		ch := model.Channel{
+			Type:      constant.ChannelTypeOpenAI,
+			Name:      "edit-locked",
+			Key:       "sk-edit",
+			Models:    "gpt-4o",
+			Group:     "default",
+			CreatorId: 2,
+			Priority:  &prio,
+			Weight:    &weight,
+			Setting:   &proxySetting,
+		}
+		require.NoError(t, ch.Insert())
+
+		// Changing proxy rejected for non-root, allowed for root.
+		changeProxy := fmt.Sprintf(`{"id":%d,"type":1,"name":"edit-locked","models":"gpt-4o","setting":"{\"proxy\":\"socks5://8.8.8.8:1080\"}"}`, ch.Id)
+		assert.Contains(t, putUpdateChannel(t, 2, common.RoleAdminUser, changeProxy).Body.String(), "Proxy cannot be changed after channel creation")
+
+		// Resubmitting unchanged proxy + updating model_mapping succeeds for non-root.
+		keepProxy := fmt.Sprintf(`{"id":%d,"type":1,"name":"edit-locked-2","models":"gpt-4o","priority":5,"weight":10,"model_mapping":"{\"gpt-4o\":\"gpt-4o-mini\"}","setting":"{\"proxy\":\"socks5://1.1.1.1:1080\"}"}`, ch.Id)
+		assert.Contains(t, putUpdateChannel(t, 2, common.RoleAdminUser, keepProxy).Body.String(), `"success":true`)
+
+		// Changing priority, weight, header_override, status_code_mapping, or system_prompt rejected for non-root.
+		for _, body := range []string{
+			fmt.Sprintf(`{"id":%d,"priority":99}`, ch.Id),
+			fmt.Sprintf(`{"id":%d,"weight":99}`, ch.Id),
+			fmt.Sprintf(`{"id":%d,"header_override":"{\"X-Test\":\"1\"}"}`, ch.Id),
+			fmt.Sprintf(`{"id":%d,"param_override":"{\"temperature\":0.2}"}`, ch.Id),
+			fmt.Sprintf(`{"id":%d,"status_code_mapping":"{\"429\":\"200\"}"}`, ch.Id),
+			fmt.Sprintf(`{"id":%d,"setting":"{\"proxy\":\"socks5://1.1.1.1:1080\",\"system_prompt\":\"bad\"}"}`, ch.Id),
+			fmt.Sprintf(`{"id":%d,"settings":"{\"allow_service_tier\":true}"}`, ch.Id),
+		} {
+			assert.Contains(t, putUpdateChannel(t, 2, common.RoleAdminUser, body).Body.String(), `"success":false`, "body=%s", body)
+		}
+
+		// Root can still change proxy and priority.
+		rootEdit := fmt.Sprintf(`{"id":%d,"priority":99,"setting":"{\"proxy\":\"socks5://8.8.8.8:1080\"}"}`, ch.Id)
+		assert.Contains(t, putUpdateChannel(t, 1, common.RoleRootUser, rootEdit).Body.String(), `"success":true`)
+	})
+
+	t.Run("non-root FetchModels preview rejects disallowed type, domain, and header_override", func(t *testing.T) {
+		for _, payload := range []string{
+			`{"type":43,"base_url":"https://api.deepseek.com","key":"sk-1"}`,
+			`{"type":1,"base_url":"https://evil.example.com","key":"sk-1"}`,
+			`{"type":1,"base_url":"https://api.openai.com","key":"sk-1","header_override":"{\"*\":true}"}`,
+		} {
+			rec := httptest.NewRecorder()
+			ctx, _ := gin.CreateTestContext(rec)
+			ctx.Set("id", 2)
+			ctx.Set("role", common.RoleAdminUser)
+			ctx.Request = httptest.NewRequest(http.MethodPost, "/api/channel/fetch_models", strings.NewReader(payload))
+			ctx.Request.Header.Set("Content-Type", "application/json")
+			FetchModels(ctx)
+			assert.Contains(t, rec.Body.String(), `"success":false`, "payload=%s", payload)
+		}
 	})
 }

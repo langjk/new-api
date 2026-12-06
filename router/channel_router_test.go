@@ -18,6 +18,7 @@ import (
 
 func TestChannelDefaultBaseURLsRequireReadPermission(t *testing.T) {
 	assertChannelRoutePermission(t, http.MethodGet, "/default_base_urls", authz.ChannelRead, controller.GetChannelDefaultBaseURLs)
+	assertChannelRoutePermission(t, http.MethodGet, "/create_policy", authz.ChannelRead, controller.GetChannelCreatePolicy)
 
 	gin.SetMode(gin.TestMode)
 	engine := gin.New()
@@ -25,6 +26,10 @@ func TestChannelDefaultBaseURLsRequireReadPermission(t *testing.T) {
 	recorder := httptest.NewRecorder()
 	engine.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/api/channel/default_base_urls", nil))
 	assert.Equal(t, http.StatusUnauthorized, recorder.Code)
+
+	policyRecorder := httptest.NewRecorder()
+	engine.ServeHTTP(policyRecorder, httptest.NewRequest(http.MethodGet, "/api/channel/create_policy", nil))
+	assert.Equal(t, http.StatusUnauthorized, policyRecorder.Code)
 }
 
 func TestChannelStatusRoutesUseExpectedPermissions(t *testing.T) {

@@ -61,6 +61,8 @@ type ChannelProviderPickerProps = {
   plugins: TaskPluginOption[]
   currentProvider?: ChannelProviderTarget | null
   canBindPlugin: boolean
+  allowedTypes?: number[]
+  allowCustomNumericType?: boolean
   loading: boolean
   failed: boolean
   disabled: boolean
@@ -73,8 +75,33 @@ export function ChannelProviderPicker(props: ChannelProviderPickerProps) {
   const shouldReduceMotion = useMediaQuery('(prefers-reduced-motion: reduce)')
   const [search, setSearch] = useState('')
   const [selectedFilter, setSelectedFilter] = useState('all')
-  const filter =
-    !props.canBindPlugin && selectedFilter === 'plugin' ? 'all' : selectedFilter
+  const allowedTypeSet = useMemo(
+    () =>
+      props.allowedTypes !== undefined ? new Set(props.allowedTypes) : null,
+    [props.allowedTypes]
+  )
+  const hasGatewayTypes = useMemo(
+    () =>
+      allowedTypeSet === null ||
+      allowedTypeSet.has(CHANNEL_TYPE_NEW_API) ||
+      allowedTypeSet.has(CHANNEL_TYPE_SUB2API),
+    [allowedTypeSet]
+  )
+  const hasCustomTypes = useMemo(
+    () =>
+      allowedTypeSet === null ||
+      allowedTypeSet.has(8) ||
+      allowedTypeSet.has(CHANNEL_TYPE_ADVANCED_CUSTOM),
+    [allowedTypeSet]
+  )
+  let filter = selectedFilter
+  if (
+    (!props.canBindPlugin && filter === 'plugin') ||
+    (!hasGatewayTypes && filter === 'gateway') ||
+    (!hasCustomTypes && filter === 'custom')
+  ) {
+    filter = 'all'
+  }
   const keyword = search.trim().toLocaleLowerCase()
   const options = useMemo(() => {
     const availablePlugins =
@@ -136,6 +163,25 @@ export function ChannelProviderPicker(props: ChannelProviderPickerProps) {
         // Keep legacy Zhipu available when editing existing channels.
         if (props.isCreating && option.value === 16) continue
         if (props.isCreating && option.value === 7) continue
+        if (
+          option.value === CHANNEL_TYPE_ADVANCED_CUSTOM &&
+          (props.isCreating ||
+            props.currentProvider?.kind !== 'builtin' ||
+            props.currentProvider.type !== CHANNEL_TYPE_ADVANCED_CUSTOM)
+        ) {
+          continue
+        }
+        if (
+          allowedTypeSet !== null &&
+          !allowedTypeSet.has(option.value) &&
+          !(
+            !props.isCreating &&
+            props.currentProvider?.kind === 'builtin' &&
+            props.currentProvider.type === option.value
+          )
+        ) {
+          continue
+        }
         if (replacedTypes.has(option.value)) continue
         const isCustom =
           option.value === 8 || option.value === CHANNEL_TYPE_ADVANCED_CUSTOM
@@ -181,6 +227,7 @@ export function ChannelProviderPicker(props: ChannelProviderPickerProps) {
       entry.searchText.toLocaleLowerCase().includes(keyword)
     )
   }, [
+    allowedTypeSet,
     filter,
     i18n.language,
     keyword,
@@ -195,6 +242,7 @@ export function ChannelProviderPicker(props: ChannelProviderPickerProps) {
 
   const customType = Number(search.trim())
   const canUseCustomType =
+    props.allowCustomNumericType !== false &&
     (filter === 'all' || filter === 'custom') &&
     /^\d+$/.test(search.trim()) &&
     Number.isSafeInteger(customType) &&
@@ -230,12 +278,16 @@ export function ChannelProviderPicker(props: ChannelProviderPickerProps) {
             {t('Plugins')}
           </TabsTrigger>
         )}
-        <TabsTrigger value='gateway' className='h-auto'>
-          {t('Gateways')}
-        </TabsTrigger>
-        <TabsTrigger value='custom' className='h-auto'>
-          {t('Custom')}
-        </TabsTrigger>
+        {hasGatewayTypes && (
+          <TabsTrigger value='gateway' className='h-auto'>
+            {t('Gateways')}
+          </TabsTrigger>
+        )}
+        {hasCustomTypes && (
+          <TabsTrigger value='custom' className='h-auto'>
+            {t('Custom')}
+          </TabsTrigger>
+        )}
       </TabsList>
       {/* Keep the search and command state when changing categories. */}
       <TabsContent

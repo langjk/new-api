@@ -125,6 +125,67 @@ test('editing an existing legacy Zhipu channel retains its selectable provider',
   expect(select).toHaveBeenCalledWith({ kind: 'builtin', type: 16 })
 })
 
+test('creation and non-58 editing hide Advanced Custom while existing type-58 channels retain it', async () => {
+  const user = userEvent.setup()
+  const select = vi.fn()
+  const view = render(
+    <ChannelProviderPicker
+      isCreating
+      currentProvider={{ kind: 'builtin', type: 58 }}
+      plugins={[]}
+      canBindPlugin
+      loading={false}
+      failed={false}
+      disabled={false}
+      onRetry={vi.fn()}
+      onSelect={select}
+    />
+  )
+  expect(screen.queryByRole('option', { name: /#58$/ })).not.toBeInTheDocument()
+  await user.click(screen.getByRole('tab', { name: 'Custom' }))
+  expect(screen.queryByRole('option', { name: /#58$/ })).not.toBeInTheDocument()
+  const search = screen.getByRole('combobox')
+  await user.type(search, '58')
+  expect(screen.queryByRole('option')).not.toBeInTheDocument()
+  await user.click(screen.getByRole('tab', { name: 'All' }))
+  expect(screen.queryByRole('option')).not.toBeInTheDocument()
+
+  view.rerender(
+    <ChannelProviderPicker
+      isCreating={false}
+      currentProvider={{ kind: 'builtin', type: 1 }}
+      plugins={[]}
+      canBindPlugin
+      loading={false}
+      failed={false}
+      disabled={false}
+      onRetry={vi.fn()}
+      onSelect={select}
+    />
+  )
+  expect(screen.queryByRole('option')).not.toBeInTheDocument()
+
+  view.rerender(
+    <ChannelProviderPicker
+      isCreating={false}
+      currentProvider={{ kind: 'builtin', type: 58 }}
+      plugins={[]}
+      canBindPlugin
+      loading={false}
+      failed={false}
+      disabled={false}
+      onRetry={vi.fn()}
+      onSelect={select}
+    />
+  )
+  const existing = screen.getByRole('option', {
+    name: 'Advanced Custom Built-in #58',
+  })
+  expect(existing).toHaveAttribute('aria-current', 'true')
+  await user.click(existing)
+  expect(select).toHaveBeenCalledWith({ kind: 'builtin', type: 58 })
+})
+
 test('Zhipu GLM uses the renamed Chinese label and remains searchable after changing language', async () => {
   const language = createInstance()
   await language.init({
@@ -548,6 +609,7 @@ test('custom providers have their own tab and keep the search when switching cat
   const user = userEvent.setup()
   render(
     <ChannelProviderPicker
+      currentProvider={{ kind: 'builtin', type: 58 }}
       plugins={plugins}
       canBindPlugin
       loading={false}
@@ -656,7 +718,7 @@ test('removing plugin binding permission returns an active plugin tab to all pro
     screen.queryByRole('option', { name: /Plugin/ })
   ).not.toBeInTheDocument()
   expect(
-    screen.getByRole('option', { name: 'Advanced Custom Built-in #58' })
+    screen.getByRole('option', { name: 'OpenAI Built-in #1' })
   ).toBeVisible()
 })
 
@@ -703,6 +765,7 @@ test('deprecated and flexible integration badges preserve provider selection and
   const select = vi.fn()
   const user = userEvent.setup()
   const props = {
+    currentProvider: { kind: 'builtin' as const, type: 58 },
     plugins: [],
     canBindPlugin: false,
     loading: false,

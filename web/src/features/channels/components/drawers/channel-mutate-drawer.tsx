@@ -60,7 +60,6 @@ import {
   sideDrawerFooterClassName,
   sideDrawerFormClassName,
   sideDrawerHeaderClassName,
-  sideDrawerSwitchItemClassName,
 } from '@/components/drawer-layout'
 import { EmptyState } from '@/components/empty-state'
 import { ErrorState } from '@/components/error-state'
@@ -133,6 +132,7 @@ import { useAuthStore } from '@/stores/auth-store'
 import {
   getAllModels,
   getChannel,
+  getChannelCreatePolicy,
   getChannelDefaultBaseURLs,
   getGroups,
   getPrefillGroups,
@@ -194,6 +194,11 @@ import {
   type ChannelConfigurationSection,
   type ChannelProviderTarget,
 } from '../../lib/channel-configuration'
+import {
+  DEFAULT_CHANNEL_CREATE_POLICY,
+  findChannelProviderPolicy,
+  validateNonRootBaseUrl,
+} from '../../lib/channel-create-policy'
 import { getDefaultChannelModels } from '../../lib/channel-form'
 import {
   getChannelPluginExtensions,
@@ -469,7 +474,9 @@ export function ChannelMutateDrawer({
     ADMIN_PERMISSION_RESOURCES.TASK_PLUGIN,
     ADMIN_PERMISSION_ACTIONS.BIND
   )
-  const canRevealChannelKey = currentUser?.role === ROLE.SUPER_ADMIN
+  const isSuperAdmin = currentUser?.role === ROLE.SUPER_ADMIN
+  const isNonRootRestricted = !isSuperAdmin
+  const canRevealChannelKey = isSuperAdmin
   const [isCodexCredentialRefreshing, setIsCodexCredentialRefreshing] =
     useState(false)
   const initialModelsRef = useRef<string[]>([])
@@ -586,6 +593,21 @@ export function ChannelMutateDrawer({
     staleTime: 5 * 60 * 1000,
   })
 
+  const { data: createPolicyData } = useQuery({
+    queryKey: channelsQueryKeys.createPolicy(),
+    queryFn: () => getChannelCreatePolicy().catch(() => null),
+    enabled: open && isNonRootRestricted,
+    staleTime: 5 * 60 * 1000,
+  })
+  const effectiveCreatePolicy = createPolicyData ?? DEFAULT_CHANNEL_CREATE_POLICY
+  const allowedNonRootTypes = useMemo(
+    () =>
+      isNonRootRestricted
+        ? effectiveCreatePolicy.providers.map((provider) => provider.type)
+        : undefined,
+    [isNonRootRestricted, effectiveCreatePolicy.providers]
+  )
+
   // Fetch channel details if editing
   const {
     data: channelData,
@@ -643,6 +665,17 @@ export function ChannelMutateDrawer({
   const keyMode = formValues.key_mode
   const currentGroups = formValues.group
   const currentType = formValues.type
+  const currentProviderPolicy = useMemo(
+    () =>
+      isNonRootRestricted
+        ? findChannelProviderPolicy(effectiveCreatePolicy, currentType)
+        : undefined,
+    [isNonRootRestricted, effectiveCreatePolicy, currentType]
+  )
+  const baseUrlForbiddenForNonRoot =
+    isNonRootRestricted && currentProviderPolicy?.base_url_mode === 'forbidden'
+  const baseUrlRequiredForNonRoot =
+    isNonRootRestricted && currentProviderPolicy?.base_url_mode === 'required'
   const defaultChannelModels = getDefaultChannelModels(currentType)
   const baseUrlPlaceholder = [CHANNEL_TYPE_VLLM, CHANNEL_TYPE_SGLANG].includes(
     currentType
@@ -692,7 +725,7 @@ export function ChannelMutateDrawer({
         shouldDirty: true,
         shouldValidate: true,
       })
-      if (!isEditing) {
+      if (!isEditing && !baseUrlForbiddenForNonRoot) {
         form.setValue('base_url', connectionInfo.url, {
           shouldDirty: true,
           shouldValidate: true,
@@ -701,7 +734,7 @@ export function ChannelMutateDrawer({
       setClipboardConnectionInfo(null)
       toast.success(t('Connection info filled in'))
     },
-    [form, isEditing, t]
+    [baseUrlForbiddenForNonRoot, form, isEditing, t]
   )
 
   const pasteConnectionInfoFromClipboard = useCallback(async () => {
@@ -886,8 +919,16 @@ export function ChannelMutateDrawer({
       if (!canEditSensitive) return
       if (
         isEditing &&
-        (channelData?.data?.type === CHANNEL_TYPE_TASK_PLUGIN ||
+        (!canRevealChannelKey ||
+          channelData?.data?.type === CHANNEL_TYPE_TASK_PLUGIN ||
           target.kind === 'plugin')
+      ) {
+        return
+      }
+      if (
+        target.kind === 'builtin' &&
+        target.type === CHANNEL_TYPE_ADVANCED_CUSTOM &&
+        (!isEditing || channelData?.data?.type !== CHANNEL_TYPE_ADVANCED_CUSTOM)
       ) {
         return
       }
@@ -1748,6 +1789,62 @@ export function ChannelMutateDrawer({
         return
       }
 
+      if (isNonRootRestricted && !isEditing) {
+        const policyForType = findChannelProviderPolicy(
+          effectiveCreatePolicy,
+          data.type
+        )
+        const baseUrlError = validateNonRootBaseUrl(
+          data.base_url,
+          policyForType
+        )
+        if (baseUrlError) {
+          form.setError('base_url', {
+            type: 'manual',
+            message: t(baseUrlError),
+          })
+          setConfigurationSection('connection')
+          setPendingErrorFocus('base_url')
+          toast.error(t(baseUrlError))
+          return
+        }
+        if (data.type === 3 && !data.other?.trim()) {
+          const message = t('Default API version is required for Azure channels')
+          form.setError('other', { type: 'manual', message })
+          setConfigurationSection('connection')
+          setPendingErrorFocus('other')
+          toast.error(message)
+          return
+        }
+        if (data.multi_key_mode === 'batch') {
+          let batchCount = 0
+          if (data.type === 41 && data.vertex_key_type !== 'api_key') {
+            try {
+              const parsed = JSON.parse(data.key || '[]')
+              batchCount = Array.isArray(parsed) ? parsed.length : 0
+            } catch {
+              batchCount = 0
+            }
+          } else {
+            batchCount = String(data.key || '')
+              .split('\n')
+              .map((line) => line.trim())
+              .filter(Boolean).length
+          }
+          if (batchCount > effectiveCreatePolicy.max_batch_size) {
+            const message = t(
+              'Batch creation exceeds the maximum allowed limit of {{limit}} channels',
+              { limit: effectiveCreatePolicy.max_batch_size }
+            )
+            form.setError('key', { type: 'manual', message })
+            setConfigurationSection('connection')
+            setPendingErrorFocus('key')
+            toast.error(message)
+            return
+          }
+        }
+      }
+
       if (sensitiveLocked) {
         const dirtyFields = form.formState.dirtyFields as Partial<
           Record<keyof ChannelFormValues, unknown>
@@ -1900,6 +1997,8 @@ export function ChannelMutateDrawer({
       confirmMissingModelMappings,
       confirmStatusCodeRisk,
       channelMutation,
+      effectiveCreatePolicy,
+      isNonRootRestricted,
       t,
     ]
   )
@@ -1961,6 +2060,7 @@ export function ChannelMutateDrawer({
     [onOpenChange, form, isSubmitting, showProviderPicker, providerTarget]
   )
 
+  const proxyLockedForNonRoot = isEditing && isNonRootRestricted
   const proxyFields = (
     <FormField
       control={form.control}
@@ -1969,12 +2069,19 @@ export function ChannelMutateDrawer({
         <FormItem>
           <FormLabel>{t('Proxy Address')}</FormLabel>
           <FormControl>
-            <Input placeholder={t('socks5://user:pass@host:port')} {...field} />
+            <Input
+              readOnly={proxyLockedForNonRoot}
+              disabled={proxyLockedForNonRoot}
+              placeholder={t('socks5://user:pass@host:port')}
+              {...field}
+            />
           </FormControl>
           <FormDescription>
-            {t(
-              'Network proxy for this channel (supports HTTP, HTTPS, SOCKS5, and SOCKS5H)'
-            )}
+            {proxyLockedForNonRoot
+              ? t('Proxy cannot be changed after channel creation')
+              : t(
+                  'Network proxy for this channel (supports HTTP, HTTPS, SOCKS5, and SOCKS5H)'
+                )}
           </FormDescription>
           <FormMessage />
         </FormItem>
@@ -2367,49 +2474,53 @@ export function ChannelMutateDrawer({
         icon={<Route className='h-3.5 w-3.5' />}
         iconTone='info'
       />
-      <div className='grid gap-4 sm:grid-cols-2'>
-        <FormField
-          control={form.control}
-          name='priority'
-          render={({ field }) => (
-            <FormItem>
-              <FormLabel>{t('Priority')}</FormLabel>
-              <FormControl>
-                <Input
-                  type='number'
-                  placeholder='0'
-                  {...field}
-                  onChange={(e) => field.onChange(Number(e.target.value))}
-                />
-              </FormControl>
-              <FormDescription>
-                {t(FIELD_DESCRIPTIONS.PRIORITY)}
-              </FormDescription>
-              <FormMessage />
-            </FormItem>
-          )}
-        />
+      {!isNonRootRestricted && (
+        <div className='grid gap-4 sm:grid-cols-2'>
+          <FormField
+            control={form.control}
+            name='priority'
+            render={({ field }) => (
+              <FormItem>
+                <FormLabel>{t('Priority')}</FormLabel>
+                <FormControl>
+                  <Input
+                    type='number'
+                    placeholder='0'
+                    {...field}
+                    onChange={(e) => field.onChange(Number(e.target.value))}
+                  />
+                </FormControl>
+                <FormDescription>
+                  {t(FIELD_DESCRIPTIONS.PRIORITY)}
+                </FormDescription>
+                <FormMessage />
+              </FormItem>
+            )}
+          />
 
-        <FormField
-          control={form.control}
-          name='weight'
-          render={({ field }) => (
-            <FormItem>
-              <FormLabel>{t('Weight')}</FormLabel>
-              <FormControl>
-                <Input
-                  type='number'
-                  placeholder='0'
-                  {...field}
-                  onChange={(e) => field.onChange(Number(e.target.value))}
-                />
-              </FormControl>
-              <FormDescription>{t(FIELD_DESCRIPTIONS.WEIGHT)}</FormDescription>
-              <FormMessage />
-            </FormItem>
-          )}
-        />
-      </div>
+          <FormField
+            control={form.control}
+            name='weight'
+            render={({ field }) => (
+              <FormItem>
+                <FormLabel>{t('Weight')}</FormLabel>
+                <FormControl>
+                  <Input
+                    type='number'
+                    placeholder='0'
+                    {...field}
+                    onChange={(e) => field.onChange(Number(e.target.value))}
+                  />
+                </FormControl>
+                <FormDescription>
+                  {t(FIELD_DESCRIPTIONS.WEIGHT)}
+                </FormDescription>
+                <FormMessage />
+              </FormItem>
+            )}
+          />
+        </div>
+      )}
 
       <FormField
         control={form.control}
@@ -2761,31 +2872,6 @@ export function ChannelMutateDrawer({
             )}
           />
         </div>
-
-        {!isEditing && (
-          <FormField
-            control={form.control}
-            name='status'
-            render={({ field }) => (
-              <FormItem className={sideDrawerSwitchItemClassName()}>
-                <div className='flex flex-col gap-0.5'>
-                  <FormLabel>{t('Enabled')}</FormLabel>
-                  <FormDescription className='text-xs'>
-                    {t('Enable or disable this channel')}
-                  </FormDescription>
-                </div>
-                <FormControl>
-                  <Switch
-                    checked={field.value === 1}
-                    onCheckedChange={(checked) =>
-                      field.onChange(checked ? 1 : 2)
-                    }
-                  />
-                </FormControl>
-              </FormItem>
-            )}
-          />
-        )}
 
         {currentType === 1 && (
           <fieldset disabled={sensitiveLocked} className='disabled:opacity-60'>
@@ -3782,6 +3868,43 @@ export function ChannelMutateDrawer({
     </div>
   )
 
+  const allowedBaseUrlRulesCard =
+    isNonRootRestricted &&
+    currentProviderPolicy &&
+    currentProviderPolicy.base_url_mode !== 'forbidden' &&
+    currentProviderPolicy.allowed_domains.length > 0 ? (
+      <div className='border-border/60 bg-muted/20 mt-2 space-y-2 rounded-lg border p-3'>
+        <div className='text-foreground text-xs font-medium'>
+          {t('Allowed Base URLs')}
+        </div>
+        <p className='text-muted-foreground text-xs'>
+          {currentProviderPolicy.base_url_mode === 'required'
+            ? t(
+                'Required. Must use HTTPS and match one of the allowed domain suffix rules below.'
+              )
+            : t(
+                'Optional (leave empty for the official default). Custom URLs must use HTTPS and match one of the allowed domain suffix rules below.'
+              )}
+        </p>
+        <div className='space-y-1.5'>
+          <div className='text-muted-foreground text-xs'>
+            {t('Domain suffix rules')}
+          </div>
+          <div className='flex flex-wrap gap-1.5'>
+            {currentProviderPolicy.allowed_domains.map((domain) => (
+              <Badge
+                key={domain}
+                variant='secondary'
+                className='font-mono text-xs font-normal'
+              >
+                {domain}
+              </Badge>
+            ))}
+          </div>
+        </div>
+      </div>
+    ) : null
+
   const connectionSection = (
     <div className='scroll-mt-4'>
       <ChannelApiAccessSection>
@@ -3837,6 +3960,7 @@ export function ChannelMutateDrawer({
                       <FormDescription>
                         {t('Your Azure OpenAI endpoint URL')}
                       </FormDescription>
+                      {allowedBaseUrlRulesCard}
                       <FormMessage />
                     </FormItem>
                   )}
@@ -4469,35 +4593,39 @@ export function ChannelMutateDrawer({
             )}
 
             {/* General base_url for other types */}
-            {![3, 8, 22, 36, 45].includes(currentType) && (
-              <FormField
-                control={form.control}
-                name='base_url'
-                render={({ field }) => (
-                  <FormItem>
-                    <FormLabel
-                      required={
-                        currentType === CHANNEL_TYPE_TASK_PLUGIN ||
-                        currentType === CHANNEL_TYPE_VLLM ||
-                        currentType === CHANNEL_TYPE_SGLANG
-                      }
-                    >
-                      {t('Base URL')}
-                    </FormLabel>
-                    <FormControl>
-                      <Input
-                        readOnly={isEditing}
-                        placeholder={baseUrlPlaceholder}
-                        {...field}
-                      />
-                    </FormControl>
-                    {currentType !== CHANNEL_TYPE_TASK_PLUGIN && (
-                      <FormDescription>
-                        {t(
-                          'Custom API base URL. For official channels, New API has built-in addresses. Only fill this for third-party proxy sites or special endpoints. Do not add /v1 or trailing slash.'
+            {![3, 8, 22, 36, 45].includes(currentType) &&
+              !baseUrlForbiddenForNonRoot && (
+                <FormField
+                  control={form.control}
+                  name='base_url'
+                  render={({ field }) => (
+                    <FormItem>
+                      <FormLabel
+                        required={
+                          baseUrlRequiredForNonRoot ||
+                          currentType === CHANNEL_TYPE_TASK_PLUGIN ||
+                          currentType === CHANNEL_TYPE_VLLM ||
+                          currentType === CHANNEL_TYPE_SGLANG
+                        }
+                      >
+                        {t('Base URL')}
+                      </FormLabel>
+                      <FormControl>
+                        <Input
+                          readOnly={isEditing}
+                          placeholder={baseUrlPlaceholder}
+                          {...field}
+                        />
+                      </FormControl>
+                      {currentType !== CHANNEL_TYPE_TASK_PLUGIN &&
+                        !allowedBaseUrlRulesCard && (
+                          <FormDescription>
+                            {t(
+                              'Custom API base URL. For official channels, New API has built-in addresses. Only fill this for third-party proxy sites or special endpoints. Do not add /v1 or trailing slash.'
+                            )}
+                          </FormDescription>
                         )}
-                      </FormDescription>
-                    )}
+                      {allowedBaseUrlRulesCard}
                     {currentType === CHANNEL_TYPE_TASK_PLUGIN &&
                       !boundTaskPlugin?.baseUrl && (
                         <FormDescription>
@@ -4765,16 +4893,26 @@ export function ChannelMutateDrawer({
                               </span>
                             )}
                             {!isEditing && isBatchMode && (
-                              <Button
-                                type='button'
-                                variant='outline'
-                                size='sm'
-                                onClick={handleDeduplicateKeys}
-                                className='w-fit'
-                              >
-                                <Trash2 className='mr-2 h-4 w-4' />
-                                {t('Remove Duplicates')}
-                              </Button>
+                              <div className='flex flex-wrap items-center gap-2'>
+                                <Button
+                                  type='button'
+                                  variant='outline'
+                                  size='sm'
+                                  onClick={handleDeduplicateKeys}
+                                  className='w-fit'
+                                >
+                                  <Trash2 className='mr-2 h-4 w-4' />
+                                  {t('Remove Duplicates')}
+                                </Button>
+                                {isNonRootRestricted && (
+                                  <span className='text-muted-foreground text-xs'>
+                                    {t('Maximum {{limit}} keys per batch', {
+                                      limit:
+                                        effectiveCreatePolicy.max_batch_size,
+                                    })}
+                                  </span>
+                                )}
+                              </div>
                             )}
                           </span>
                         </FormDescription>
@@ -5046,8 +5184,13 @@ export function ChannelMutateDrawer({
   } else {
     formContent = (
       <ChannelConfiguration
-        section={configurationSection}
+        section={
+          isNonRootRestricted && configurationSection === 'request'
+            ? 'connection'
+            : configurationSection
+        }
         onSectionChange={setConfigurationSection}
+        hideRequestSection={isNonRootRestricted}
         statuses={configuration.sections}
         badges={{
           routing: {
@@ -5063,7 +5206,7 @@ export function ChannelMutateDrawer({
         }
         models={modelsSection}
         quickOptions={
-          viewportWide ? null : (
+          isNonRootRestricted || viewportWide ? null : (
             <ChannelQuickOptions
               forceAutoBan={!isEditing}
               channelType={currentType}
@@ -5088,40 +5231,42 @@ export function ChannelMutateDrawer({
           </>
         }
         request={
-          <>
-            {overrideFields}
-            <div
-              role='group'
-              aria-label={t('Request processing')}
-              className={channelConfigurationBlockClassName(
-                configuration.blocks.requestProcessing,
-                'space-y-4'
-              )}
-            >
-              <CardHeading
-                status={configuration.blocks.requestProcessing}
-                title={t('Request processing')}
-                icon={<Settings className='size-4' />}
-              />
-              <fieldset
-                disabled={sensitiveLocked}
-                className='space-y-4 disabled:opacity-60'
+          isNonRootRestricted ? undefined : (
+            <>
+              {overrideFields}
+              <div
+                role='group'
+                aria-label={t('Request processing')}
+                className={channelConfigurationBlockClassName(
+                  configuration.blocks.requestProcessing,
+                  'space-y-4'
+                )}
               >
-                <ResponsesWebSocketSetting
-                  channelType={currentType}
-                  supported={responsesWebsocketSupported}
-                  disabled={sensitiveLocked || isSubmitting}
+                <CardHeading
+                  status={configuration.blocks.requestProcessing}
+                  title={t('Request processing')}
+                  icon={<Settings className='size-4' />}
                 />
-                {formatFields}
-                {ollamaOpenAIChatFields}
-                {thinkingFields}
-                {passthroughFields}
-                {systemPromptFields}
-                {systemPromptOverrideFields}
-              </fieldset>
-            </div>
-            {fieldPassthroughFields}
-          </>
+                <fieldset
+                  disabled={sensitiveLocked}
+                  className='space-y-4 disabled:opacity-60'
+                >
+                  <ResponsesWebSocketSetting
+                    channelType={currentType}
+                    supported={responsesWebsocketSupported}
+                    disabled={sensitiveLocked || isSubmitting}
+                  />
+                  {formatFields}
+                  {ollamaOpenAIChatFields}
+                  {thinkingFields}
+                  {passthroughFields}
+                  {systemPromptFields}
+                  {systemPromptOverrideFields}
+                </fieldset>
+              </div>
+              {fieldPassthroughFields}
+            </>
+          )
         }
         other={
           <>
@@ -5142,14 +5287,14 @@ export function ChannelMutateDrawer({
                 disabled={sensitiveLocked}
                 className='space-y-4 disabled:opacity-60'
               >
-                {taskPollingFields}
+                {!isNonRootRestricted && taskPollingFields}
                 {proxyFields}
-                {httpProtocolFields}
-                {httpShardsFields}
-                {tlsInsecureSkipVerifyFields}
+                {!isNonRootRestricted && httpProtocolFields}
+                {!isNonRootRestricted && httpShardsFields}
+                {!isNonRootRestricted && tlsInsecureSkipVerifyFields}
               </fieldset>
             </div>
-            {upstreamModelDetectionFields}
+            {!isNonRootRestricted && upstreamModelDetectionFields}
             {notesFields}
           </>
         }
@@ -5204,8 +5349,9 @@ export function ChannelMutateDrawer({
                       disabled={
                         isSubmitting ||
                         (isEditing &&
-                          channelData?.data?.type ===
-                            CHANNEL_TYPE_TASK_PLUGIN) ||
+                          (!canRevealChannelKey ||
+                            channelData?.data?.type ===
+                              CHANNEL_TYPE_TASK_PLUGIN)) ||
                         (!showProviderPicker &&
                           (!canEditSensitive ||
                             (isEditing && !channelData?.data)))
@@ -5278,7 +5424,8 @@ export function ChannelMutateDrawer({
                     {description}
                   </SheetDescription>
                 </div>
-                {viewportWide &&
+                {!isNonRootRestricted &&
+                  viewportWide &&
                   !showProviderPicker &&
                   !channelError &&
                   !isChannelDetailLoading && (
@@ -5304,7 +5451,11 @@ export function ChannelMutateDrawer({
               isCreating={!isEditing}
               plugins={taskPluginOptionsQuery.data ?? []}
               currentProvider={providerTarget}
-              canBindPlugin={canBindTaskPlugin && !isEditing}
+              canBindPlugin={
+                canBindTaskPlugin && !isEditing && !isNonRootRestricted
+              }
+              allowedTypes={allowedNonRootTypes}
+              allowCustomNumericType={!isNonRootRestricted}
               loading={taskPluginOptionsQuery.isLoading}
               failed={taskPluginOptionsQuery.isError}
               disabled={isSubmitting || !canEditSensitive}

@@ -15,6 +15,7 @@ import (
 	"github.com/QuantumNous/new-api/service/authz"
 	"github.com/QuantumNous/new-api/setting/config"
 	"github.com/QuantumNous/new-api/setting/request_plugin_setting"
+	"github.com/QuantumNous/new-api/setting/system_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
@@ -183,6 +184,15 @@ func putUpdateChannel(t *testing.T, userID, role int, body string) *httptest.Res
 
 func TestNewAPIChannelPluginBindingsRequireBindPermission(t *testing.T) {
 	setupTaskPluginBindChannelTest(t)
+	previousPolicy := system_setting.GetChannelCreatePolicySetting()
+	t.Cleanup(func() { system_setting.SetChannelCreatePolicySetting(previousPolicy) })
+	policy := previousPolicy
+	policy.Providers = append(policy.Providers, system_setting.ChannelProviderPolicy{
+		Type:           constant.ChannelTypeNewAPI,
+		BaseURLMode:    system_setting.ChannelBaseURLRequired,
+		AllowedDomains: []string{"gateway.example"},
+	})
+	system_setting.SetChannelCreatePolicySetting(policy)
 	const key = "gateway-bind"
 	source := `
 export const meta = {apiVersion: 1, key: "gateway-bind", name: "Gateway", version: "1.0.0", author: {name: "Test"}, models: ["gateway-doc"], fetchMode: "per_task", upstreams: ["vendor", "new_api"]};
