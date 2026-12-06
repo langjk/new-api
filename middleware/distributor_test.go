@@ -12,10 +12,12 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	appdto "github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/setting/model_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
@@ -618,4 +620,24 @@ func TestSharedEndpointRebindsToBoundNewAPIExtension(t *testing.T) {
 	require.Nil(t, SetupContextForSelectedChannel(c, channel, "task-model"))
 	assert.Equal(t, "alpha", c.GetString("task_plugin_key"), "the first bound candidate executes regardless of the earlier pin")
 	assert.Equal(t, "alpha", c.MustGet(jsplugin.ContextKeyPinnedEndpoint).(jsplugin.PinnedEndpoint).Plugin.Meta.Key)
+}
+
+func TestDistributeEnforcesTokenModelLimitWhenPinned(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"gpt-4o"}`))
+	c.Request.Header.Set("Content-Type", "application/json")
+	c.Set("token_model_limit_enabled", true)
+	c.Set("token_model_limit", map[string]bool{"gpt-4o-mini": true})
+	service.GetChannelConstraints(c).AddPin(appdto.ChannelPin{
+		ChannelId: 99,
+		Source:    appdto.PinSourceToken,
+		Rank:      appdto.PinRankToken,
+		RetryMode: appdto.PinRetrySingleAttempt,
+	})
+
+	Distribute()(c)
+	assert.Equal(t, http.StatusForbidden, rec.Code)
+	assert.True(t, c.IsAborted())
 }

@@ -172,7 +172,9 @@ func TestLogExportRules(t *testing.T) {
 
 		assert.Equal(t, false, callLogHandler(t, GetUserLogs, 1, common.RoleCommonUser, tooLong)[0]["success"])
 		assert.Equal(t, false, callLogHandler(t, GetLogsSelfStat, 1, common.RoleCommonUser, tooLong)[0]["success"])
-		assert.Equal(t, true, callLogHandler(t, GetUserLogs, 3, common.RoleAdminUser, tooLong)[0]["success"], "administrators search their own logs without a limit")
+		assert.Equal(t, false, callLogHandler(t, GetUserLogs, 3, common.RoleAdminUser, tooLong)[0]["success"], "non-root administrators obey the personal log time range limit")
+		assert.Equal(t, false, callLogHandler(t, GetLogsSelfStat, 3, common.RoleAdminUser, tooLong)[0]["success"], "non-root administrators obey the personal stat time range limit")
+		assert.Equal(t, true, callLogHandler(t, GetUserLogs, 3, common.RoleRootUser, tooLong)[0]["success"], "root searches own logs without a limit")
 
 		// The dashboard follows the same range instead of its old one-month limit.
 		fortyDays := fmt.Sprintf("start_timestamp=%d&end_timestamp=%d", now-40*24*3600, now)
@@ -197,7 +199,16 @@ func TestLogExportRules(t *testing.T) {
 		disabled := callLogHandler(t, ExportUserLogs, 1, common.RoleCommonUser, recent)
 		require.Len(t, disabled, 1)
 		assert.Equal(t, "Log export is disabled", disabled[0]["message_key"])
-		assert.Equal(t, true, callLogHandler(t, ExportUserLogs, 3, common.RoleAdminUser, recent)[0]["success"], "administrators export their own logs even when users cannot")
+		assert.Equal(t, false, callLogHandler(t, ExportUserLogs, 3, common.RoleAdminUser, recent)[0]["success"], "non-root administrators obey user export switch")
+		assert.Equal(t, true, callLogHandler(t, ExportUserLogs, 3, common.RoleRootUser, recent)[0]["success"], "root exports own logs even when user export is disabled")
+	})
+
+	t.Run("self stat ignores channel filter", func(t *testing.T) {
+		allStat := callLogHandler(t, GetLogsSelfStat, 1, common.RoleCommonUser, recent)[0]
+		require.Equal(t, true, allStat["success"])
+		filteredStat := callLogHandler(t, GetLogsSelfStat, 1, common.RoleCommonUser, recent+"&channel=99999")[0]
+		require.Equal(t, true, filteredStat["success"])
+		assert.Equal(t, allStat["data"], filteredStat["data"], "channel query param must not probe backend channel ids")
 	})
 
 	t.Run("one export per user", func(t *testing.T) {

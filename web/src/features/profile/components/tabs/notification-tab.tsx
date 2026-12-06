@@ -74,7 +74,7 @@ export function NotificationTab({
 }: NotificationTabProps) {
   const { t } = useTranslation()
   const role = profile?.role ?? 0
-  const isAdmin = role >= ROLE.ADMIN
+  const isRoot = role >= ROLE.SUPER_ADMIN
   const [loading, setLoading] = useState(false)
   const [settings, setSettings] = useState(() => normalizeUserSettings())
   const [thresholdInput, setThresholdInput] = useState('')
@@ -132,13 +132,13 @@ export function NotificationTab({
 
   return (
     <div className='space-y-4 sm:space-y-6'>
-      {!quotaRemindEnabled && !isAdmin && (
+      {!quotaRemindEnabled && !isRoot && (
         <p className='text-muted-foreground text-sm'>
           {t('No notifications are available to you right now')}
         </p>
       )}
 
-      {(quotaRemindEnabled || isAdmin) && (
+      {(quotaRemindEnabled || isRoot) && (
         <>
           {/* Notification Type */}
           <div className='space-y-2.5'>
@@ -371,7 +371,7 @@ export function NotificationTab({
                   )}
                 </>
               )}
-              {isAdmin && (
+              {isRoot && (
                 <>
                   <SettingsSwitchField
                     controlId='channelNotify'

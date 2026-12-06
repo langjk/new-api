@@ -41,6 +41,12 @@ export const Route = createFileRoute('/_authenticated/dashboard/$section')({
         throw redirect({ to: '/403' })
       }
     }
+    if (params.section === 'totals') {
+      const { auth } = useAuthStore.getState()
+      if (!auth.user || auth.user.role < ROLE.ADMIN) {
+        throw redirect({ to: '/403' })
+      }
+    }
   },
   component: Dashboard,
 })

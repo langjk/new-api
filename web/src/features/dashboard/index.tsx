@@ -257,12 +257,16 @@ export function Dashboard() {
 
   const meta = SECTION_META[activeSection] ?? SECTION_META.overview
   const isAdmin = Boolean(userRole && userRole >= ROLE.SUPER_ADMIN)
+  const canViewChannelTotals = Boolean(userRole && userRole >= ROLE.ADMIN)
   const visibleSections = useMemo(
     () =>
       DASHBOARD_SECTION_IDS.filter(
-        (section) => section !== 'overview' && (section !== 'users' || isAdmin)
+        (section) =>
+          section !== 'overview' &&
+          (section !== 'users' || isAdmin) &&
+          (section !== 'totals' || canViewChannelTotals)
       ),
-    [isAdmin]
+    [canViewChannelTotals, isAdmin]
   )
   const handleSectionChange = useCallback(
     (section: string) => {
@@ -380,11 +384,13 @@ export function Dashboard() {
                   </Suspense>
                 </FadeIn>
               )}
-              <FadeIn delay={0.1}>
-                <Suspense fallback={<ModelChartsFallback />}>
-                  <LazyDownstreamDistributionCharts filters={modelFilters} />
-                </Suspense>
-              </FadeIn>
+              {isAdmin && (
+                <FadeIn delay={0.1}>
+                  <Suspense fallback={<ModelChartsFallback />}>
+                    <LazyDownstreamDistributionCharts filters={modelFilters} />
+                  </Suspense>
+                </FadeIn>
+              )}
               <FadeIn delay={0.15}>
                 <Suspense fallback={<ModelChartsFallback />}>
                   <LazyModelCharts

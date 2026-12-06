@@ -75,7 +75,7 @@ func GetAllLogs(c *gin.Context) {
 func GetUserLogs(c *gin.Context) {
 	pageInfo := common.GetPageQuery(c)
 	filter := logFilterFromQuery(c, false)
-	if c.GetInt("role") < common.RoleAdminUser {
+	if c.GetInt("role") < common.RoleRootUser {
 		startTimestamp, err := limitLogTimeRange(filter.StartTimestamp, filter.EndTimestamp)
 		if err != nil {
 			common.ApiError(c, err)
@@ -101,7 +101,7 @@ func ExportAllLogs(c *gin.Context) {
 
 // ExportUserLogs streams the caller's own logs matching the search.
 func ExportUserLogs(c *gin.Context) {
-	if c.GetInt("role") < common.RoleAdminUser && !operation_setting.GetLogSetting().UserExportEnabled {
+	if c.GetInt("role") < common.RoleRootUser && !operation_setting.GetLogSetting().UserExportEnabled {
 		common.ApiErrorT(c, "Log export is disabled")
 		return
 	}
@@ -240,7 +240,7 @@ func GetLogsSelfStat(c *gin.Context) {
 	logType, _ := strconv.Atoi(c.Query("type"))
 	startTimestamp, _ := strconv.ParseInt(c.Query("start_timestamp"), 10, 64)
 	endTimestamp, _ := strconv.ParseInt(c.Query("end_timestamp"), 10, 64)
-	if c.GetInt("role") < common.RoleAdminUser {
+	if c.GetInt("role") < common.RoleRootUser {
 		var err error
 		if startTimestamp, err = limitLogTimeRange(startTimestamp, endTimestamp); err != nil {
 			common.ApiError(c, err)
@@ -249,9 +249,8 @@ func GetLogsSelfStat(c *gin.Context) {
 	}
 	tokenName := c.Query("token_name")
 	modelName := c.Query("model_name")
-	channel, _ := strconv.Atoi(c.Query("channel"))
 	group := c.Query("group")
-	quotaNum, err := model.SumUsedQuota(logType, startTimestamp, endTimestamp, modelName, username, tokenName, channel, group)
+	quotaNum, err := model.SumUsedQuota(logType, startTimestamp, endTimestamp, modelName, username, tokenName, 0, group)
 	if err != nil {
 		common.ApiError(c, err)
 		return

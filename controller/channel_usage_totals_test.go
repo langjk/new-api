@@ -15,7 +15,7 @@ import (
 func TestChannelUsageTotalsOwnerIsolationAndSanitization(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "snapshot.json")
 	t.Setenv("DOWNSTREAM_USAGE_SNAPSHOT", path)
-	require.NoError(t, os.WriteFile(path, []byte(`{"channel_totals":{"metric":"channel_sync_delta","updated_at":1000,"window_start":700,"window_end":1000,"channels":{"private-key":"hidden"},"rows":[{"user_id":1,"username":"alice","source":"gpt-openai","quota":100,"recent_quota":5,"channel_count":1},{"user_id":2,"username":"bob","source":"gpt-openai","quota":200,"recent_quota":10,"channel_count":2}],"users":[{"id":1,"username":"alice"},{"id":2,"username":"bob"},{"id":3,"username":"zero"}]}}`), 0600))
+	require.NoError(t, os.WriteFile(path, []byte(`{"channel_totals":{"metric":"channel_sync_delta","updated_at":1000,"window_start":700,"window_end":1000,"error":"dial tcp 10.0.0.5:8080: secret upstream error","recent_error":"raw internal failure","channels":{"private-key":"hidden"},"rows":[{"user_id":1,"username":"alice","source":"gpt-openai","quota":100,"recent_quota":5,"channel_count":1},{"user_id":2,"username":"bob","source":"gpt-openai","quota":200,"recent_quota":10,"channel_count":2}],"users":[{"id":1,"username":"alice"},{"id":2,"username":"bob"},{"id":3,"username":"zero"}]}}`), 0600))
 	for _, role := range []int{0, common.RoleCommonUser, common.RoleAdminUser, common.RoleRootUser} {
 		response := httptest.NewRecorder()
 		c, _ := gin.CreateTestContext(response)
@@ -30,10 +30,16 @@ func TestChannelUsageTotalsOwnerIsolationAndSanitization(t *testing.T) {
 			assert.Contains(t, body, `"quota":300`)
 			assert.Contains(t, body, `"recent_quota":15`)
 			assert.Contains(t, body, "zero")
-		} else if role >= common.RoleCommonUser {
+			assert.Contains(t, body, "secret upstream error")
+			assert.Contains(t, body, "raw internal failure")
+		} else if role >= common.RoleAdminUser {
 			assert.Contains(t, body, `"quota":100`)
 			assert.NotContains(t, body, "bob")
 			assert.NotContains(t, body, "zero")
+			assert.NotContains(t, body, "secret upstream error")
+			assert.NotContains(t, body, "raw internal failure")
+			assert.Contains(t, body, `"error":"sync_failed"`)
+			assert.Contains(t, body, `"recent_error":"sync_failed"`)
 		} else {
 			assert.Contains(t, body, `"success":false`)
 			assert.NotContains(t, body, "alice")
@@ -46,7 +52,7 @@ func TestChannelUsageTotalsMissingSnapshotIsUnavailable(t *testing.T) {
 	r := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(r)
 	c.Set("id", 1)
-	c.Set("role", common.RoleCommonUser)
+	c.Set("role", common.RoleAdminUser)
 	GetChannelUsageTotals(c)
 	assert.Contains(t, r.Body.String(), `"success":false`)
 }
@@ -55,7 +61,7 @@ func TestChannelUsageTotalsRangeAndDownstreamIsolation(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "snapshot.json")
 	t.Setenv("DOWNSTREAM_USAGE_SNAPSHOT", path)
 	require.NoError(t, os.WriteFile(path, []byte(`{"channel_totals":{"updated_at":1600,"rows":[{"user_id":1,"source":"gpt","quota":100,"downstreams":[{"downstream":"noah","quota":110},{"downstream":"__unattributed__","quota":-10}]},{"user_id":2,"source":"gpt","quota":999,"downstreams":[{"downstream":"private-site","quota":999}]}],"users":[{"id":1,"username":"alice"},{"id":2,"username":"bob"}],"history":[{"start":1000,"end":1300,"rows":[{"user_id":1,"source":"gpt","quota":20,"downstreams":[{"downstream":"noah","quota":25},{"downstream":"__unattributed__","quota":-5}]},{"user_id":2,"source":"gpt","quota":30}]},{"start":1300,"end":1600,"rows":[]}]}}`), 0600))
-	for _, role := range []int{common.RoleCommonUser, common.RoleAdminUser, common.RoleRootUser} {
+	for _, role := range []int{common.RoleAdminUser, common.RoleRootUser} {
 		for _, tc := range []struct {
 			query, status string
 			samples       int

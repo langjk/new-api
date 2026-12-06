@@ -26,7 +26,7 @@ func TestDownstreamUsageAuthenticatedFilteredAndSanitized(t *testing.T) {
 		assert.NotContains(t, body, "MUST-NOT-LEAK")
 		assert.NotContains(t, body, "private")
 		assert.NotContains(t, body, "excluded")
-		if role >= common.RoleCommonUser {
+		if role >= common.RoleRootUser {
 			assert.Contains(t, body, "included")
 		} else {
 			assert.NotContains(t, body, "included")

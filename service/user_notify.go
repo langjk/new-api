@@ -14,12 +14,12 @@ import (
 )
 
 // NotifyChannelWatchers sends a channel notice (a channel disabled or enabled
-// automatically, or a test of all channels finished) to every administrator
-// who receives channel notices. Until they choose, the root user receives them
-// and other administrators do not. render builds the subject and content in
-// the recipient's saved language; an empty language means DEFAULT_LANGUAGE.
+// automatically, or a test of all channels finished) to every root user who
+// receives channel notices. Until they choose, root users receive them.
+// render builds the subject and content in the recipient's saved language; an
+// empty language means DEFAULT_LANGUAGE.
 func NotifyChannelWatchers(notifyType string, render func(lang string) (subject string, content string)) {
-	notifyAdmins(notifyType, func(role int, setting dto.UserSetting) bool {
+	notifyRootUsers(notifyType, func(role int, setting dto.UserSetting) bool {
 		if setting.ChannelNotifyEnabled != nil {
 			return *setting.ChannelNotifyEnabled
 		}
@@ -28,22 +28,24 @@ func NotifyChannelWatchers(notifyType string, render func(lang string) (subject 
 }
 
 // NotifyUpstreamModelUpdateWatchers sends the upstream model update notice to
-// every administrator who enabled it. render builds the subject and content in
+// every root user who enabled it. render builds the subject and content in
 // the recipient's saved language; an empty language means DEFAULT_LANGUAGE.
 func NotifyUpstreamModelUpdateWatchers(render func(lang string) (subject string, content string)) {
-	sentCount := notifyAdmins(dto.NotifyTypeChannelUpdate, func(_ int, setting dto.UserSetting) bool {
+	sentCount := notifyRootUsers(dto.NotifyTypeChannelUpdate, func(_ int, setting dto.UserSetting) bool {
 		return setting.UpstreamModelUpdateNotifyEnabled
 	}, render)
 	common.SysLog(common.LogText("upstream model update notifications sent: %d", sentCount))
 }
 
-// notifyAdmins sends a notice to each enabled administrator for whom receives
-// returns true, and returns how many notices it sent.
-func notifyAdmins(notifyType string, receives func(role int, setting dto.UserSetting) bool, render func(lang string) (subject string, content string)) int {
+// notifyRootUsers sends a notice to each enabled root user for whom receives
+// returns true, and returns how many notices it sent. Non-root administrators
+// are excluded because channel/upstream notifications cover channels owned by
+// other accounts.
+func notifyRootUsers(notifyType string, receives func(role int, setting dto.UserSetting) bool, render func(lang string) (subject string, content string)) int {
 	var users []model.User
 	if err := model.DB.
 		Select("id", "email", "role", "status", "setting").
-		Where("status = ? AND role >= ?", common.UserStatusEnabled, common.RoleAdminUser).
+		Where("status = ? AND role >= ?", common.UserStatusEnabled, common.RoleRootUser).
 		Find(&users).Error; err != nil {
 		common.SysLog(common.LogText("failed to query administrators to notify: %s", err.Error()))
 		return 0

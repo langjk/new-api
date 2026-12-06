@@ -635,4 +635,26 @@ func TestP3OpsAndAuditRoutesRequireRoot(t *testing.T) {
 	})
 	require.NoError(t, err)
 	assert.Len(t, rootGranted, 5)
+
+	// Admin PAT catalog must exclude channel:secret_view even if an explicit Casbin override exists.
+	require.NoError(t, authz.SetUserPermissions(adminID, authz.PermissionsMap{
+		authz.ResourceChannel: {authz.ActionSecretView: true},
+	}))
+	_, err = service.NormalizeAccessTokenScopes(adminID, common.RoleAdminUser, []string{service.AccessTokenScopeOf(authz.ChannelSecretView)})
+	assert.ErrorIs(t, err, service.ErrAccessTokenScopeForbidden)
+
+	// /api/data/downstreams requires Root + log:read; /api/data/channel-totals requires Admin + channel:read.
+	commonID, commonToken := issueToken("p3-common", common.RoleCommonUser, []string{"usage:read", "log:read", "channel:read"})
+	_ = commonID
+	downstreamsAdminReq := httptest.NewRequest(http.MethodGet, "/api/data/downstreams?start_timestamp=1&end_timestamp=2", nil)
+	downstreamsAdminReq.Header.Set("Authorization", "Bearer "+adminToken)
+	downstreamsAdminRec := httptest.NewRecorder()
+	engine.ServeHTTP(downstreamsAdminRec, downstreamsAdminReq)
+	assert.Equal(t, http.StatusForbidden, downstreamsAdminRec.Code)
+
+	totalsCommonReq := httptest.NewRequest(http.MethodGet, "/api/data/channel-totals", nil)
+	totalsCommonReq.Header.Set("Authorization", "Bearer "+commonToken)
+	totalsCommonRec := httptest.NewRecorder()
+	engine.ServeHTTP(totalsCommonRec, totalsCommonReq)
+	assert.Equal(t, http.StatusForbidden, totalsCommonRec.Code)
 }

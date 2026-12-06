@@ -403,3 +403,115 @@ func TestChannelDispatchRedactionRejectsUnstructuredIdentityData(t *testing.T) {
 		assert.Equal(t, "waiting", channel.DispatchInfo)
 	}
 }
+
+func TestChannelServerFieldsAutoBanCopyOwnerAndAdminSSRF(t *testing.T) {
+	setupTaskPluginBindChannelTest(t)
+	require.NoError(t, authz.SetUserPermissions(2, authz.PermissionsMap{authz.ResourceChannel: {authz.ActionSensitiveWrite: true}}))
+
+	t.Run("AddChannel strips server-managed fields", func(t *testing.T) {
+		body := `{"mode":"single","channel":{"id":777,"type":1,"name":"forged-add","key":"sk-forged","models":"gpt-4o","group":"default","status":3,"balance":999.5,"used_quota":888,"azure_meta":"{\"region\":\"eastus\"}","other_info":"{\"status_reason\":\"forged\"}"}}`
+		rec := postAddChannel(t, 2, common.RoleAdminUser, body)
+		require.Contains(t, rec.Body.String(), `"success":true`)
+		var created model.Channel
+		require.NoError(t, model.DB.Where("name = ?", "forged-add").First(&created).Error)
+		assert.NotEqual(t, 777, created.Id)
+		assert.Equal(t, common.ChannelStatusEnabled, created.Status)
+		assert.Zero(t, created.Balance)
+		assert.Zero(t, created.UsedQuota)
+		assert.Nil(t, created.AzureMeta)
+		assert.Empty(t, created.OtherInfo)
+		assert.Equal(t, 2, created.CreatorId)
+	})
+
+	t.Run("UpdateChannel ignores other_info and blocks non-root disabling auto_ban", func(t *testing.T) {
+		autoBan := 1
+		ch := model.Channel{
+			Type: 1, Name: "guard-edit", Key: "sk-guard", Models: "gpt-4o", Group: "default",
+			CreatorId: 2, AutoBan: &autoBan, OtherInfo: `{"status_reason":"server-set"}`,
+		}
+		require.NoError(t, ch.Insert())
+
+		disableRec := putUpdateChannel(t, 2, common.RoleAdminUser, fmt.Sprintf(`{"id":%d,"name":"guard-edit","models":"gpt-4o","group":"default","auto_ban":0}`, ch.Id))
+		assert.Contains(t, disableRec.Body.String(), `"success":false`)
+		assert.Contains(t, disableRec.Body.String(), "Unauthorized, insufficient privileges")
+
+		keepRec := putUpdateChannel(t, 2, common.RoleAdminUser, fmt.Sprintf(`{"id":%d,"name":"guard-edit-2","models":"gpt-4o","group":"default","auto_ban":1,"other_info":"{\"status_reason\":\"forged\"}"}`, ch.Id))
+		require.Contains(t, keepRec.Body.String(), `"success":true`)
+		stored, err := model.GetChannelById(ch.Id, true)
+		require.NoError(t, err)
+		assert.Equal(t, "guard-edit-2", stored.Name)
+		assert.Equal(t, `{"status_reason":"server-set"}`, stored.OtherInfo)
+		assert.True(t, stored.GetAutoBan())
+	})
+
+	t.Run("CopyChannel resets metadata and sets CreatorId to caller", func(t *testing.T) {
+		azureMeta := `{"region":"eastus"}`
+		origin := model.Channel{
+			Type: 1, Name: "copy-src", Key: "sk-copy", Models: "gpt-4o", Group: "default",
+			CreatorId: 2, AzureMeta: &azureMeta, OtherInfo: `{"status_reason":"old","balance_detail":{"error":"secret"}}`,
+		}
+		require.NoError(t, origin.Insert())
+
+		rec := httptest.NewRecorder()
+		ctx, _ := gin.CreateTestContext(rec)
+		ctx.Set("id", 1)
+		ctx.Set("role", common.RoleRootUser)
+		ctx.Params = gin.Params{{Key: "id", Value: fmt.Sprint(origin.Id)}}
+		ctx.Request = httptest.NewRequest(http.MethodPost, fmt.Sprintf("/api/channel/copy/%d", origin.Id), nil)
+		CopyChannel(ctx)
+		require.Contains(t, rec.Body.String(), `"success":true`)
+
+		var copied model.Channel
+		require.NoError(t, model.DB.Where("name = ?", "copy-src_copy").First(&copied).Error)
+		assert.Equal(t, 1, copied.CreatorId)
+		assert.Nil(t, copied.AzureMeta)
+		assert.Empty(t, copied.OtherInfo)
+	})
+
+	t.Run("non-root admin channel URLs block SSRF targets while root allowed", func(t *testing.T) {
+		privateBody := `{"mode":"single","channel":{"type":1,"name":"ssrf-add","key":"sk-1","models":"gpt-4o","group":"default","base_url":"http://169.254.169.254/latest"}}`
+		adminRec := postAddChannel(t, 2, common.RoleAdminUser, privateBody)
+		assert.Contains(t, adminRec.Body.String(), `"success":false`)
+
+		proxyBody := `{"mode":"single","channel":{"type":1,"name":"ssrf-proxy","key":"sk-1","models":"gpt-4o","group":"default","setting":"{\"proxy\":\"http://127.0.0.1:8080\"}"}}`
+		adminProxyRec := postAddChannel(t, 2, common.RoleAdminUser, proxyBody)
+		assert.Contains(t, adminProxyRec.Body.String(), `"success":false`)
+
+		rootRec := postAddChannel(t, 1, common.RoleRootUser, privateBody)
+		assert.Contains(t, rootRec.Body.String(), `"success":true`)
+
+		fetchRec := httptest.NewRecorder()
+		fetchCtx, _ := gin.CreateTestContext(fetchRec)
+		fetchCtx.Set("id", 2)
+		fetchCtx.Set("role", common.RoleAdminUser)
+		fetchCtx.Request = httptest.NewRequest(http.MethodPost, "/api/channel/fetch_models", strings.NewReader(`{"type":1,"base_url":"http://127.0.0.1:8080","key":"sk-1"}`))
+		fetchCtx.Request.Header.Set("Content-Type", "application/json")
+		FetchModels(fetchCtx)
+		assert.Contains(t, fetchRec.Body.String(), `"success":false`)
+	})
+
+	t.Run("TestDispatcherDownstream blocks reusing stored token with changed BaseURL", func(t *testing.T) {
+		require.NoError(t, model.DB.AutoMigrate(&model.Option{}))
+		cfg := model.DefaultDispatchConfig()
+		cfg.Enabled = true
+		cfg.Downstreams = []model.DispatchDownstreamConfig{{
+			Name:     "ds-a",
+			BaseURL:  "https://saved.example.com",
+			AuthMode: "token",
+			Token:    "super-secret-downstream-token",
+		}}
+		cfg.RoutePrefixes = map[string]string{"ds-": "ds-a"}
+		_, err := model.SaveDispatchConfig(cfg, false)
+		require.NoError(t, err)
+
+		rec := httptest.NewRecorder()
+		ctx, _ := gin.CreateTestContext(rec)
+		ctx.Set("id", 1)
+		ctx.Set("role", common.RoleRootUser)
+		ctx.Request = httptest.NewRequest(http.MethodPost, "/api/dispatcher/downstreams/test", strings.NewReader(`{"name":"ds-a","base_url":"https://evil.example.com","token":"","token_configured":true}`))
+		ctx.Request.Header.Set("Content-Type", "application/json")
+		TestDispatcherDownstream(ctx)
+		assert.Equal(t, http.StatusBadRequest, rec.Code)
+		assert.Contains(t, rec.Body.String(), "Token is required when changing the downstream base URL")
+	})
+}

@@ -126,10 +126,19 @@ func TestDispatcherDownstream(c *gin.Context) {
 	if input.AuthMode == "" {
 		input.AuthMode = "token"
 	}
-	// If testing an existing saved downstream without re-entering its token, reuse the stored token.
+	// If testing an existing saved downstream without re-entering its token, reuse the stored token
+	// only when the target BaseURL matches the saved configuration, preventing credential exfiltration.
 	if input.Token == "" && input.TokenConfigured && input.Name != "" {
 		if cfg, err := model.GetDispatchConfig(); err == nil {
 			if existing, ok := cfg.DownstreamMap()[input.Name]; ok {
+				savedBaseURL := strings.TrimRight(strings.TrimSpace(existing.BaseURL), "/")
+				if input.BaseURL != "" && input.BaseURL != savedBaseURL {
+					common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Token is required when changing the downstream base URL"))
+					return
+				}
+				if input.BaseURL == "" {
+					input.BaseURL = savedBaseURL
+				}
 				input.Token = existing.Token
 			}
 		}

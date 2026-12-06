@@ -7266,6 +7266,7 @@
     "Token ID or user ID is empty": "トークン ID またはユーザー ID が空です",
     "Token identifier": "トークン識別子",
     "Token IDs cannot be empty": "トークン ID は空にできません",
+    "Token is required when changing the downstream base URL": "ダウンストリームのベース URL を変更する場合はトークンが必要です",
     "Token Limits": "トークン制限",
     "Token management": "トークン管理",
     "Token Management": "トークン管理",

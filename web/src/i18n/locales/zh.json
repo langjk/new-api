@@ -7266,6 +7266,7 @@
     "Token ID or user ID is empty": "令牌 ID 或用户 ID 为空",
     "Token identifier": "令牌标识",
     "Token IDs cannot be empty": "令牌 ID 不能为空",
+    "Token is required when changing the downstream base URL": "更改下游站点基础地址时必须重新提供令牌",
     "Token Limits": "令牌限制",
     "Token management": "令牌管理",
     "Token Management": "令牌管理",

@@ -7266,6 +7266,7 @@
     "Token ID or user ID is empty": "ID токена или ID пользователя пуст",
     "Token identifier": "Идентификатор токена",
     "Token IDs cannot be empty": "ID токенов не могут быть пустыми",
+    "Token is required when changing the downstream base URL": "При изменении базового URL нижестоящего узла требуется указать токен",
     "Token Limits": "Ограничения токенов",
     "Token management": "Управление токенами",
     "Token Management": "Управление токенами",

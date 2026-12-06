@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -12,6 +13,8 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/service/authz"
+	"github.com/QuantumNous/new-api/setting/config"
+	"github.com/QuantumNous/new-api/setting/request_plugin_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
@@ -229,4 +232,52 @@ export function parseTaskResult() { return {}; }
 	}
 	assert.Contains(t, copyChannel(2, common.RoleAdminUser).Body.String(), "task plugin channels require the task_plugin.bind permission")
 	assert.Contains(t, copyChannel(1, common.RoleRootUser).Body.String(), `"success":true`)
+}
+
+func TestRequestPluginsAndFetchModelsRequireBindPermission(t *testing.T) {
+	setupTaskPluginBindChannelTest(t)
+	previousInstances := request_plugin_setting.GetInstances()
+	t.Cleanup(func() {
+		raw, err := common.Marshal(previousInstances)
+		require.NoError(t, err)
+		require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{request_plugin_setting.InstancesOption: string(raw)}))
+	})
+	rawInstances, err := common.Marshal([]request_plugin_setting.Instance{{
+		ID:      "rp_guard001",
+		Name:    "Guard",
+		Plugin:  "guard-plugin",
+		Enabled: true,
+		Config:  json.RawMessage(`{}`),
+	}})
+	require.NoError(t, err)
+	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{request_plugin_setting.InstancesOption: string(rawInstances)}))
+
+	addBody := `{"mode":"single","channel":{"type":1,"name":"with-rp","key":"sk","models":"gpt-4o","group":"default","setting":"{\"request_plugins\":[\"rp_guard001\"]}"}}`
+	assert.Contains(t, postAddChannel(t, 2, common.RoleAdminUser, addBody).Body.String(), "task plugin channels require the task_plugin.bind permission")
+	assert.Contains(t, postAddChannel(t, 1, common.RoleRootUser, addBody).Body.String(), `"success":true`)
+
+	setting := `{"request_plugins":["rp_guard001"]}`
+	channel := model.Channel{Type: constant.ChannelTypeOpenAI, Status: common.ChannelStatusEnabled, Name: "rp-owned", Models: "gpt-4o", Group: "default", Key: "sk", Setting: &setting, CreatorId: 2}
+	require.NoError(t, channel.Insert())
+
+	updateBody := fmt.Sprintf(`{"id":%d,"type":1,"name":"rp-owned","models":"gpt-4o","group":"default","setting":"{\"request_plugins\":[]}"}`, channel.Id)
+	assert.Contains(t, putUpdateChannel(t, 2, common.RoleAdminUser, updateBody).Body.String(), "task plugin channels require the task_plugin.bind permission")
+
+	copyRec := httptest.NewRecorder()
+	copyCtx, _ := gin.CreateTestContext(copyRec)
+	copyCtx.Set("id", 2)
+	copyCtx.Set("role", common.RoleAdminUser)
+	copyCtx.Params = gin.Params{{Key: "id", Value: fmt.Sprint(channel.Id)}}
+	copyCtx.Request = httptest.NewRequest(http.MethodPost, fmt.Sprintf("/api/channel/copy/%d", channel.Id), nil)
+	CopyChannel(copyCtx)
+	assert.Contains(t, copyRec.Body.String(), "task plugin channels require the task_plugin.bind permission")
+
+	fetchRec := httptest.NewRecorder()
+	fetchCtx, _ := gin.CreateTestContext(fetchRec)
+	fetchCtx.Set("id", 2)
+	fetchCtx.Set("role", common.RoleAdminUser)
+	fetchCtx.Request = httptest.NewRequest(http.MethodPost, "/api/channel/fetch_models", strings.NewReader(`{"type":61,"task_plugin_key":"any-plugin","key":"sk"}`))
+	fetchCtx.Request.Header.Set("Content-Type", "application/json")
+	FetchModels(fetchCtx)
+	assert.Contains(t, fetchRec.Body.String(), "task plugin channels require the task_plugin.bind permission")
 }

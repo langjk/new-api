@@ -7266,6 +7266,7 @@
     "Token ID or user ID is empty": "令牌 ID 或使用者 ID 為空",
     "Token identifier": "權杖識別碼",
     "Token IDs cannot be empty": "令牌 ID 不能為空",
+    "Token is required when changing the downstream base URL": "變更下游站點基礎網址時必須重新提供權杖",
     "Token Limits": "令牌限制",
     "Token management": "令牌管理",
     "Token Management": "令牌管理",

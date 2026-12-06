@@ -237,7 +237,7 @@ describe('notifications a user receives', () => {
 
   it.each([
     { name: 'user', role: ROLE.USER, channel: undefined },
-    { name: 'admin', role: ROLE.ADMIN, channel: false },
+    { name: 'admin', role: ROLE.ADMIN, channel: undefined },
     { name: 'root', role: ROLE.SUPER_ADMIN, channel: true },
   ])(
     'a $name who never chose sees the reminder on and the channel switch as $channel',
@@ -273,8 +273,18 @@ describe('notifications a user receives', () => {
     ).not.toBeInTheDocument()
   })
 
-  it('an admin on a site with reminders off keeps only the administrator notifications', () => {
+  it('an admin on a site with reminders off sees one line instead of notification settings', () => {
     renderNotificationTab(ROLE.ADMIN, { notify_type: 'email' }, false)
+    expect(
+      screen.getByText('No notifications are available to you right now')
+    ).toBeInTheDocument()
+    expect(
+      screen.queryByRole('switch', { name: 'Channel notifications' })
+    ).not.toBeInTheDocument()
+  })
+
+  it('root on a site with reminders off keeps only the root channel notifications', () => {
+    renderNotificationTab(ROLE.SUPER_ADMIN, { notify_type: 'email' }, false)
     expect(
       screen.queryByRole('switch', { name: 'Low balance reminder' })
     ).not.toBeInTheDocument()
@@ -333,13 +343,15 @@ describe('notifications a user receives', () => {
     expect(sentBody(put)).not.toHaveProperty('quota_warning_enabled')
   })
 
-  it('an admin turning channel notifications on saves the switch', async () => {
-    const put = mockSave(ROLE.ADMIN, { notify_type: 'email' })
-    const onUpdate = renderNotificationTab(ROLE.ADMIN, { notify_type: 'email' })
+  it('root turning channel notifications off saves the switch', async () => {
+    const put = mockSave(ROLE.SUPER_ADMIN, { notify_type: 'email' })
+    const onUpdate = renderNotificationTab(ROLE.SUPER_ADMIN, {
+      notify_type: 'email',
+    })
     fireEvent.click(
       screen.getByRole('switch', { name: 'Channel notifications' })
     )
     await save(onUpdate)
-    expect(sentBody(put)).toMatchObject({ channel_notify_enabled: true })
+    expect(sentBody(put)).toMatchObject({ channel_notify_enabled: false })
   })
 })

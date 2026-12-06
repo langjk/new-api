@@ -7266,6 +7266,7 @@
     "Token ID or user ID is empty": "Token ID or user ID is empty",
     "Token identifier": "Token identifier",
     "Token IDs cannot be empty": "Token IDs cannot be empty",
+    "Token is required when changing the downstream base URL": "Token is required when changing the downstream base URL",
     "Token Limits": "Token Limits",
     "Token management": "Token management",
     "Token Management": "Token Management",

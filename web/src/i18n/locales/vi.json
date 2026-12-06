@@ -7266,6 +7266,7 @@
     "Token ID or user ID is empty": "ID token hoặc ID người dùng bị trống",
     "Token identifier": "Mã định danh token",
     "Token IDs cannot be empty": "ID token không được để trống",
+    "Token is required when changing the downstream base URL": "Cần nhập token khi thay đổi URL cơ sở của hạ nguồn",
     "Token Limits": "Giới hạn token",
     "Token management": "Quản lý token",
     "Token Management": "Quản lý token",

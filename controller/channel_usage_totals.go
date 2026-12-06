@@ -121,7 +121,7 @@ func addChannelUsageGroup(target *channelUsageGroup, row channelUsageGroup, peri
 // Owner filtering applies to cumulative and historical rows before aggregation.
 // Only whitelisted summaries leave the server, never private channel baselines.
 func GetChannelUsageTotals(c *gin.Context) {
-	if c.GetInt("role") < common.RoleCommonUser || c.GetInt("id") <= 0 {
+	if c.GetInt("role") < common.RoleAdminUser || c.GetInt("id") <= 0 {
 		common.ApiErrorT(c, "Unauthorized, insufficient privileges")
 		return
 	}
@@ -251,9 +251,18 @@ func GetChannelUsageTotals(c *gin.Context) {
 		return userRows[i].Quota > userRows[j].Quota
 	})
 	sort.Slice(sourceRows, func(i, j int) bool { return sourceRows[i].Source < sourceRows[j].Source })
+	errorText, recentErrorText := data.Error, data.RecentError
+	if !allUsers {
+		if errorText != "" {
+			errorText = "sync_failed"
+		}
+		if recentErrorText != "" && recentErrorText != "awaiting_baseline" && recentErrorText != "counter_changed" {
+			recentErrorText = "sync_failed"
+		}
+	}
 	c.JSON(http.StatusOK, gin.H{"success": true, "quota_per_unit": common.QuotaPerUnit, "data": gin.H{
 		"sources": sourceRows, "users": userRows, "all_users": allUsers, "metric": data.Metric,
 		"updated_at": data.UpdatedAt, "window_start": data.WindowStart, "window_end": data.WindowEnd,
-		"error": data.Error, "recent_error": data.RecentError, "range": selection,
+		"error": errorText, "recent_error": recentErrorText, "range": selection,
 	}})
 }

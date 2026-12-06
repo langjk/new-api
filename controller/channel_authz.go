@@ -1,12 +1,17 @@
 package controller
 
 import (
+	"fmt"
+	"net"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/setting/system_setting"
 	"github.com/gin-gonic/gin"
 )
 
@@ -141,6 +146,7 @@ var channelReadOnlyFields = map[string]struct{}{
 	"balance_updated_time": {},
 	"used_quota":           {},
 	"balance_detail":       {},
+	"other_info":           {}, // server-managed status_reason, status_time, and balance_detail
 	"dispatch_info":        {}, // written by the external dispatcher, never by client
 	"azure_meta":           {}, // written by manual channel tests, never by client
 	"creator_id":           {}, // set at creation time, immutable
@@ -163,9 +169,167 @@ func clearChannelReadOnlyFields(channel *PatchChannel) {
 	channel.BalanceUpdatedTime = 0
 	channel.UsedQuota = 0
 	channel.BalanceDetail = nil
+	channel.OtherInfo = ""
 	channel.DispatchInfo = ""
 	channel.AzureMeta = nil
 	channel.CreatorId = 0
+}
+
+// clearNewChannelServerFields discards server-managed/accounting fields on
+// newly created channels so callers cannot forge status, balances, or metadata.
+func clearNewChannelServerFields(channel *model.Channel) {
+	if channel == nil {
+		return
+	}
+	channel.Id = 0
+	channel.Status = common.ChannelStatusEnabled
+	channel.CreatedTime = 0
+	channel.TestTime = 0
+	channel.ResponseTime = 0
+	channel.Balance = 0
+	channel.BalanceUpdatedTime = 0
+	channel.UsedQuota = 0
+	channel.BalanceDetail = nil
+	channel.OtherInfo = ""
+	channel.DispatchInfo = ""
+	channel.AzureMeta = nil
+	channel.CreatorUsername = ""
+	channel.KeyDuplicate = false
+	channel.KeyDuplicateIDs = nil
+	channel.ChannelInfo = model.ChannelInfo{}
+}
+
+// validateAdminChannelURLs blocks SSRF targets on channel base URLs, proxies,
+// and advanced custom upstream URLs submitted by non-root administrators when
+// SSRF protection is enabled. checkDNS resolves hostnames immediately before
+// live preview requests; save-time checks reject private IPs and local hostnames
+// without failing on offline/unresolvable external domains.
+func validateAdminChannelURLs(c *gin.Context, channel *model.Channel, checkBaseURL bool, checkDNS bool) error {
+	if channel == nil || c.GetInt("role") >= common.RoleRootUser {
+		return nil
+	}
+	fetchSetting := system_setting.GetFetchSetting()
+	if fetchSetting == nil || !fetchSetting.EnableSSRFProtection {
+		return nil
+	}
+	protection, err := common.NewSSRFProtectionFromFetchSetting(
+		fetchSetting.AllowPrivateIp,
+		fetchSetting.DomainFilterMode,
+		fetchSetting.IpFilterMode,
+		fetchSetting.DomainList,
+		fetchSetting.IpList,
+		fetchSetting.AllowedPorts,
+		fetchSetting.ApplyIPFilterForDomain,
+	)
+	if err != nil {
+		return err
+	}
+	if checkBaseURL && channel.BaseURL != nil {
+		if baseURL := strings.TrimSpace(*channel.BaseURL); baseURL != "" {
+			if err := validateChannelHTTPURLForAdmin(protection, baseURL, checkDNS); err != nil {
+				return err
+			}
+		}
+	}
+	if proxyURL := strings.TrimSpace(channel.GetSetting().Proxy); proxyURL != "" {
+		if err := validateChannelProxyURLForAdmin(protection, proxyURL, checkDNS); err != nil {
+			return err
+		}
+	}
+	if adv := channel.GetOtherSettings().AdvancedCustom; adv != nil {
+		for _, route := range adv.Routes {
+			upstream := strings.TrimSpace(route.UpstreamPath)
+			if upstream != "" && !strings.HasPrefix(upstream, "/") {
+				if err := validateChannelHTTPURLForAdmin(protection, upstream, checkDNS); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func isLocalHostname(host string) bool {
+	lower := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	return lower == "localhost" ||
+		strings.HasSuffix(lower, ".localhost") ||
+		strings.HasSuffix(lower, ".local") ||
+		strings.HasSuffix(lower, ".internal")
+}
+
+func validateChannelHTTPURLForAdmin(protection *common.SSRFProtection, rawURL string, checkDNS bool) error {
+	if checkDNS {
+		return service.ValidateSSRFProtectedFetchURL(rawURL)
+	}
+	parsed, err := url.Parse(rawURL)
+	if err != nil {
+		return fmt.Errorf("invalid URL format: %v", err)
+	}
+	if parsed.Scheme != "http" && parsed.Scheme != "https" {
+		return fmt.Errorf("unsupported protocol: %s (only http/https allowed)", parsed.Scheme)
+	}
+	host := parsed.Hostname()
+	if !protection.AllowPrivateIp && isLocalHostname(host) {
+		return fmt.Errorf("private address not allowed: %s", host)
+	}
+	port := 80
+	if parsed.Scheme == "https" {
+		port = 443
+	}
+	if portStr := parsed.Port(); portStr != "" {
+		parsedPort, convErr := strconv.Atoi(portStr)
+		if convErr != nil {
+			return fmt.Errorf("invalid port: %s", portStr)
+		}
+		port = parsedPort
+	}
+	return protection.ValidateNetworkTarget(host, port)
+}
+
+func validateChannelProxyURLForAdmin(protection *common.SSRFProtection, rawProxy string, checkDNS bool) error {
+	parsed, err := common.ParseProxyURLStrict(rawProxy)
+	if err != nil {
+		return err
+	}
+	if parsed == nil {
+		return nil
+	}
+	host := parsed.Hostname()
+	if !protection.AllowPrivateIp && isLocalHostname(host) {
+		return fmt.Errorf("private proxy address not allowed: %s", host)
+	}
+	port := 80
+	switch strings.ToLower(parsed.Scheme) {
+	case "https":
+		port = 443
+	case "socks5", "socks5h":
+		port = 1080
+	}
+	if portStr := parsed.Port(); portStr != "" {
+		parsedPort, convErr := strconv.Atoi(portStr)
+		if convErr != nil {
+			return fmt.Errorf("invalid proxy port: %s", portStr)
+		}
+		port = parsedPort
+	}
+	proxyProtection := *protection
+	// Public HTTP/SOCKS proxies commonly listen on non-HTTP ports (e.g. 1080, 3128).
+	proxyProtection.AllowedPorts = nil
+	if err := proxyProtection.ValidateNetworkTarget(host, port); err != nil {
+		return err
+	}
+	if checkDNS && net.ParseIP(host) == nil && proxyProtection.ApplyIPFilterForDomain {
+		ips, lookupErr := net.LookupIP(host)
+		if lookupErr != nil {
+			return fmt.Errorf("DNS resolution failed for %s: %v", host, lookupErr)
+		}
+		for _, ip := range ips {
+			if err := proxyProtection.ValidateResolvedIP(host, ip); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // redactChannelBalanceDetail keeps balances and failure states without exposing
@@ -252,7 +416,6 @@ var channelNonSensitiveFields = map[string]struct{}{
 	"status_code_mapping": {},
 	"priority":            {},
 	"auto_ban":            {},
-	"other_info":          {},
 	"tag":                 {},
 	"remark":              {},
 	"channel_info":        {},

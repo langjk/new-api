@@ -251,14 +251,14 @@ func generateDefaultSidebarConfigForRole(userRole int) string {
 
 	// 管理员区域 - 根据角色决定
 	if userRole == common.RoleAdminUser {
-		// 管理员可以访问管理员区域，但不能访问系统设置
+		// 管理员仅保留自有渠道管理，其余管理模块仅限超级管理员
 		defaultConfig["admin"] = map[string]any{
 			"enabled":    true,
 			"channel":    true,
-			"models":     true,
-			"redemption": true,
-			"user":       true,
-			"setting":    false, // 管理员不能访问系统设置
+			"models":     false,
+			"redemption": false,
+			"user":       false,
+			"setting":    false,
 		}
 	} else if userRole == common.RoleRootUser {
 		// 超级管理员可以访问所有功能
@@ -1239,6 +1239,19 @@ func IsAdmin(userId int) bool {
 		return false
 	}
 	return user.Role >= common.RoleAdminUser
+}
+
+func IsRoot(userId int) bool {
+	if userId == 0 {
+		return false
+	}
+	var user User
+	err := DB.Where("id = ?", userId).Select("role").Find(&user).Error
+	if err != nil {
+		common.SysLog(common.LogText("no such user %s", err.Error()))
+		return false
+	}
+	return user.Role >= common.RoleRootUser
 }
 
 // ValidateAccessToken resolves a legacy plaintext access token. After the

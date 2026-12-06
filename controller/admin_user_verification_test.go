@@ -386,4 +386,10 @@ func TestAdminUserVerificationPolicy(t *testing.T) {
 		require.NoError(t, model.DB.Model(&model.AuthFlow{}).Count(&flows).Error)
 		assert.Zero(t, flows)
 	})
+	t.Run("non-root admin cannot request admin_user verification requirements", func(t *testing.T) {
+		operator, identity, _ := setupAdminUserTest(t)
+		require.NoError(t, model.DB.Model(operator).Update("role", common.RoleAdminUser).Error)
+		_, err := service.GetVerificationRequirements(identity, service.VerificationScopeAdminUserManage)
+		assert.ErrorIs(t, err, service.ErrVerificationForbidden)
+	})
 }

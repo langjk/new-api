@@ -970,16 +970,20 @@ func AddChannel(c *gin.Context) {
 		return
 	}
 
-	// Binding a plugin needs the same permission on a New API channel as the
-	// type-61 channel dedicated to it.
-	if addChannelRequest.Channel != nil &&
-		(addChannelRequest.Channel.Type == constant.ChannelTypeTaskPlugin || len(addChannelRequest.Channel.GetSetting().TaskPluginBindings()) > 0) &&
-		!authz.Can(c.GetInt("id"), c.GetInt("role"), authz.TaskPluginBind) {
-		c.JSON(http.StatusOK, gin.H{
-			"success": false,
-			"message": "task plugin channels require the task_plugin.bind permission",
-		})
-		return
+	// Binding a task or request plugin needs task_plugin.bind on any channel type.
+	if addChannelRequest.Channel != nil {
+		clearNewChannelServerFields(addChannelRequest.Channel)
+		setting := addChannelRequest.Channel.GetSetting()
+		if (addChannelRequest.Channel.Type == constant.ChannelTypeTaskPlugin ||
+			len(setting.TaskPluginBindings()) > 0 ||
+			len(setting.RequestPlugins) > 0) &&
+			!authz.Can(c.GetInt("id"), c.GetInt("role"), authz.TaskPluginBind) {
+			c.JSON(http.StatusOK, gin.H{
+				"success": false,
+				"message": "task plugin channels require the task_plugin.bind permission",
+			})
+			return
+		}
 	}
 
 	// New channels always enter the staging group. A later group edit starts dispatch.
@@ -992,6 +996,10 @@ func AddChannel(c *gin.Context) {
 		(addChannelRequest.Channel.BaseURL == nil || strings.TrimSpace(*addChannelRequest.Channel.BaseURL) == "")
 	// 使用统一的校验函数
 	if err := validateChannel(addChannelRequest.Channel, true); err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	if err := validateAdminChannelURLs(c, addChannelRequest.Channel, !baseURLFromPluginDefault, false); err != nil {
 		common.ApiError(c, err)
 		return
 	}
@@ -1447,17 +1455,30 @@ func UpdateChannel(c *gin.Context) {
 		normalizedOriginProxy, originProxyErr := service.NormalizeProxyURL(originProxy)
 		proxyChanged = originProxyErr != nil || normalizedOriginProxy != newProxy
 	}
-	// Changing which plugins a channel binds needs the bind permission on any
-	// channel type; resubmitting an unchanged New API binding list does not, so
-	// administrators without it can still edit the rest of a gateway channel.
+	// Changing which task or request plugins a channel binds needs the bind
+	// permission on any channel type; resubmitting unchanged bindings does not,
+	// so administrators without it can still edit the rest of the channel.
 	if settingProvided &&
-		!slices.Equal(channel.GetSetting().TaskPluginBindings(), originChannel.GetSetting().TaskPluginBindings()) &&
+		(!slices.Equal(channel.GetSetting().TaskPluginBindings(), originChannel.GetSetting().TaskPluginBindings()) ||
+			!slices.Equal(channel.GetSetting().RequestPlugins, originChannel.GetSetting().RequestPlugins)) &&
 		!authz.Can(c.GetInt("id"), c.GetInt("role"), authz.TaskPluginBind) {
 		c.JSON(http.StatusOK, gin.H{
 			"success": false,
 			"message": "task plugin channels require the task_plugin.bind permission",
 		})
 		return
+	}
+	// New channels require automatic disabling; non-root admins cannot turn it off.
+	if c.GetInt("role") < common.RoleRootUser &&
+		channel.AutoBan != nil && *channel.AutoBan == 0 && originChannel.GetAutoBan() {
+		common.ApiErrorT(c, "Unauthorized, insufficient privileges")
+		return
+	}
+	if proxyChanged || otherSettingsProvided {
+		if err := validateAdminChannelURLs(c, &channel.Channel, false, false); err != nil {
+			common.ApiError(c, err)
+			return
+		}
 	}
 
 	// Always copy the original ChannelInfo so that fields like IsMultiKey and MultiKeySize are retained.
@@ -1952,10 +1973,23 @@ func FetchModels(c *gin.Context) {
 			BaseURL: &baseURL,
 		}
 		if req.Type == constant.ChannelTypeTaskPlugin {
+			if !authz.Can(c.GetInt("id"), c.GetInt("role"), authz.TaskPluginBind) {
+				c.JSON(http.StatusOK, gin.H{
+					"success": false,
+					"message": "task plugin channels require the task_plugin.bind permission",
+				})
+				return
+			}
 			if err := applyTaskPluginModelPreview(channel, req); err != nil {
 				common.ApiError(c, err)
 				return
 			}
+		}
+	}
+	if req.ChannelID <= 0 {
+		if err := validateAdminChannelURLs(c, channel, true, true); err != nil {
+			common.ApiError(c, err)
+			return
 		}
 	}
 
@@ -2067,7 +2101,10 @@ func CopyChannel(c *gin.Context) {
 		common.ApiErrorT(c, "Failed to fetch channel. Please try again later")
 		return
 	}
-	if (origin.Type == constant.ChannelTypeTaskPlugin || len(origin.GetSetting().TaskPluginBindings()) > 0) &&
+	originSetting := origin.GetSetting()
+	if (origin.Type == constant.ChannelTypeTaskPlugin ||
+		len(originSetting.TaskPluginBindings()) > 0 ||
+		len(originSetting.RequestPlugins) > 0) &&
 		!authz.Can(c.GetInt("id"), c.GetInt("role"), authz.TaskPluginBind) {
 		c.JSON(http.StatusOK, gin.H{"success": false, "message": "task plugin channels require the task_plugin.bind permission"})
 		return
@@ -2076,13 +2113,19 @@ func CopyChannel(c *gin.Context) {
 	// clone channel
 	clone := *origin // shallow copy is sufficient as we will overwrite primitives
 	clone.Id = 0     // let DB auto-generate
+	clone.CreatorId = c.GetInt("id")
 	clone.CreatedTime = common.GetTimestamp()
 	clone.Name = origin.Name + suffix
 	clone.TestTime = 0
 	clone.ResponseTime = 0
+	clone.AzureMeta = nil
+	clone.BalanceDetail = nil
+	clone.OtherInfo = ""
+	clone.DispatchInfo = ""
 	if resetBalance {
 		clone.Balance = 0
 		clone.UsedQuota = 0
+		clone.BalanceUpdatedTime = 0
 	}
 	service.DropPluginCredentials(&clone)
 

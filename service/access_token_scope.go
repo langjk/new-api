@@ -149,7 +149,11 @@ func AccessTokenCatalog(userID, role int) []AccessTokenCatalogGroup {
 			}
 			resource := AccessTokenResource{Resource: definition.Resource, LabelKey: definition.LabelKey}
 			for _, action := range definition.Actions {
-				if authz.Can(userID, role, authz.Permission{Resource: definition.Resource, Action: action.Action}) {
+				perm := authz.Permission{Resource: definition.Resource, Action: action.Action}
+				if perm == authz.ChannelSecretView && role < common.RoleRootUser {
+					continue
+				}
+				if authz.Can(userID, role, perm) {
 					resource.Actions = append(resource.Actions, action)
 				}
 			}
