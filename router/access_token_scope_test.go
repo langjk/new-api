@@ -423,3 +423,100 @@ func TestP1GlobalLogAndDataRoutesRequireRoot(t *testing.T) {
 	}
 	assert.False(t, adminResources["log"])
 }
+
+func TestP2GlobalConfigAndChannelDeleteRequireRoot(t *testing.T) {
+	setupRelayRouterTestDB(t)
+	require.NoError(t, model.DB.AutoMigrate(
+		&model.UserAccessToken{},
+		&model.AuditLog{},
+		&model.Model{},
+		&model.Vendor{},
+		&model.PrefillGroup{},
+	))
+	engine := gin.New()
+	SetApiRouter(engine)
+
+	issueToken := func(username string, role int, scopes []string) string {
+		user := model.User{
+			Username: username,
+			AffCode:  username,
+			Role:     role,
+			Group:    "default",
+			Status:   common.UserStatusEnabled,
+		}
+		require.NoError(t, model.DB.Create(&user).Error)
+		suffix, err := common.GenerateRandomCharsKey(43)
+		require.NoError(t, err)
+		raw := model.AccessTokenPrefix + suffix
+		token := model.UserAccessToken{
+			Name:      username,
+			TokenHash: model.AccessTokenFingerprint(raw),
+			TokenHint: model.AccessTokenHint(raw),
+		}
+		require.NoError(t, token.SetScopes(scopes))
+		require.NoError(t, model.CreateUserAccessToken(user.Id, &token, service.AccessTokenMaxPerUser))
+		return raw
+	}
+
+	allScopes := []string{
+		"model:read", "model:write",
+		"deployment:read", "deployment:write",
+		"group:read", "group:write",
+		"channel:sensitive_write",
+	}
+	adminToken := issueToken("p2-admin", common.RoleAdminUser, allScopes)
+	rootToken := issueToken("p2-root", common.RoleRootUser, allScopes)
+
+	for _, tc := range []struct {
+		method string
+		path   string
+		rootOK bool
+	}{
+		{http.MethodGet, "/api/models/", true},
+		{http.MethodGet, "/api/vendors/", true},
+		{http.MethodGet, "/api/deployments/settings", true},
+		{http.MethodPost, "/api/prefill_group/", false},
+		{http.MethodPut, "/api/prefill_group/", false},
+		{http.MethodDelete, "/api/prefill_group/1", false},
+		{http.MethodDelete, "/api/channel/1", false},
+		{http.MethodPost, "/api/channel/batch", false},
+	} {
+		t.Run("root-only "+tc.method+" "+tc.path, func(t *testing.T) {
+			unauthRec := httptest.NewRecorder()
+			engine.ServeHTTP(unauthRec, httptest.NewRequest(tc.method, tc.path, nil))
+			assert.Equal(t, http.StatusUnauthorized, unauthRec.Code)
+
+			adminReq := httptest.NewRequest(tc.method, tc.path, nil)
+			adminReq.Header.Set("Authorization", "Bearer "+adminToken)
+			adminRec := httptest.NewRecorder()
+			engine.ServeHTTP(adminRec, adminReq)
+			assert.Equal(t, http.StatusForbidden, adminRec.Code)
+
+			if tc.rootOK {
+				rootReq := httptest.NewRequest(tc.method, tc.path, nil)
+				rootReq.Header.Set("Authorization", "Bearer "+rootToken)
+				rootRec := httptest.NewRecorder()
+				engine.ServeHTTP(rootRec, rootReq)
+				assert.Equal(t, http.StatusOK, rootRec.Code)
+			}
+		})
+	}
+
+	// Admin must retain read access to prefill groups for channel configuration.
+	prefillReq := httptest.NewRequest(http.MethodGet, "/api/prefill_group/", nil)
+	prefillReq.Header.Set("Authorization", "Bearer "+adminToken)
+	prefillRec := httptest.NewRecorder()
+	engine.ServeHTTP(prefillRec, prefillReq)
+	assert.Equal(t, http.StatusOK, prefillRec.Code)
+
+	// Admin PAT catalog must not expose Root-only model or deployment scopes.
+	adminResources := map[string]bool{}
+	for _, group := range service.AccessTokenCatalog(1, common.RoleAdminUser) {
+		for _, res := range group.Resources {
+			adminResources[res.Resource] = true
+		}
+	}
+	assert.False(t, adminResources["model"])
+	assert.False(t, adminResources["deployment"])
+	assert.True(t, adminResources["group"])
+}

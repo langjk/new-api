@@ -35,8 +35,9 @@ import { useAuthStore } from '@/stores/auth-store'
 import { CommandMenu } from '../command-menu'
 import { Search } from '../search'
 
-const adminEntries = ['Channels', 'Models']
+const adminEntries = ['Channels']
 const superAdminEntries = [
+  'Models',
   'Users',
   'Redemption Codes',
   'Subscriptions',

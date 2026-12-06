@@ -75,6 +75,8 @@ var rootOnlyChannelRoutes = []string{
 	http.MethodGet + " /update_balance",
 	http.MethodGet + " /update_balance/task/:task_id",
 	http.MethodPost + " /priority/reorder",
+	http.MethodDelete + " /:id",
+	http.MethodPost + " /batch",
 	http.MethodDelete + " /disabled",
 	http.MethodPost + " /tag/disabled",
 	http.MethodPost + " /tag/enabled",
