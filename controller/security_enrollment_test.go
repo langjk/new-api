@@ -346,7 +346,17 @@ func TestSecurityEnrollmentAccessTokenLifecycleConsumesProofs(t *testing.T) {
 	for _, audit := range audits {
 		actions = append(actions, audit.Action)
 	}
-	assert.Equal(t, []string{"access_token.generate", "access_token.generate", "access_token.revoke", "access_token.revoke"}, actions)
+	assert.Equal(t, []string{
+		"user.security_verify_failed",
+		"access_token.generate",
+		"user.security_verify_failed",
+		"user.security_verify_failed",
+		"access_token.generate",
+		"user.security_verify_failed",
+		"user.security_verify_failed",
+		"access_token.revoke",
+		"access_token.revoke",
+	}, actions)
 	encoded, err := common.Marshal(audits)
 	require.NoError(t, err)
 	for _, secret := range append(created, "previous-token", proof, legacyProof) {

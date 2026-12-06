@@ -670,7 +670,7 @@ func TestAuditRoleVisibilityAndPermissions(t *testing.T) {
 				}
 			}
 			require.NoError(t, common.Unmarshal(response.Body.Bytes(), &result))
-			assert.Equal(t, 2, result.Data.Total)
+			assert.Equal(t, 4, result.Data.Total)
 			require.Len(t, result.Data.Items, 1)
 			assert.Equal(t, 10, result.Data.Items[0].ActorRole)
 			assert.NotContains(t, response.Body.String(), "root-only")
@@ -688,7 +688,7 @@ func TestAuditRoleVisibilityAndPermissions(t *testing.T) {
 	assert.Contains(t, rootSelf.Body.String(), `"actor_role":100`)
 	assert.NotContains(t, rootSelf.Body.String(), "admin_info")
 	rootAll := auditRequest(router, "GET", "/api/audit?category=security", rootToken)
-	assert.Contains(t, rootAll.Body.String(), `"total":7`)
+	assert.Contains(t, rootAll.Body.String(), `"total":9`)
 	assert.Contains(t, rootAll.Body.String(), "root-only")
 	require.NoError(t, authz.SetUserPermissions(admin.Id, authz.PermissionsMap{authz.ResourceAudit: {authz.ActionRead: false}}))
 	for _, credential := range []string{pat, jwt} {
