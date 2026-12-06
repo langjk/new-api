@@ -160,11 +160,16 @@ test('non-root admin create flow restricts providers, shows allowed domains, hid
     screen.queryByRole('tab', { name: 'Gateways' })
   ).not.toBeInTheDocument()
 
-  // Select Azure and verify Allowed Base URLs card appears with domain rules.
+  // Select Azure and verify Allowed Base URLs card appears with domain rules
+  // and Default API Version is prefilled and locked.
   await user.click(screen.getByRole('option', { name: 'Azure Built-in #3' }))
   expect(screen.getByText('Allowed Base URLs')).toBeInTheDocument()
   expect(screen.getByText('services.ai.azure.com')).toBeInTheDocument()
   expect(screen.getByText('openai.azure.com')).toBeInTheDocument()
+  const azureApiVersion = screen.getByLabelText(/Default API Version/)
+  expect(azureApiVersion).toHaveValue('2025-04-01-preview')
+  expect(azureApiVersion).toBeDisabled()
+  expect(azureApiVersion).toHaveAttribute('readonly')
 
   // Request & Response tab is hidden for non-root; Routing & Other stay visible.
   expect(

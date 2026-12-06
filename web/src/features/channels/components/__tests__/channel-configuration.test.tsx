@@ -3902,3 +3902,76 @@ test.each([true, false])(
     }
   }
 )
+
+test('creating an Azure channel prefills Default API Version, locks it, and submits it', async () => {
+  const post = vi
+    .spyOn(api, 'post')
+    .mockResolvedValue({ data: { success: true } })
+  const user = userEvent.setup()
+  render(<ConfigurationHarness />)
+
+  await user.click(await screen.findByRole('option', { name: /Azure.*#3/ }))
+  const apiVersion = screen.getByRole('textbox', {
+    name: /Default API Version/,
+  })
+  expect(apiVersion).toHaveValue('2025-04-01-preview')
+  expect(apiVersion).toBeDisabled()
+  expect(apiVersion).toHaveAttribute('readonly')
+
+  await user.type(
+    screen.getByRole('textbox', { name: /AZURE_OPENAI_ENDPOINT/ }),
+    'https://docs-test-001.openai.azure.com'
+  )
+  await user.type(screen.getByLabelText(/^API Key/), 'azure-secret-key')
+  await user.click(screen.getByRole('button', { name: 'Fill Related Models' }))
+  await user.click(screen.getByRole('button', { name: 'Create Channel' }))
+
+  await waitFor(() => expect(post).toHaveBeenCalledTimes(1))
+  expect(post.mock.calls[0]?.[1]).toMatchObject({
+    channel: expect.objectContaining({
+      type: 3,
+      other: '2025-04-01-preview',
+    }),
+  })
+})
+
+test('switching away from Azure clears the prefilled Default API Version before creating another provider', async () => {
+  const post = vi
+    .spyOn(api, 'post')
+    .mockResolvedValue({ data: { success: true } })
+  const user = userEvent.setup()
+  render(<ConfigurationHarness />)
+
+  await user.click(await screen.findByRole('option', { name: /Azure.*#3/ }))
+  expect(
+    screen.getByRole('textbox', { name: /Default API Version/ })
+  ).toHaveValue('2025-04-01-preview')
+
+  await user.click(screen.getByRole('button', { name: 'Change provider' }))
+  await user.click(screen.getByRole('option', { name: /OpenAI.*#1/ }))
+  await user.type(screen.getByLabelText(/^API Key/), 'sk-openai-key')
+  await user.click(screen.getByRole('button', { name: 'Create Channel' }))
+
+  await waitFor(() => expect(post).toHaveBeenCalledTimes(1))
+  expect(post.mock.calls[0]?.[1]).toMatchObject({
+    channel: expect.objectContaining({
+      type: 1,
+      other: null,
+    }),
+  })
+})
+
+test('editing an Azure channel locks Default API Version and defaults to 2025-04-01-preview when empty', async () => {
+  editingChannel.type = 3
+  editingChannel.base_url = 'https://docs-test-001.openai.azure.com'
+  editingChannel.other = ''
+  render(<ConfigurationHarness currentRow={editingChannel} />)
+
+  await screen.findByDisplayValue('Existing channel')
+  const apiVersion = screen.getByRole('textbox', {
+    name: /Default API Version/,
+  })
+  expect(apiVersion).toHaveValue('2025-04-01-preview')
+  expect(apiVersion).toBeDisabled()
+  expect(apiVersion).toHaveAttribute('readonly')
+})

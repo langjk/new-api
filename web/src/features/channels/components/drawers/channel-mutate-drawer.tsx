@@ -168,6 +168,7 @@ import {
   useRedirectPanelPlacement,
 } from '../../hooks/use-redirect-panel-placement'
 import {
+  AZURE_DEFAULT_API_VERSION,
   CHANNEL_FORM_DEFAULT_VALUES,
   CHANNEL_TYPE_ADVANCED_CUSTOM,
   channelFormSchema,
@@ -953,6 +954,13 @@ export function ChannelMutateDrawer({
         const previousPlugin = taskPluginOptionsQuery.data?.find(
           (item) => item.key === previousKey
         )
+        if (
+          !isEditing &&
+          form.getValues('type') === 3 &&
+          form.getValues('other') === AZURE_DEFAULT_API_VERSION
+        ) {
+          form.setValue('other', '', { shouldDirty: false })
+        }
         form.setValue('type', CHANNEL_TYPE_TASK_PLUGIN, { shouldDirty: true })
         form.setValue('task_plugin_key', plugin.key, { shouldDirty: true })
         // Settings belong to the plugin that declared them.
@@ -996,7 +1004,21 @@ export function ChannelMutateDrawer({
         ) {
           return
         }
+        const previousType = form.getValues('type')
         form.setValue('type', target.type, { shouldDirty: true })
+        if (!isEditing) {
+          if (target.type === 3) {
+            form.setValue('other', AZURE_DEFAULT_API_VERSION, {
+              shouldDirty: false,
+              shouldValidate: true,
+            })
+          } else if (
+            previousType === 3 &&
+            form.getValues('other') === AZURE_DEFAULT_API_VERSION
+          ) {
+            form.setValue('other', '', { shouldDirty: false })
+          }
+        }
         if (!isEditing && !providerTarget && !form.getValues('name').trim()) {
           const label = CHANNEL_TYPE_OPTIONS.find(
             (option) => option.value === target.type
@@ -1010,6 +1032,7 @@ export function ChannelMutateDrawer({
     [
       canBindTaskPlugin,
       canEditSensitive,
+      canRevealChannelKey,
       channelData?.data?.type,
       providerTarget,
       isEditing,
@@ -1236,6 +1259,16 @@ export function ChannelMutateDrawer({
   // Handle type change - set default values for specific types
   useEffect(() => {
     if (isEditing) return // Don't auto-set defaults when editing
+
+    // Type 3 (Azure) - set fixed default other (API version)
+    if (currentType === 3) {
+      if (form.getValues('other') !== AZURE_DEFAULT_API_VERSION) {
+        form.setValue('other', AZURE_DEFAULT_API_VERSION, {
+          shouldDirty: false,
+          shouldValidate: true,
+        })
+      }
+    }
 
     // Type 45 (VolcEngine) - set default base_url
     if (currentType === 45) {
@@ -3973,8 +4006,11 @@ export function ChannelMutateDrawer({
                       <FormLabel required>{t('Default API Version')}</FormLabel>
                       <FormControl>
                         <Input
-                          placeholder={t('e.g., 2025-04-01-preview')}
                           {...field}
+                          value={field.value || AZURE_DEFAULT_API_VERSION}
+                          readOnly
+                          disabled
+                          placeholder={t('e.g., 2025-04-01-preview')}
                         />
                       </FormControl>
                       <FormDescription>

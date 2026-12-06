@@ -47,6 +47,8 @@ import { supportsResponsesWebSocket } from './responses-websocket'
 // Form Validation Schema
 // ============================================================================
 
+export const AZURE_DEFAULT_API_VERSION = '2025-04-01-preview'
+
 const SUPPORTED_PROXY_PROTOCOLS = new Set([
   'http:',
   'https:',
@@ -680,7 +682,10 @@ export function transformChannelToFormDefaults(
     param_override: channel.param_override || '',
     header_override: channel.header_override || '',
     settings: channel.settings || '{}',
-    other: channel.other || '',
+    other:
+      channel.type === 3
+        ? channel.other || AZURE_DEFAULT_API_VERSION
+        : channel.other || '',
     multi_key_mode: 'single',
     multi_key_type: channel.channel_info.multi_key_mode || 'random',
     batch_add_set_key_prefix_2_name: false,
@@ -978,7 +983,8 @@ export function transformFormDataToCreatePayload(formData: ChannelFormValues): {
     param_override: formData.param_override || null,
     header_override: formData.header_override || null,
     settings: buildSettingsJSON(formData),
-    other: formData.other || '',
+    other:
+      formData.type === 3 ? AZURE_DEFAULT_API_VERSION : formData.other || '',
   }
 
   // Clean up empty strings to null for optional fields
@@ -1023,7 +1029,10 @@ export function transformFormDataToUpdatePayload(
     param_override: formData.param_override || null,
     header_override: formData.header_override || null,
     settings: buildSettingsJSON(formData),
-    other: formData.other || '',
+    other:
+      formData.type === 3
+        ? formData.other || AZURE_DEFAULT_API_VERSION
+        : formData.other || '',
   }
 
   // Only include key if it was changed (not empty)
