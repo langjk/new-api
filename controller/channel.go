@@ -983,10 +983,12 @@ func AddChannel(c *gin.Context) {
 	addChannelRequest := AddChannelRequest{}
 	err := c.ShouldBindJSON(&addChannelRequest)
 	if err != nil {
+		recordChannelCreateRejectedAudit(c, nil, err.Error(), nil)
 		common.ApiError(c, err)
 		return
 	}
 
+	var strippedFields map[string]any
 	// Binding a task or request plugin needs task_plugin.bind on any channel type.
 	if addChannelRequest.Channel != nil {
 		clearNewChannelServerFields(addChannelRequest.Channel)
@@ -995,12 +997,15 @@ func AddChannel(c *gin.Context) {
 			len(setting.TaskPluginBindings()) > 0 ||
 			len(setting.RequestPlugins) > 0) &&
 			!authz.Can(c.GetInt("id"), c.GetInt("role"), authz.TaskPluginBind) {
+			const msg = "task plugin channels require the task_plugin.bind permission"
+			recordChannelCreateRejectedAudit(c, &addChannelRequest, msg, nil)
 			c.JSON(http.StatusOK, gin.H{
 				"success": false,
-				"message": "task plugin channels require the task_plugin.bind permission",
+				"message": msg,
 			})
 			return
 		}
+		strippedFields = sanitizeNonRootChannelCreate(c, addChannelRequest.Channel)
 	}
 
 	// New channels always enter the staging group. A later group edit starts dispatch.
@@ -1013,14 +1018,17 @@ func AddChannel(c *gin.Context) {
 		(addChannelRequest.Channel.BaseURL == nil || strings.TrimSpace(*addChannelRequest.Channel.BaseURL) == "")
 	// 使用统一的校验函数
 	if err := validateChannel(addChannelRequest.Channel, true); err != nil {
+		recordChannelCreateRejectedAudit(c, &addChannelRequest, err.Error(), strippedFields)
 		common.ApiError(c, err)
 		return
 	}
 	if err := validateAdminChannelURLs(c, addChannelRequest.Channel, !baseURLFromPluginDefault, false); err != nil {
+		recordChannelCreateRejectedAudit(c, &addChannelRequest, err.Error(), strippedFields)
 		common.ApiError(c, err)
 		return
 	}
 	if err := checkPluginChannelKeys(c, addChannelRequest.Channel, addChannelRequest.Channel.Key, ""); err != nil {
+		recordChannelCreateRejectedAudit(c, &addChannelRequest, err.Error(), strippedFields)
 		common.ApiError(c, err)
 		return
 	}
@@ -1029,7 +1037,9 @@ func AddChannel(c *gin.Context) {
 	// a login; batch mode makes one channel per key, so it still needs keys.
 	keyless := strings.TrimSpace(addChannelRequest.Channel.Key) == "" && service.ChannelSupportsPluginLogin(addChannelRequest.Channel)
 	if keyless && addChannelRequest.Mode == "batch" {
-		common.ApiError(c, fmt.Errorf("channel cannot be empty"))
+		err := fmt.Errorf("channel cannot be empty")
+		recordChannelCreateRejectedAudit(c, &addChannelRequest, err.Error(), strippedFields)
+		common.ApiError(c, err)
 		return
 	}
 
@@ -1041,7 +1051,9 @@ func AddChannel(c *gin.Context) {
 	// Multi-key channels are no longer supported for new channels. Existing
 	// multi-key records remain readable and routable for compatibility.
 	if addChannelRequest.Mode == "multi_to_single" {
-		common.ApiErrorT(c, "Multi-key mode has been removed")
+		err := common.NewMessage("Multi-key mode has been removed")
+		recordChannelCreateRejectedAudit(c, &addChannelRequest, err.Error(), strippedFields)
+		common.ApiError(c, err)
 		return
 	}
 	inputIndices := make([]int, 0)
@@ -1051,6 +1063,7 @@ func AddChannel(c *gin.Context) {
 			// multi json
 			keys, inputIndices, err = getVertexArrayKeys(addChannelRequest.Channel.Key)
 			if err != nil {
+				recordChannelCreateRejectedAudit(c, &addChannelRequest, err.Error(), strippedFields)
 				common.ApiError(c, err)
 				return
 			}
@@ -1064,11 +1077,14 @@ func AddChannel(c *gin.Context) {
 		keys = []string{addChannelRequest.Channel.Key}
 		inputIndices = []int{0}
 	default:
-		common.ApiErrorT(c, "Unsupported add mode")
+		err := common.NewMessage("Unsupported add mode")
+		recordChannelCreateRejectedAudit(c, &addChannelRequest, err.Error(), strippedFields)
+		common.ApiError(c, err)
 		return
 	}
 
 	if err := validateNonRootChannelCreate(c, addChannelRequest.Channel, keys); err != nil {
+		recordChannelCreateRejectedAudit(c, &addChannelRequest, err.Error(), strippedFields)
 		common.ApiError(c, err)
 		return
 	}
@@ -1102,18 +1118,10 @@ func AddChannel(c *gin.Context) {
 	}
 	err = model.BatchInsertChannels(channels)
 	if err != nil {
+		recordChannelCreateRejectedAudit(c, &addChannelRequest, err.Error(), strippedFields)
 		common.ApiError(c, err)
 		return
 	}
-	createAudit := map[string]any{
-		"name":  addChannelRequest.Channel.Name,
-		"type":  addChannelRequest.Channel.Type,
-		"count": len(channels),
-	}
-	if baseURLFromPluginDefault {
-		createAudit["base_url_source"] = "plugin_default"
-	}
-	recordManageAudit(c, "channel.create", createAudit)
 	ids := make([]int, len(channels))
 	results := make([]gin.H, 0, len(inputIndices))
 	for i, channel := range channels {
@@ -1122,6 +1130,20 @@ func AddChannel(c *gin.Context) {
 			results = append(results, gin.H{"input_index": inputIndex, "channel_id": channel.Id})
 		}
 	}
+	createAudit := map[string]any{
+		"name":  addChannelRequest.Channel.Name,
+		"type":  addChannelRequest.Channel.Type,
+		"count": len(channels),
+		"ids":   ids,
+	}
+	if baseURLFromPluginDefault {
+		createAudit["base_url_source"] = "plugin_default"
+	}
+	if len(strippedFields) > 0 {
+		createAudit["stripped_fields"] = strippedFields
+		logChannelCreateSanitized(c, addChannelRequest.Channel, ids, strippedFields)
+	}
+	recordManageAudit(c, "channel.create", createAudit)
 	data := gin.H{"ids": ids, "results": results}
 	if len(ids) == 1 {
 		data["id"] = ids[0]

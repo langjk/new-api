@@ -609,21 +609,6 @@ func normalizedHTTP2Shards(shards int) int {
 	return shards
 }
 
-func hasRestrictedChannelSettingsOnCreate(s dto.ChannelSettings) bool {
-	return strings.TrimSpace(s.TaskPluginKey) != "" ||
-		len(s.TaskExtendPluginKeys) > 0 ||
-		len(s.RequestPlugins) > 0 ||
-		s.ForceFormat ||
-		s.ThinkingToContent ||
-		s.PassThroughBodyEnabled ||
-		s.ResponsesWebSocketEnabled ||
-		strings.TrimSpace(s.SystemPrompt) != "" ||
-		s.SystemPromptOverride ||
-		normalizedHTTPProtocol(s.HTTPProtocol) != dto.HTTPProtocolAuto ||
-		normalizedHTTP2Shards(s.HTTP2ConnectionShards) != 1 ||
-		s.TLSInsecureSkipVerify
-}
-
 func hasRestrictedChannelSettingsChange(next, origin dto.ChannelSettings) bool {
 	return strings.TrimSpace(next.TaskPluginKey) != strings.TrimSpace(origin.TaskPluginKey) ||
 		!slices.Equal(next.TaskExtendPluginKeys, origin.TaskExtendPluginKeys) ||
@@ -637,30 +622,6 @@ func hasRestrictedChannelSettingsChange(next, origin dto.ChannelSettings) bool {
 		normalizedHTTPProtocol(next.HTTPProtocol) != normalizedHTTPProtocol(origin.HTTPProtocol) ||
 		normalizedHTTP2Shards(next.HTTP2ConnectionShards) != normalizedHTTP2Shards(origin.HTTP2ConnectionShards) ||
 		next.TLSInsecureSkipVerify != origin.TLSInsecureSkipVerify
-}
-
-func hasNonEmptyRawJSON(raw []byte) bool {
-	trimmed := strings.TrimSpace(string(raw))
-	return trimmed != "" && trimmed != "null" && trimmed != "{}"
-}
-
-func hasRestrictedChannelOtherSettingsOnCreate(s dto.ChannelOtherSettings) bool {
-	return s.ClaudeBetaQuery ||
-		s.AllowServiceTier ||
-		s.AllowInferenceGeo ||
-		s.AllowSpeed ||
-		s.AllowSafetyIdentifier ||
-		s.DisableStore ||
-		s.AllowIncludeObfuscation ||
-		s.DisableTaskPollingSleep ||
-		s.UpstreamModelUpdateCheckEnabled ||
-		s.UpstreamModelUpdateAutoSyncEnabled ||
-		len(s.UpstreamModelUpdateIgnoredModels) > 0 ||
-		s.OllamaOpenAIChat ||
-		strings.TrimSpace(s.ToolLossPolicy) != "" ||
-		s.AdvancedCustom != nil ||
-		hasNonEmptyRawJSON(s.PluginConfig) ||
-		len(s.PluginRoutes) > 0
 }
 
 func hasRestrictedChannelOtherSettingsChange(next, origin dto.ChannelOtherSettings, originType int) bool {
@@ -683,6 +644,302 @@ func hasRestrictedChannelOtherSettingsChange(next, origin dto.ChannelOtherSettin
 		next.OllamaOpenAIChat != origin.OllamaOpenAIChat ||
 		strings.TrimSpace(next.ToolLossPolicy) != strings.TrimSpace(origin.ToolLossPolicy) ||
 		(next.AdvancedCustom != nil) != (origin.AdvancedCustom != nil)
+}
+
+func sanitizeURLForAuditLog(rawURL string) string {
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" {
+		return ""
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil {
+		return trimmed
+	}
+	if parsed.User != nil {
+		parsed.User = url.User("***")
+		return parsed.String()
+	}
+	return trimmed
+}
+
+// sanitizeNonRootChannelCreate strips privileged/advanced fields submitted by
+// non-root administrators during channel creation instead of rejecting the
+// request, keeping full compatibility with legacy new-api add-channel payloads
+// while enforcing non-root privilege boundaries fail-closed. It returns a
+// non-secret map of the original values that were stripped/overridden for
+// audit review and rollback (nil if nothing was changed).
+func sanitizeNonRootChannelCreate(c *gin.Context, channel *model.Channel) map[string]any {
+	if channel == nil || c.GetInt("role") >= common.RoleRootUser {
+		return nil
+	}
+	stripped := make(map[string]any)
+	if trimmedGroup := strings.TrimSpace(channel.Group); trimmedGroup != "" && trimmedGroup != "default" {
+		stripped["group"] = channel.Group
+	}
+	if channel.AutoBan != nil && *channel.AutoBan != 1 {
+		stripped["auto_ban"] = *channel.AutoBan
+	}
+	if origPriority := ptrInt64OrZero(channel.Priority); origPriority != 0 {
+		stripped["priority"] = origPriority
+	}
+	if origWeight := ptrUintOrZero(channel.Weight); origWeight != 0 {
+		stripped["weight"] = origWeight
+	}
+	if origHeader := normalizedOptionalText(channel.HeaderOverride); origHeader != "" {
+		stripped["header_override"] = origHeader
+	}
+	if origParam := normalizedOptionalText(channel.ParamOverride); origParam != "" {
+		stripped["param_override"] = origParam
+	}
+	if origStatusMap := normalizedOptionalText(channel.StatusCodeMapping); origStatusMap != "" {
+		stripped["status_code_mapping"] = origStatusMap
+	}
+
+	zeroPriority := int64(0)
+	zeroWeight := uint(0)
+	channel.Priority = &zeroPriority
+	channel.Weight = &zeroWeight
+	channel.HeaderOverride = nil
+	channel.ParamOverride = nil
+	channel.StatusCodeMapping = nil
+
+	if channel.Setting != nil && strings.TrimSpace(*channel.Setting) != "" {
+		var parsed dto.ChannelSettings
+		if err := common.Unmarshal([]byte(*channel.Setting), &parsed); err == nil {
+			strippedSetting := make(map[string]any)
+			if strings.TrimSpace(parsed.TaskPluginKey) != "" {
+				strippedSetting["task_plugin_key"] = parsed.TaskPluginKey
+			}
+			if len(parsed.TaskExtendPluginKeys) > 0 {
+				strippedSetting["task_extend_plugin_keys"] = parsed.TaskExtendPluginKeys
+			}
+			if len(parsed.RequestPlugins) > 0 {
+				strippedSetting["request_plugins"] = parsed.RequestPlugins
+			}
+			if parsed.ForceFormat {
+				strippedSetting["force_format"] = true
+			}
+			if parsed.ThinkingToContent {
+				strippedSetting["thinking_to_content"] = true
+			}
+			if parsed.PassThroughBodyEnabled {
+				strippedSetting["pass_through_body_enabled"] = true
+			}
+			if parsed.ResponsesWebSocketEnabled {
+				strippedSetting["responses_websocket_enabled"] = true
+			}
+			if strings.TrimSpace(parsed.SystemPrompt) != "" {
+				strippedSetting["system_prompt"] = parsed.SystemPrompt
+			}
+			if parsed.SystemPromptOverride {
+				strippedSetting["system_prompt_override"] = true
+			}
+			if normalizedHTTPProtocol(parsed.HTTPProtocol) != dto.HTTPProtocolAuto {
+				strippedSetting["http_protocol"] = parsed.HTTPProtocol
+			}
+			if normalizedHTTP2Shards(parsed.HTTP2ConnectionShards) != 1 {
+				strippedSetting["http2_connection_shards"] = parsed.HTTP2ConnectionShards
+			}
+			if parsed.TLSInsecureSkipVerify {
+				strippedSetting["tls_insecure_skip_verify"] = true
+			}
+			if len(strippedSetting) > 0 {
+				stripped["setting"] = strippedSetting
+			}
+
+			proxy := strings.TrimSpace(parsed.Proxy)
+			if proxy == "" {
+				channel.Setting = nil
+			} else {
+				channel.SetSetting(dto.ChannelSettings{Proxy: proxy})
+			}
+		}
+	} else {
+		channel.Setting = nil
+	}
+
+	if strings.TrimSpace(channel.OtherSettings) != "" {
+		var parsed dto.ChannelOtherSettings
+		if err := common.UnmarshalJsonStr(channel.OtherSettings, &parsed); err == nil {
+			strippedOther := make(map[string]any)
+			if parsed.ClaudeBetaQuery {
+				strippedOther["claude_beta_query"] = true
+			}
+			if parsed.AllowServiceTier {
+				strippedOther["allow_service_tier"] = true
+			}
+			if parsed.AllowInferenceGeo {
+				strippedOther["allow_inference_geo"] = true
+			}
+			if parsed.AllowSpeed {
+				strippedOther["allow_speed"] = true
+			}
+			if parsed.AllowSafetyIdentifier {
+				strippedOther["allow_safety_identifier"] = true
+			}
+			if parsed.DisableStore {
+				strippedOther["disable_store"] = true
+			}
+			if parsed.AllowIncludeObfuscation {
+				strippedOther["allow_include_obfuscation"] = true
+			}
+			if parsed.DisableTaskPollingSleep {
+				strippedOther["disable_task_polling_sleep"] = true
+			}
+			if parsed.UpstreamModelUpdateCheckEnabled {
+				strippedOther["upstream_model_update_check_enabled"] = true
+			}
+			if parsed.UpstreamModelUpdateAutoSyncEnabled {
+				strippedOther["upstream_model_update_auto_sync_enabled"] = true
+			}
+			if parsed.UpstreamModelUpdateLastCheckTime != 0 {
+				strippedOther["upstream_model_update_last_check_time"] = parsed.UpstreamModelUpdateLastCheckTime
+			}
+			if len(parsed.UpstreamModelUpdateLastDetectedModels) > 0 {
+				strippedOther["upstream_model_update_last_detected_models"] = parsed.UpstreamModelUpdateLastDetectedModels
+			}
+			if len(parsed.UpstreamModelUpdateLastRemovedModels) > 0 {
+				strippedOther["upstream_model_update_last_removed_models"] = parsed.UpstreamModelUpdateLastRemovedModels
+			}
+			if len(parsed.UpstreamModelUpdateIgnoredModels) > 0 {
+				strippedOther["upstream_model_update_ignored_models"] = parsed.UpstreamModelUpdateIgnoredModels
+			}
+			if parsed.OllamaOpenAIChat {
+				strippedOther["ollama_openai_chat"] = true
+			}
+			if strings.TrimSpace(parsed.ToolLossPolicy) != "" {
+				strippedOther["tool_loss_policy"] = parsed.ToolLossPolicy
+			}
+			if parsed.AdvancedCustom != nil {
+				strippedOther["advanced_custom"] = parsed.AdvancedCustom
+			}
+			if trimmedCfg := strings.TrimSpace(string(parsed.PluginConfig)); trimmedCfg != "" && trimmedCfg != "null" && trimmedCfg != "{}" {
+				strippedOther["plugin_config"] = trimmedCfg
+			}
+			if len(parsed.PluginRoutes) > 0 {
+				strippedOther["plugin_routes"] = parsed.PluginRoutes
+			}
+			if len(strippedOther) > 0 {
+				stripped["settings"] = strippedOther
+			}
+
+			cleaned := dto.ChannelOtherSettings{
+				AzureResponsesVersion: parsed.AzureResponsesVersion,
+				VertexKeyType:         parsed.VertexKeyType,
+				VertexProjectID:       parsed.VertexProjectID,
+				VertexAPIVersion:      parsed.VertexAPIVersion,
+				OpenRouterEnterprise:  parsed.OpenRouterEnterprise,
+				AwsKeyType:            parsed.AwsKeyType,
+				AwsApiType:            parsed.AwsApiType,
+			}
+			if cleaned.AzureResponsesVersion == "" &&
+				cleaned.VertexKeyType == "" &&
+				cleaned.VertexProjectID == "" &&
+				cleaned.VertexAPIVersion == "" &&
+				cleaned.OpenRouterEnterprise == nil &&
+				cleaned.AwsKeyType == "" &&
+				cleaned.AwsApiType == "" {
+				channel.OtherSettings = ""
+			} else {
+				channel.SetOtherSettings(cleaned)
+			}
+		}
+	} else {
+		channel.OtherSettings = ""
+	}
+
+	if len(stripped) == 0 {
+		return nil
+	}
+	return stripped
+}
+
+func logChannelCreateSanitized(c *gin.Context, channel *model.Channel, ids []int, stripped map[string]any) {
+	if len(stripped) == 0 || channel == nil {
+		return
+	}
+	payload := map[string]any{
+		"request_id":      c.GetString(common.RequestIdKey),
+		"user_id":         c.GetInt("id"),
+		"username":        c.GetString("username"),
+		"actor_role":      c.GetInt("role"),
+		"ip":              c.ClientIP(),
+		"channel_ids":     ids,
+		"name":            channel.Name,
+		"type":            channel.Type,
+		"stripped_fields": stripped,
+	}
+	if encoded, err := common.Marshal(payload); err == nil {
+		common.SysLog("[CHANNEL_CREATE_SANITIZED] " + string(encoded))
+	}
+}
+
+func recordChannelCreateRejectedAudit(c *gin.Context, req *AddChannelRequest, reason string, stripped map[string]any) {
+	params := map[string]any{
+		"reason": reason,
+	}
+	if req != nil {
+		if req.Mode != "" {
+			params["mode"] = req.Mode
+		}
+		if req.Channel != nil {
+			ch := req.Channel
+			params["name"] = ch.Name
+			params["type"] = ch.Type
+			if ch.Models != "" {
+				params["models"] = ch.Models
+			}
+			if baseURL := sanitizeURLForAuditLog(ch.GetBaseURL()); baseURL != "" {
+				params["base_url"] = baseURL
+			}
+			if strings.TrimSpace(ch.Other) != "" {
+				params["other"] = ch.Other
+			}
+			if ch.Tag != nil && strings.TrimSpace(*ch.Tag) != "" {
+				params["tag"] = *ch.Tag
+			}
+			if strings.TrimSpace(ch.GetSetting().Proxy) != "" {
+				params["proxy_configured"] = true
+			}
+			if strings.TrimSpace(ch.Key) != "" {
+				keyCount := 0
+				for line := range strings.SplitSeq(ch.Key, "\n") {
+					if strings.TrimSpace(line) != "" {
+						keyCount++
+					}
+				}
+				params["key_count"] = keyCount
+			}
+		}
+	}
+	if len(stripped) > 0 {
+		params["stripped_fields"] = stripped
+	}
+	content := fmt.Sprintf("Rejected channel creation: %s", reason)
+	if req != nil && req.Channel != nil && strings.TrimSpace(req.Channel.Name) != "" {
+		content = fmt.Sprintf("Rejected channel creation %s (type %d): %s", req.Channel.Name, req.Channel.Type, reason)
+	}
+	auditInfo := &model.AuditRequestInfo{
+		Method:  c.Request.Method,
+		Route:   c.FullPath(),
+		Path:    c.FullPath(),
+		Status:  200,
+		Success: false,
+	}
+	model.RecordOperationAuditLog(c.GetInt("id"), c.GetInt("role"), content, c.ClientIP(), "channel.create_rejected", params, auditOperatorInfo(c), auditInfo, c)
+	markAuditLogged(c)
+
+	logPayload := map[string]any{
+		"request_id": c.GetString(common.RequestIdKey),
+		"user_id":    c.GetInt("id"),
+		"username":   c.GetString("username"),
+		"actor_role": c.GetInt("role"),
+		"ip":         c.ClientIP(),
+		"params":     params,
+	}
+	if encoded, err := common.Marshal(logPayload); err == nil {
+		common.SysLog("[CHANNEL_CREATE_REJECTED] " + string(encoded))
+	}
 }
 
 func validateNonRootChannelCreate(c *gin.Context, channel *model.Channel, keys []string) error {
@@ -710,18 +967,6 @@ func validateNonRootChannelCreate(c *gin.Context, channel *model.Channel, keys [
 	}
 	if nonEmptyCount > policy.MaxBatchSize {
 		return common.NewMessage("Batch creation exceeds the maximum allowed limit of {{limit}} channels", map[string]any{"limit": policy.MaxBatchSize})
-	}
-	if ptrInt64OrZero(channel.Priority) != 0 || ptrUintOrZero(channel.Weight) != 0 {
-		return common.NewMessage("Unauthorized, insufficient privileges")
-	}
-	if normalizedOptionalText(channel.HeaderOverride) != "" ||
-		normalizedOptionalText(channel.ParamOverride) != "" ||
-		normalizedOptionalText(channel.StatusCodeMapping) != "" {
-		return common.NewMessage("Unauthorized, insufficient privileges")
-	}
-	if hasRestrictedChannelSettingsOnCreate(channel.GetSetting()) ||
-		hasRestrictedChannelOtherSettingsOnCreate(channel.GetOtherSettings()) {
-		return common.NewMessage("Unauthorized, insufficient privileges")
 	}
 	return validateNonRootProviderFields(channel, keys, true)
 }

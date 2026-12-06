@@ -675,30 +675,232 @@ func TestChannelCreatePolicyAndNonRootRestrictions(t *testing.T) {
 		assert.Contains(t, postAddChannel(t, 1, common.RoleRootUser, privateProxy).Body.String(), `"success":true`)
 	})
 
-	t.Run("non-root rejects restricted fields on create while root succeeds", func(t *testing.T) {
+	t.Run("non-root clears restricted fields on create while root preserves them", func(t *testing.T) {
 		restrictedCases := []struct {
-			name string
-			body string
+			name        string
+			body        string
+			assertRoot  func(t *testing.T, ch model.Channel)
+			assertAdmin func(t *testing.T, ch model.Channel)
 		}{
-			{"priority", `{"mode":"single","channel":{"type":1,"name":"r-prio","key":"sk-1","models":"gpt-4o","priority":10}}`},
-			{"weight", `{"mode":"single","channel":{"type":1,"name":"r-weight","key":"sk-1","models":"gpt-4o","weight":5}}`},
-			{"header_override", `{"mode":"single","channel":{"type":1,"name":"r-hdr","key":"sk-1","models":"gpt-4o","header_override":"{\"*\":true}"}}`},
-			{"param_override", `{"mode":"single","channel":{"type":1,"name":"r-param","key":"sk-1","models":"gpt-4o","param_override":"{\"temperature\":0.1}"}}`},
-			{"status_code_mapping", `{"mode":"single","channel":{"type":1,"name":"r-scm","key":"sk-1","models":"gpt-4o","status_code_mapping":"{\"401\":\"400\"}"}}`},
-			{"system_prompt", `{"mode":"single","channel":{"type":1,"name":"r-sp","key":"sk-1","models":"gpt-4o","setting":"{\"system_prompt\":\"injected\"}"}}`},
-			{"pass_through_body", `{"mode":"single","channel":{"type":1,"name":"r-pt","key":"sk-1","models":"gpt-4o","setting":"{\"pass_through_body_enabled\":true}"}}`},
-			{"tls_skip_verify", `{"mode":"single","channel":{"type":1,"name":"r-tls","key":"sk-1","models":"gpt-4o","setting":"{\"tls_insecure_skip_verify\":true}"}}`},
-			{"http_protocol", `{"mode":"single","channel":{"type":1,"name":"r-h1","key":"sk-1","models":"gpt-4o","setting":"{\"http_protocol\":\"http1\"}"}}`},
-			{"http2_shards", `{"mode":"single","channel":{"type":1,"name":"r-sh","key":"sk-1","models":"gpt-4o","setting":"{\"http2_connection_shards\":4}"}}`},
-			{"allow_service_tier", `{"mode":"single","channel":{"type":1,"name":"r-st","key":"sk-1","models":"gpt-4o","settings":"{\"allow_service_tier\":true}"}}`},
-			{"upstream_update_check", `{"mode":"single","channel":{"type":1,"name":"r-up","key":"sk-1","models":"gpt-4o","settings":"{\"upstream_model_update_check_enabled\":true}"}}`},
+			{
+				name: "priority",
+				body: `{"mode":"single","channel":{"type":1,"name":"r-prio","key":"sk-1","models":"gpt-4o","priority":10}}`,
+				assertRoot: func(t *testing.T, ch model.Channel) {
+					assert.Equal(t, int64(10), ptrInt64OrZero(ch.Priority))
+				},
+				assertAdmin: func(t *testing.T, ch model.Channel) {
+					assert.Zero(t, ptrInt64OrZero(ch.Priority))
+				},
+			},
+			{
+				name: "weight",
+				body: `{"mode":"single","channel":{"type":1,"name":"r-weight","key":"sk-1","models":"gpt-4o","weight":5}}`,
+				assertRoot: func(t *testing.T, ch model.Channel) {
+					assert.Equal(t, uint(5), ptrUintOrZero(ch.Weight))
+				},
+				assertAdmin: func(t *testing.T, ch model.Channel) {
+					assert.Zero(t, ptrUintOrZero(ch.Weight))
+				},
+			},
+			{
+				name: "header_override",
+				body: `{"mode":"single","channel":{"type":1,"name":"r-hdr","key":"sk-1","models":"gpt-4o","header_override":"{\"*\":true}"}}`,
+				assertRoot: func(t *testing.T, ch model.Channel) {
+					assert.NotEmpty(t, normalizedOptionalText(ch.HeaderOverride))
+				},
+				assertAdmin: func(t *testing.T, ch model.Channel) {
+					assert.Empty(t, normalizedOptionalText(ch.HeaderOverride))
+				},
+			},
+			{
+				name: "param_override",
+				body: `{"mode":"single","channel":{"type":1,"name":"r-param","key":"sk-1","models":"gpt-4o","param_override":"{\"temperature\":0.1}"}}`,
+				assertRoot: func(t *testing.T, ch model.Channel) {
+					assert.NotEmpty(t, normalizedOptionalText(ch.ParamOverride))
+				},
+				assertAdmin: func(t *testing.T, ch model.Channel) {
+					assert.Empty(t, normalizedOptionalText(ch.ParamOverride))
+				},
+			},
+			{
+				name: "status_code_mapping",
+				body: `{"mode":"single","channel":{"type":1,"name":"r-scm","key":"sk-1","models":"gpt-4o","status_code_mapping":"{\"401\":\"400\"}"}}`,
+				assertRoot: func(t *testing.T, ch model.Channel) {
+					assert.NotEmpty(t, normalizedOptionalText(ch.StatusCodeMapping))
+				},
+				assertAdmin: func(t *testing.T, ch model.Channel) {
+					assert.Empty(t, normalizedOptionalText(ch.StatusCodeMapping))
+				},
+			},
+			{
+				name: "system_prompt",
+				body: `{"mode":"single","channel":{"type":1,"name":"r-sp","key":"sk-1","models":"gpt-4o","setting":"{\"system_prompt\":\"injected\",\"system_prompt_override\":true}"}}`,
+				assertRoot: func(t *testing.T, ch model.Channel) {
+					assert.Equal(t, "injected", ch.GetSetting().SystemPrompt)
+					assert.True(t, ch.GetSetting().SystemPromptOverride)
+				},
+				assertAdmin: func(t *testing.T, ch model.Channel) {
+					assert.Empty(t, ch.GetSetting().SystemPrompt)
+					assert.False(t, ch.GetSetting().SystemPromptOverride)
+				},
+			},
+			{
+				name: "pass_through_body",
+				body: `{"mode":"single","channel":{"type":1,"name":"r-pt","key":"sk-1","models":"gpt-4o","setting":"{\"pass_through_body_enabled\":true,\"force_format\":true,\"thinking_to_content\":true,\"responses_websocket_enabled\":true}"}}`,
+				assertRoot: func(t *testing.T, ch model.Channel) {
+					s := ch.GetSetting()
+					assert.True(t, s.PassThroughBodyEnabled)
+					assert.True(t, s.ForceFormat)
+					assert.True(t, s.ThinkingToContent)
+					assert.True(t, s.ResponsesWebSocketEnabled)
+				},
+				assertAdmin: func(t *testing.T, ch model.Channel) {
+					s := ch.GetSetting()
+					assert.False(t, s.PassThroughBodyEnabled)
+					assert.False(t, s.ForceFormat)
+					assert.False(t, s.ThinkingToContent)
+					assert.False(t, s.ResponsesWebSocketEnabled)
+				},
+			},
+			{
+				name: "tls_skip_verify",
+				body: `{"mode":"single","channel":{"type":1,"name":"r-tls","key":"sk-1","models":"gpt-4o","setting":"{\"tls_insecure_skip_verify\":true}"}}`,
+				assertRoot: func(t *testing.T, ch model.Channel) {
+					assert.True(t, ch.GetSetting().TLSInsecureSkipVerify)
+				},
+				assertAdmin: func(t *testing.T, ch model.Channel) {
+					assert.False(t, ch.GetSetting().TLSInsecureSkipVerify)
+				},
+			},
+			{
+				name: "http_protocol",
+				body: `{"mode":"single","channel":{"type":1,"name":"r-h1","key":"sk-1","models":"gpt-4o","setting":"{\"http_protocol\":\"http1\"}"}}`,
+				assertRoot: func(t *testing.T, ch model.Channel) {
+					assert.Equal(t, dto.HTTPProtocolHTTP1, ch.GetSetting().HTTPProtocol)
+				},
+				assertAdmin: func(t *testing.T, ch model.Channel) {
+					assert.Empty(t, ch.GetSetting().HTTPProtocol)
+				},
+			},
+			{
+				name: "http2_shards",
+				body: `{"mode":"single","channel":{"type":1,"name":"r-sh","key":"sk-1","models":"gpt-4o","setting":"{\"http2_connection_shards\":4}"}}`,
+				assertRoot: func(t *testing.T, ch model.Channel) {
+					assert.Equal(t, 4, ch.GetSetting().HTTP2ConnectionShards)
+				},
+				assertAdmin: func(t *testing.T, ch model.Channel) {
+					assert.Zero(t, ch.GetSetting().HTTP2ConnectionShards)
+				},
+			},
+			{
+				name: "allow_service_tier",
+				body: `{"mode":"single","channel":{"type":1,"name":"r-st","key":"sk-1","models":"gpt-4o","settings":"{\"allow_service_tier\":true,\"claude_beta_query\":true,\"tool_loss_policy\":\"strict\"}"}}`,
+				assertRoot: func(t *testing.T, ch model.Channel) {
+					os := ch.GetOtherSettings()
+					assert.True(t, os.AllowServiceTier)
+					assert.True(t, os.ClaudeBetaQuery)
+					assert.Equal(t, "strict", os.ToolLossPolicy)
+				},
+				assertAdmin: func(t *testing.T, ch model.Channel) {
+					os := ch.GetOtherSettings()
+					assert.False(t, os.AllowServiceTier)
+					assert.False(t, os.ClaudeBetaQuery)
+					assert.Empty(t, os.ToolLossPolicy)
+				},
+			},
+			{
+				name: "upstream_update_check",
+				body: `{"mode":"single","channel":{"type":1,"name":"r-up","key":"sk-1","models":"gpt-4o","settings":"{\"upstream_model_update_check_enabled\":true,\"upstream_model_update_auto_sync_enabled\":true,\"upstream_model_update_ignored_models\":[\"gpt-4o\"]}"}}`,
+				assertRoot: func(t *testing.T, ch model.Channel) {
+					os := ch.GetOtherSettings()
+					assert.True(t, os.UpstreamModelUpdateCheckEnabled)
+					assert.True(t, os.UpstreamModelUpdateAutoSyncEnabled)
+					assert.Equal(t, []string{"gpt-4o"}, os.UpstreamModelUpdateIgnoredModels)
+				},
+				assertAdmin: func(t *testing.T, ch model.Channel) {
+					os := ch.GetOtherSettings()
+					assert.False(t, os.UpstreamModelUpdateCheckEnabled)
+					assert.False(t, os.UpstreamModelUpdateAutoSyncEnabled)
+					assert.Empty(t, os.UpstreamModelUpdateIgnoredModels)
+				},
+			},
+		}
+		parseCreatedID := func(t *testing.T, body string) int {
+			t.Helper()
+			var resp struct {
+				Success bool `json:"success"`
+				Data    struct {
+					ID int `json:"id"`
+				} `json:"data"`
+			}
+			require.NoError(t, common.UnmarshalJsonStr(body, &resp), body)
+			require.True(t, resp.Success, body)
+			require.Positive(t, resp.Data.ID, body)
+			return resp.Data.ID
 		}
 		for _, tc := range restrictedCases {
 			t.Run(tc.name, func(t *testing.T) {
-				assert.Contains(t, postAddChannel(t, 2, common.RoleAdminUser, tc.body).Body.String(), `"success":false`)
-				assert.Contains(t, postAddChannel(t, 1, common.RoleRootUser, tc.body).Body.String(), `"success":true`)
+				adminID := parseCreatedID(t, postAddChannel(t, 2, common.RoleAdminUser, tc.body).Body.String())
+				var adminCh model.Channel
+				require.NoError(t, model.DB.First(&adminCh, adminID).Error)
+				tc.assertAdmin(t, adminCh)
+
+				rootID := parseCreatedID(t, postAddChannel(t, 1, common.RoleRootUser, tc.body).Body.String())
+				var rootCh model.Channel
+				require.NoError(t, model.DB.First(&rootCh, rootID).Error)
+				tc.assertRoot(t, rootCh)
 			})
 		}
+
+		// Legacy combined client payload: preserves proxy & provider settings while stripping restricted fields and auditing them for rollback.
+		legacyBody := `{"mode":"single","channel":{"type":33,"name":"legacy-aws","key":"AKIA123|SECRET456|us-east-1","models":"claude-3-5-sonnet","group":"vip","auto_ban":0,"priority":1,"weight":1,"header_override":"{\"X-A\":\"1\"}","param_override":"{\"temperature\":0.2}","status_code_mapping":"{\"429\":\"200\"}","setting":"{\"force_format\":true,\"http_protocol\":\"http1\",\"pass_through_body_enabled\":true,\"proxy\":\"socks5://user:pass@1.1.1.1:1080\",\"system_prompt\":\"bad\"}","settings":"{\"aws_key_type\":\"ak_sk\",\"allow_service_tier\":true,\"upstream_model_update_check_enabled\":true,\"upstream_model_update_last_check_time\":123}"}}`
+		legacyID := parseCreatedID(t, postAddChannel(t, 2, common.RoleAdminUser, legacyBody).Body.String())
+		var legacyCh model.Channel
+		require.NoError(t, model.DB.First(&legacyCh, legacyID).Error)
+		assert.Equal(t, "default", legacyCh.Group)
+		assert.True(t, legacyCh.GetAutoBan())
+		assert.Zero(t, ptrInt64OrZero(legacyCh.Priority))
+		assert.Zero(t, ptrUintOrZero(legacyCh.Weight))
+		assert.Empty(t, normalizedOptionalText(legacyCh.HeaderOverride))
+		assert.Empty(t, normalizedOptionalText(legacyCh.ParamOverride))
+		assert.Empty(t, normalizedOptionalText(legacyCh.StatusCodeMapping))
+		assert.Equal(t, dto.ChannelSettings{Proxy: "socks5://user:pass@1.1.1.1:1080"}, legacyCh.GetSetting())
+		assert.Equal(t, dto.ChannelOtherSettings{AwsKeyType: dto.AwsKeyTypeAKSK}, legacyCh.GetOtherSettings())
+
+		var createAudit model.AuditLog
+		require.NoError(t, model.LOG_DB.Where("action = ? AND content LIKE ?", "channel.create", "%legacy-aws%").Order("id desc").First(&createAudit).Error)
+		rawCreateAudit, err := common.Marshal(createAudit)
+		require.NoError(t, err)
+		auditJSON := string(rawCreateAudit)
+		assert.Contains(t, auditJSON, fmt.Sprintf(`"ids":[%d]`, legacyID))
+		assert.Contains(t, auditJSON, `"stripped_fields"`)
+		assert.Contains(t, auditJSON, `"priority":1`)
+		assert.Contains(t, auditJSON, `"weight":1`)
+		assert.Contains(t, auditJSON, `"group":"vip"`)
+		assert.Contains(t, auditJSON, `"auto_ban":0`)
+		assert.Contains(t, auditJSON, `"http_protocol":"http1"`)
+		assert.Contains(t, auditJSON, `"allow_service_tier":true`)
+		assert.NotContains(t, auditJSON, "SECRET456", "channel keys must never be written to audit logs")
+		assert.NotContains(t, auditJSON, "user:pass", "proxy credentials must never be written to audit logs")
+
+		// Rejected channel creation also writes a structured channel.create_rejected audit log without secrets.
+		rejectBody := `{"mode":"single","channel":{"type":1,"name":"rejected-bad-url","key":"sk-top-secret-key","base_url":"https://u:p@evil.example.com","models":"gpt-4o","priority":9,"setting":"{\"proxy\":\"socks5://pxu:pxp@1.1.1.1:1080\",\"http_protocol\":\"http1\"}"}}`
+		rejectRec := postAddChannel(t, 2, common.RoleAdminUser, rejectBody)
+		require.Contains(t, rejectRec.Body.String(), `"success":false`)
+		var rejectAudit model.AuditLog
+		require.NoError(t, model.LOG_DB.Where("action = ? AND content LIKE ?", "channel.create_rejected", "%rejected-bad-url%").Order("id desc").First(&rejectAudit).Error)
+		assert.False(t, rejectAudit.Success)
+		rawRejectAudit, err := common.Marshal(rejectAudit)
+		require.NoError(t, err)
+		rejectJSON := string(rawRejectAudit)
+		assert.Contains(t, rejectJSON, `"reason":"Base URL must not contain credentials"`)
+		assert.Contains(t, rejectJSON, `"stripped_fields"`)
+		assert.Contains(t, rejectJSON, `"priority":9`)
+		assert.Contains(t, rejectJSON, `"http_protocol":"http1"`)
+		assert.Contains(t, rejectJSON, `"proxy_configured":true`)
+		assert.NotContains(t, rejectJSON, "sk-top-secret-key")
+		assert.NotContains(t, rejectJSON, "u:p@")
+		assert.NotContains(t, rejectJSON, "pxu:pxp")
 	})
 
 	t.Run("non-root batch limit and prefix naming", func(t *testing.T) {
