@@ -1099,21 +1099,13 @@ func AllDispatchDisplayRows() ([]DispatchDisplayRow, []DispatchDisplayRow, error
 		nameByRemote[remoteKey{ds: rn.Downstream, rid: rn.RemoteChannelId}] = rn.Name
 	}
 
-	identityIDs := make([]int, 0)
-	for _, m := range mappings {
-		if m.IdentityId != nil {
-			identityIDs = append(identityIDs, *m.IdentityId)
-		}
+	var identities []DispatchIdentity
+	if err := silentDB().Select("id", "name").Find(&identities).Error; err != nil {
+		return nil, nil, err
 	}
-	nameByIdentity := make(map[int]string)
-	if len(identityIDs) > 0 {
-		var identities []DispatchIdentity
-		if err := silentDB().Select("id", "name").Where("id IN ?", identityIDs).Find(&identities).Error; err != nil {
-			return nil, nil, err
-		}
-		for _, id := range identities {
-			nameByIdentity[id.Id] = id.Name
-		}
+	nameByIdentity := make(map[int]string, len(identities))
+	for _, id := range identities {
+		nameByIdentity[id.Id] = id.Name
 	}
 
 	currentRows := make([]DispatchDisplayRow, 0, len(mappings))
