@@ -480,6 +480,7 @@ export function OverviewDashboard() {
   const remainQuota = Number(user?.quota ?? 0)
   const usedQuota = Number(user?.used_quota ?? 0)
   const isAdmin = Boolean(user?.role && user.role >= ROLE.ADMIN)
+  const isSuperAdmin = Boolean(user?.role && user.role >= ROLE.SUPER_ADMIN)
 
   const apiKeysQuery = useQuery({
     queryKey: ['dashboard', 'overview', 'api-keys'],
@@ -615,7 +616,7 @@ export function OverviewDashboard() {
   const setupGuideExpanded =
     manualSetupGuideExpanded ?? (setupStatusReady && !setupComplete)
   const showLeftContentPanels =
-    isAdmin || showApiInfoPanel || showAnnouncementsPanel || showFAQPanel
+    isSuperAdmin || showApiInfoPanel || showAnnouncementsPanel || showFAQPanel
   const showContentPanels = showLeftContentPanels || showUptimePanel
 
   const handleSetupGuideToggle = () => {
@@ -808,7 +809,7 @@ export function OverviewDashboard() {
                       'lg:grid-cols-2'
                   )}
                 >
-                  {isAdmin && (
+                  {isSuperAdmin && (
                     <CardStaggerItem className='lg:col-span-2'>
                       <PerformanceHealthPanel />
                     </CardStaggerItem>

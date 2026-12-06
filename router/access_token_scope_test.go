@@ -158,7 +158,8 @@ func TestDashboardPerfMetricsRequiresAdminReadAccess(t *testing.T) {
 		{"guest", "", 0, http.StatusUnauthorized},
 		{"member", "log:read", common.RoleCommonUser, http.StatusForbidden},
 		{"admin-profile", "profile:read", common.RoleAdminUser, http.StatusForbidden},
-		{"admin-log", "log:read", common.RoleAdminUser, http.StatusOK},
+		{"admin-log", "log:read", common.RoleAdminUser, http.StatusForbidden},
+		{"root-log", "log:read", common.RoleRootUser, http.StatusOK},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			req := httptest.NewRequest(http.MethodGet, "/api/data/perf-metrics/summary", nil)
@@ -324,4 +325,101 @@ func TestP0ManagementRoutesRequireRoot(t *testing.T) {
 	}
 	assert.False(t, adminResources["billing"])
 	assert.False(t, adminResources["redemption"])
+}
+
+func TestP1GlobalLogAndDataRoutesRequireRoot(t *testing.T) {
+	setupRelayRouterTestDB(t)
+	require.NoError(t, model.DB.AutoMigrate(
+		&model.UserAccessToken{},
+		&model.AuditLog{},
+		&model.Log{},
+		&model.QuotaData{},
+		&model.PerfMetric{},
+		&model.Midjourney{},
+		&model.Task{},
+	))
+	model.LOG_DB = model.DB
+	engine := gin.New()
+	SetApiRouter(engine)
+
+	issueToken := func(username string, role int, scopes []string) string {
+		user := model.User{
+			Username: username,
+			AffCode:  username,
+			Role:     role,
+			Group:    "default",
+			Status:   common.UserStatusEnabled,
+		}
+		require.NoError(t, model.DB.Create(&user).Error)
+		suffix, err := common.GenerateRandomCharsKey(43)
+		require.NoError(t, err)
+		raw := model.AccessTokenPrefix + suffix
+		token := model.UserAccessToken{
+			Name:      username,
+			TokenHash: model.AccessTokenFingerprint(raw),
+			TokenHint: model.AccessTokenHint(raw),
+		}
+		require.NoError(t, token.SetScopes(scopes))
+		require.NoError(t, model.CreateUserAccessToken(user.Id, &token, service.AccessTokenMaxPerUser))
+		return raw
+	}
+
+	adminToken := issueToken("p1-admin", common.RoleAdminUser, []string{"log:read", "usage:read"})
+	rootToken := issueToken("p1-root", common.RoleRootUser, []string{"log:read", "usage:read"})
+
+	for _, path := range []string{
+		"/api/log/",
+		"/api/log/stat",
+		"/api/log/search",
+		"/api/log/export",
+		"/api/data/",
+		"/api/data/users",
+		"/api/data/flow",
+		"/api/data/perf-metrics/summary",
+		"/api/mj/",
+		"/api/task",
+	} {
+		t.Run("root-only "+path, func(t *testing.T) {
+			unauthRec := httptest.NewRecorder()
+			engine.ServeHTTP(unauthRec, httptest.NewRequest(http.MethodGet, path, nil))
+			assert.Equal(t, http.StatusUnauthorized, unauthRec.Code)
+
+			adminReq := httptest.NewRequest(http.MethodGet, path, nil)
+			adminReq.Header.Set("Authorization", "Bearer "+adminToken)
+			adminRec := httptest.NewRecorder()
+			engine.ServeHTTP(adminRec, adminReq)
+			assert.Equal(t, http.StatusForbidden, adminRec.Code)
+
+			rootReq := httptest.NewRequest(http.MethodGet, path, nil)
+			rootReq.Header.Set("Authorization", "Bearer "+rootToken)
+			rootRec := httptest.NewRecorder()
+			engine.ServeHTTP(rootRec, rootReq)
+			assert.Equal(t, http.StatusOK, rootRec.Code)
+		})
+	}
+
+	for _, path := range []string{
+		"/api/log/self",
+		"/api/data/self",
+		"/api/data/flow/self",
+		"/api/mj/self",
+		"/api/task/self",
+	} {
+		t.Run("admin-self "+path, func(t *testing.T) {
+			adminReq := httptest.NewRequest(http.MethodGet, path, nil)
+			adminReq.Header.Set("Authorization", "Bearer "+adminToken)
+			adminRec := httptest.NewRecorder()
+			engine.ServeHTTP(adminRec, adminReq)
+			assert.Equal(t, http.StatusOK, adminRec.Code)
+		})
+	}
+
+	// Admin PAT catalog must not expose Root-only log:read scope.
+	adminResources := map[string]bool{}
+	for _, group := range service.AccessTokenCatalog(1, common.RoleAdminUser) {
+		for _, res := range group.Resources {
+			adminResources[res.Resource] = true
+		}
+	}
+	assert.False(t, adminResources["log"])
 }

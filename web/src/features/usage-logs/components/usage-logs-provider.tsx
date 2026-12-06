@@ -31,8 +31,8 @@ export function resolveLogsViewAccess(
   role: number,
   viewScope: LogsViewScope
 ): LogsViewAccess {
-  if (viewScope !== 'all' || role < ROLE.ADMIN) return 'self'
-  return role === ROLE.SUPER_ADMIN ? 'root' : 'admin'
+  if (viewScope !== 'all' || role < ROLE.SUPER_ADMIN) return 'self'
+  return 'root'
 }
 
 interface UsageLogsContextValue {
@@ -104,7 +104,7 @@ export function useUsageLogsContext() {
 export function useLogsViewScope() {
   const role = useAuthStore((state) => state.auth.user?.role ?? ROLE.GUEST)
   const { viewScope, setViewScope } = useUsageLogsContext()
-  const canManageScope = role >= ROLE.ADMIN
+  const canManageScope = role >= ROLE.SUPER_ADMIN
   const viewAccess = resolveLogsViewAccess(role, viewScope)
   const isAdminView = viewAccess !== 'self'
   const isRootView = viewAccess === 'root'

@@ -89,7 +89,7 @@ var accessTokenStaticResources = []AccessTokenResource{
 		accessTokenView("View deployments and price estimates."),
 		accessTokenEdit("Create, edit, and delete deployments, and test connections."),
 	}},
-	{Resource: "log", LabelKey: "Logs", group: AccessTokenGroupAdmin, minRole: common.RoleAdminUser, Actions: []authz.ActionDefinition{
+	{Resource: "log", LabelKey: "Logs", group: AccessTokenGroupSystem, minRole: common.RoleRootUser, Actions: []authz.ActionDefinition{
 		accessTokenView("View all users' usage logs, statistics, and tasks."),
 	}},
 	{Resource: "redemption", LabelKey: "Redemption codes", group: AccessTokenGroupSystem, minRole: common.RoleRootUser, Actions: []authz.ActionDefinition{

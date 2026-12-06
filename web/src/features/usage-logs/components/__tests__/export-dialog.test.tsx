@@ -135,14 +135,24 @@ it('hides Export from users when the administrator turned user export off', asyn
   expect(screen.queryByRole('button', { name: 'Export' })).toBeNull()
 })
 
-it('keeps Export for administrators when user export is off', async () => {
+it('keeps Export for root when user export is off and hides it for non-root admins', async () => {
+  renderExport({
+    role: ROLE.SUPER_ADMIN,
+    status: { log_export_enabled: false },
+    search: recentRange(),
+  })
+
+  expect(await screen.findByRole('button', { name: 'Export' })).toBeVisible()
+  cleanup()
+
   renderExport({
     role: ROLE.ADMIN,
     status: { log_export_enabled: false },
     search: recentRange(),
   })
 
-  expect(await screen.findByRole('button', { name: 'Export' })).toBeVisible()
+  await screen.findByRole('heading', { name: 'Common Logs' })
+  expect(screen.queryByRole('button', { name: 'Export' })).toBeNull()
 })
 
 it('blocks a range longer than the configured limit before any request', async () => {
