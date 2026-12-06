@@ -116,9 +116,10 @@ func AddRedemption(c *gin.Context) {
 		keys = append(keys, key)
 	}
 	recordManageAudit(c, "redemption.create", map[string]any{
-		"name":  redemption.Name,
-		"count": redemption.Count,
-		"quota": logger.FormatQuota(redemption.Quota),
+		"name":      redemption.Name,
+		"count":     redemption.Count,
+		"quota":     logger.FormatQuota(redemption.Quota),
+		"quota_raw": redemption.Quota,
 	})
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,

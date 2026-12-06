@@ -22,6 +22,7 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/service/authz"
+	"github.com/QuantumNous/new-api/setting/system_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
@@ -1259,3 +1260,100 @@ CREATE TABLE IF NOT EXISTS logs (
 ENGINE = MergeTree()
 PARTITION BY toYYYYMM(toDateTime(created_at))
 ORDER BY (created_at, request_id)`
+
+func TestSecurityMonitoringAuditBlindSpotsAndOptions(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	user, token := setupAccessTokenAudit(t)
+	prevPasswordLogin := common.PasswordLoginEnabled
+	common.PasswordLoginEnabled = true
+	t.Cleanup(func() { common.PasswordLoginEnabled = prevPasswordLogin })
+
+	r := gin.New()
+	r.POST("/api/user/login", Login)
+	r.GET("/api/option/", middleware.RootAuth(), GetOptions)
+	r.PUT("/api/option/", middleware.RootAuth(), UpdateOption)
+	r.POST("/api/option/security_alert/test", middleware.RootAuth(), TestSecurityAlert)
+
+	// 1. Failed password login records login.failed without storing the password.
+	loginReq := httptest.NewRequest(http.MethodPost, "/api/user/login", strings.NewReader(`{"username":"audit-owner","password":"SuperSecretWrongPassword!"}`))
+	loginReq.Header.Set("Content-Type", "application/json")
+	loginRec := httptest.NewRecorder()
+	r.ServeHTTP(loginRec, loginReq)
+	require.Equal(t, http.StatusOK, loginRec.Code)
+
+	entries, _, err := model.GetAuditLogs(model.AuditLogFilter{Category: model.AuditCategoryLogin}, 0, 20, common.RoleRootUser)
+	require.NoError(t, err)
+	require.NotEmpty(t, entries)
+	assert.Equal(t, "login.failed", entries[0].Action)
+	assert.False(t, entries[0].Success)
+	encodedEntry, err := common.Marshal(entries[0])
+	require.NoError(t, err)
+	assert.NotContains(t, string(encodedEntry), "SuperSecretWrongPassword!")
+
+	// 2. Non-root admin accessing a RootAuth route records authz.denied.
+	deniedReq := httptest.NewRequest(http.MethodGet, "/api/option/", nil)
+	deniedReq.Header.Set("Authorization", "Bearer "+token)
+	deniedRec := httptest.NewRecorder()
+	r.ServeHTTP(deniedRec, deniedReq)
+	require.Equal(t, http.StatusForbidden, deniedRec.Code)
+
+	secEntries, _, err := model.GetAuditLogs(model.AuditLogFilter{Category: model.AuditCategorySecurity, UserId: user.Id}, 0, 20, common.RoleRootUser)
+	require.NoError(t, err)
+	require.NotEmpty(t, secEntries)
+	assert.Equal(t, "authz.denied", secEntries[0].Action)
+	assert.False(t, secEntries[0].Success)
+	assert.Equal(t, http.StatusForbidden, secEntries[0].Status)
+
+	// 3. GetOptions masks webhook_secret and exposes read-only status keys; UpdateOption rejects read-only keys.
+	rootToken := "root-security-audit-token"
+	rootUser := &model.User{Username: "audit-root", Password: "placeholder", Role: common.RoleRootUser, Status: common.UserStatusEnabled, Group: "default", AccessToken: &rootToken, AuthVersion: 1, AffCode: "audit-root"}
+	require.NoError(t, model.DB.Create(rootUser).Error)
+
+	var envWebhookHits int
+	hookServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		envWebhookHits++
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer hookServer.Close()
+
+	t.Setenv(system_setting.SecurityAlertEnvWebhookURLName, hookServer.URL)
+	t.Setenv(system_setting.SecurityAlertEnvJSONLogName, "true")
+	common.OptionMapRWMutex.Lock()
+	if common.OptionMap == nil {
+		common.OptionMap = map[string]string{}
+	}
+	common.OptionMap[system_setting.SecurityAlertWebhookSecretKey] = "top-secret-hmac-key"
+	common.OptionMapRWMutex.Unlock()
+	t.Cleanup(func() {
+		common.OptionMapRWMutex.Lock()
+		delete(common.OptionMap, system_setting.SecurityAlertWebhookSecretKey)
+		common.OptionMapRWMutex.Unlock()
+	})
+
+	optReq := httptest.NewRequest(http.MethodGet, "/api/option/", nil)
+	optReq.Header.Set("Authorization", "Bearer "+rootToken)
+	optRec := httptest.NewRecorder()
+	r.ServeHTTP(optRec, optReq)
+	require.Equal(t, http.StatusOK, optRec.Code)
+	assert.NotContains(t, optRec.Body.String(), "top-secret-hmac-key")
+	assert.NotContains(t, optRec.Body.String(), hookServer.URL)
+	assert.Contains(t, optRec.Body.String(), `"key":"security_alert.webhook_secret_configured","value":"true"`)
+	assert.Contains(t, optRec.Body.String(), `"key":"security_alert.env_webhook_configured","value":"true"`)
+	assert.Contains(t, optRec.Body.String(), `"key":"security_alert.env_json_log_forced","value":"true"`)
+
+	roReq := httptest.NewRequest(http.MethodPut, "/api/option/", strings.NewReader(`{"key":"security_alert.env_webhook_configured","value":"false"}`))
+	roReq.Header.Set("Authorization", "Bearer "+rootToken)
+	roReq.Header.Set("Content-Type", "application/json")
+	roRec := httptest.NewRecorder()
+	r.ServeHTTP(roRec, roReq)
+	assert.Contains(t, roRec.Body.String(), `"success":false`)
+
+	// 4. POST /api/option/security_alert/test delivers to env webhook and records security_alert.test.
+	testReq := httptest.NewRequest(http.MethodPost, "/api/option/security_alert/test", nil)
+	testReq.Header.Set("Authorization", "Bearer "+rootToken)
+	testRec := httptest.NewRecorder()
+	r.ServeHTTP(testRec, testReq)
+	require.Equal(t, http.StatusOK, testRec.Code)
+	assert.Contains(t, testRec.Body.String(), `"success":true`)
+	assert.Equal(t, 1, envWebhookHits)
+}

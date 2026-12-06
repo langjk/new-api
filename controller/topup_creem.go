@@ -255,6 +255,10 @@ func CreemWebhook(c *gin.Context) {
 	logger.LogInfo(c.Request.Context(), common.LogText("Creem webhook received request path=%q client_ip=%s signature=%q body=%q", c.Request.RequestURI, c.ClientIP(), signature, string(bodyBytes)))
 	if signature == "" {
 		logger.LogWarn(c.Request.Context(), common.LogText("Creem webhook missing signature path=%q client_ip=%s body=%q", c.Request.RequestURI, c.ClientIP(), string(bodyBytes)))
+		recordSecurityFailureAudit(c, 0, 0, "", model.AuditCategorySecurity, "payment.webhook_invalid", http.StatusUnauthorized, map[string]any{
+			"provider":       "creem",
+			"failure_reason": "missing_signature",
+		})
 		c.AbortWithStatus(http.StatusUnauthorized)
 		return
 	}
@@ -262,6 +266,10 @@ func CreemWebhook(c *gin.Context) {
 	// 验证签名
 	if !verifyCreemSignature(string(bodyBytes), signature, setting.CreemWebhookSecret) {
 		logger.LogWarn(c.Request.Context(), common.LogText("Creem webhook signature verification failed path=%q client_ip=%s signature=%q body=%q", c.Request.RequestURI, c.ClientIP(), signature, string(bodyBytes)))
+		recordSecurityFailureAudit(c, 0, 0, "", model.AuditCategorySecurity, "payment.webhook_invalid", http.StatusUnauthorized, map[string]any{
+			"provider":       "creem",
+			"failure_reason": "invalid_signature",
+		})
 		c.AbortWithStatus(http.StatusUnauthorized)
 		return
 	}

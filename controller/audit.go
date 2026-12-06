@@ -73,6 +73,26 @@ var auditContentTemplates = map[string]string{
 	"subscription.plan_reset":       "Reset active subscriptions for plan ${plan_id}",
 	"subscription.user_plan_reset":  "Reset active plan ${plan_id} subscriptions for user ${target_user_id}",
 	"subscription.user_quota_reset": "Administrator reset the quota of subscription plan ${plan_title} (ID: ${plan_id})",
+
+	"login.failed":                "Failed sign-in attempt via ${method}",
+	"user.security_verify_failed": "Failed security verification (${scope})",
+	"authz.denied":                "Denied unauthorized access to ${method} ${route}",
+	"user.password_reset":         "Account password reset",
+	"user.session_revoke":         "Revoked a login session",
+	"user.sessions_revoke_others": "Revoked ${revoked_count} other login sessions",
+	"log.export":                  "Exported system logs",
+	"payment.webhook_invalid":     "Rejected invalid ${provider} payment webhook signature",
+	"security_alert.test":         "Triggered security alert delivery test",
+	"plugin.task_upload":          "Uploaded a task plugin",
+	"plugin.task_activate":        "Activated a task plugin version",
+	"plugin.task_status":          "Updated task plugin status",
+	"plugin.task_delete":          "Deleted a task plugin version",
+	"plugin.request_update":       "Updated request plugin instances",
+	"proxy_pool.update":           "Updated dispatch proxy pool",
+	"dispatcher.config_update":    "Updated dispatcher configuration",
+	"dispatcher.import_config":    "Imported dispatcher configuration",
+	"option.request_policy":       "Updated request policy",
+	"option.model_pricing":        "Updated model pricing configuration",
 }
 
 func recordPasskeyDomainAudit(c *gin.Context, change *model.PasskeyDomainChange, confirmed bool, err error) {
@@ -182,6 +202,65 @@ func recordUserSecurityAudit(c *gin.Context, userId int, action string, params m
 		}
 	}
 	model.RecordOperationAuditLog(userId, c.GetInt("role"), auditContentEN(action, params), c.ClientIP(), action, params, nil, auditInfo, c)
+}
+
+func recordSecurityFailureAudit(c *gin.Context, userId, actorRole int, username, category, action string, status int, params map[string]any) {
+	if params == nil {
+		params = map[string]any{}
+	}
+	if code := c.GetString("security_error_code"); code != "" {
+		if _, exists := params["code"]; !exists {
+			params["code"] = code
+		}
+	}
+	if status == 0 {
+		status = c.Writer.Status()
+	}
+	if category == "" {
+		category = model.AuditCategorySecurity
+	}
+	throttleKey := action + ":" + c.ClientIP()
+	model.RecordSecurityFailureAuditLog(c, model.AuditLog{
+		UserId:    userId,
+		Username:  username,
+		ActorRole: actorRole,
+		Category:  category,
+		Action:    action,
+		Content:   auditContentEN(action, params),
+		Status:    status,
+		Success:   false,
+		Other: model.AuditOther{
+			Op: &model.AuditOperation{Action: action, Params: params},
+			AuditInfo: &model.AuditRequestInfo{
+				Method:  c.Request.Method,
+				Route:   c.FullPath(),
+				Path:    c.FullPath(),
+				Status:  status,
+				Success: false,
+			},
+		},
+	}, throttleKey)
+}
+
+func truncateAuditIdentifier(raw string, maxRunes int) string {
+	trimmed := strings.TrimSpace(raw)
+	runes := []rune(trimmed)
+	if len(runes) > maxRunes {
+		return string(runes[:maxRunes])
+	}
+	return trimmed
+}
+
+func maskEmailForAudit(email string) string {
+	local, domain, ok := strings.Cut(strings.TrimSpace(email), "@")
+	if !ok || domain == "" {
+		return ""
+	}
+	runes := []rune(local)
+	if len(runes) <= 1 {
+		return "*@" + domain
+	}
+	return string(runes[:1]) + "***@" + domain
 }
 
 func tokenAuditParams(c *gin.Context) model.AuditFields {

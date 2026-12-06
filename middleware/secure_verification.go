@@ -74,9 +74,43 @@ func RequireSecurityProof(c *gin.Context, operation service.VerificationOperatio
 			_ = c.Error(err)
 			c.AbortWithStatusJSON(http.StatusInternalServerError, gin.H{"success": false, "code": "AUTH_INTERNAL_ERROR", "message": "Please try again later."})
 		}
+		recordSecurityProofFailureAudit(c, identity.UserID, operation.Scope)
 		return nil
 	}
 	return authorization
+}
+
+func recordSecurityProofFailureAudit(c *gin.Context, userID int, scope string) {
+	params := model.AuditFields{
+		"scope": scope,
+	}
+	if code := c.GetString("security_error_code"); code != "" {
+		params["code"] = code
+	}
+	status := c.Writer.Status()
+	if status == 0 {
+		status = http.StatusForbidden
+	}
+	model.RecordSecurityFailureAuditLog(c, model.AuditLog{
+		UserId:    userID,
+		Username:  c.GetString("username"),
+		ActorRole: c.GetInt("role"),
+		Category:  model.AuditCategorySecurity,
+		Action:    "user.security_verify_failed",
+		Content:   "Failed security verification (" + scope + ")",
+		Status:    status,
+		Success:   false,
+		Other: model.AuditOther{
+			Op: &model.AuditOperation{Action: "user.security_verify_failed", Params: params},
+			AuditInfo: &model.AuditRequestInfo{
+				Method:  c.Request.Method,
+				Route:   c.FullPath(),
+				Path:    c.FullPath(),
+				Status:  status,
+				Success: false,
+			},
+		},
+	}, "user.security_verify_failed:"+c.ClientIP())
 }
 
 func securityProofError(c *gin.Context, code, message string) {

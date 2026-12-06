@@ -39,6 +39,14 @@ export type UpdateOptionResponse = {
   message: string
 }
 
+export type TestSecurityAlertResponse = {
+  success: boolean
+  message: string
+  data?: {
+    delivered: number
+  }
+}
+
 export interface PasskeyDomainChange {
   rp_id: string
   legacy_rp_ids: string
@@ -415,6 +423,21 @@ export type SecuritySettings = {
   'fetch_setting.allowed_ports': number[]
   'fetch_setting.apply_ip_filter_for_domain': boolean
   'token_setting.max_user_tokens': number
+  'security_alert.enabled': boolean
+  'security_alert.webhook_url': string
+  'security_alert.webhook_secret': string
+  'security_alert.webhook_secret_configured': boolean
+  'security_alert.env_webhook_configured': boolean
+  'security_alert.env_json_log_forced': boolean
+  'security_alert.notify_admins': boolean
+  'security_alert.structured_log_enabled': boolean
+  'security_alert.alert_on_admin_login': boolean
+  'security_alert.alert_on_new_ip_only': boolean
+  'security_alert.alert_on_p0_operations': boolean
+  'security_alert.alert_on_auth_failures': boolean
+  'security_alert.auth_failure_threshold': number
+  'security_alert.auth_failure_window_minutes': number
+  'security_alert.quota_alert_threshold': number
 }
 
 export type UpstreamChannel = {

@@ -21,6 +21,7 @@ import { SSRFSection } from '../request-limits/ssrf-section'
 import { TokenLimitSection } from '../request-limits/token-limit-section'
 import type { SecuritySettings } from '../types'
 import { createSectionRegistry } from '../utils/section-registry'
+import { SecurityAlertSection } from './security-alert-section'
 
 const SECURITY_SECTIONS = [
   {
@@ -73,6 +74,44 @@ const SECURITY_SECTIONS = [
         defaultValues={{
           'token_setting.max_user_tokens':
             settings['token_setting.max_user_tokens'],
+        }}
+      />
+    ),
+  },
+  {
+    id: 'security-alerts',
+    titleKey: 'Security Monitoring',
+    build: (settings: SecuritySettings) => (
+      <SecurityAlertSection
+        defaultValues={{
+          'security_alert.enabled': settings['security_alert.enabled'],
+          'security_alert.webhook_url': settings['security_alert.webhook_url'],
+          'security_alert.webhook_secret':
+            settings['security_alert.webhook_secret'],
+          'security_alert.webhook_secret_configured':
+            settings['security_alert.webhook_secret_configured'],
+          'security_alert.env_webhook_configured':
+            settings['security_alert.env_webhook_configured'],
+          'security_alert.env_json_log_forced':
+            settings['security_alert.env_json_log_forced'],
+          'security_alert.notify_admins':
+            settings['security_alert.notify_admins'],
+          'security_alert.structured_log_enabled':
+            settings['security_alert.structured_log_enabled'],
+          'security_alert.alert_on_admin_login':
+            settings['security_alert.alert_on_admin_login'],
+          'security_alert.alert_on_new_ip_only':
+            settings['security_alert.alert_on_new_ip_only'],
+          'security_alert.alert_on_p0_operations':
+            settings['security_alert.alert_on_p0_operations'],
+          'security_alert.alert_on_auth_failures':
+            settings['security_alert.alert_on_auth_failures'],
+          'security_alert.auth_failure_threshold':
+            settings['security_alert.auth_failure_threshold'],
+          'security_alert.auth_failure_window_minutes':
+            settings['security_alert.auth_failure_window_minutes'],
+          'security_alert.quota_alert_threshold':
+            settings['security_alert.quota_alert_threshold'],
         }}
       />
     ),

@@ -184,6 +184,10 @@ func StripeWebhook(c *gin.Context) {
 
 	if err != nil {
 		logger.LogWarn(ctx, common.LogText("Stripe webhook signature verification failed path=%q client_ip=%s error=%q", c.Request.RequestURI, c.ClientIP(), err.Error()))
+		recordSecurityFailureAudit(c, 0, 0, "", model.AuditCategorySecurity, "payment.webhook_invalid", http.StatusBadRequest, map[string]any{
+			"provider":       "stripe",
+			"failure_reason": "invalid_signature",
+		})
 		c.AbortWithStatus(http.StatusBadRequest)
 		return
 	}

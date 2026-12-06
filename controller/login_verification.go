@@ -34,6 +34,10 @@ func VerifyLogin(c *gin.Context) {
 	bundle, migration, err := service.VerifyLoginCode(request.FlowToken, request.Code, c.ClientIP(), c.Request.UserAgent())
 	if err != nil {
 		writeSecurityOperationError(c, err)
+		recordSecurityFailureAudit(c, 0, 0, "", model.AuditCategoryLogin, "login.failed", c.Writer.Status(), map[string]any{
+			"method":         "2fa",
+			"failure_reason": "verification_failed",
+		})
 		return
 	}
 	completeVerifiedLoginResponse(c, bundle, service.VerificationMethodTwoFA, migration)
@@ -132,6 +136,10 @@ func LoginPasskeyFinish(c *gin.Context) {
 	validated, err := wa.ValidateLogin(passkeysvc.NewWebAuthnUser(&model.User{Id: identity.UserID}, credential), *sessionData, parsed)
 	if err != nil {
 		writeSecurityOperationError(c, err)
+		recordSecurityFailureAudit(c, identity.UserID, 0, "", model.AuditCategoryLogin, "login.failed", c.Writer.Status(), map[string]any{
+			"method":         "passkey",
+			"failure_reason": "verification_failed",
+		})
 		return
 	}
 	if err := model.UpdatePasskeyAssertionState(identity.UserID, validated, time.Now(), sessionData.RelyingPartyID); err != nil {

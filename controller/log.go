@@ -134,6 +134,14 @@ func exportLogs(c *gin.Context, all bool) {
 	}
 	defer release()
 
+	if all {
+		recordManageAudit(c, "log.export", map[string]any{
+			"username":        filter.Username,
+			"start_timestamp": filter.StartTimestamp,
+			"end_timestamp":   filter.EndTimestamp,
+			"type":            filter.Type,
+		})
+	}
 	c.Header("Content-Type", "application/x-ndjson; charset=utf-8")
 	c.Header("Cache-Control", "no-store")
 	c.Header("X-Accel-Buffering", "no")

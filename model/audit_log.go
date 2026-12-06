@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/ClickHouse/clickhouse-go/v2"
 	"github.com/QuantumNous/new-api/common"
@@ -69,9 +71,72 @@ func AccessTokenFingerprint(token string) string {
 	return fmt.Sprintf("%x", digest)
 }
 
-// RecordAuditLog captures safe request metadata only; raw URLs, query strings,
-// credentials and response/request bodies must never enter this table.
-func RecordAuditLog(c *gin.Context, entry AuditLog) {
+var (
+	auditLogHookMu sync.RWMutex
+	auditLogHook   func(AuditLog)
+
+	securityFailureWriteMu      sync.Mutex
+	securityFailureWriteBuckets = make(map[string]*securityFailureWriteBucket)
+)
+
+type securityFailureWriteBucket struct {
+	windowStart time.Time
+	count       int
+}
+
+const (
+	securityFailureDBWriteLimit   = 20
+	securityFailureDBWriteWindow  = time.Minute
+	securityFailureMaxBucketCount = 4096
+)
+
+// RegisterAuditLogHook sets a callback invoked for every normalized audit event
+// (including when LOG_DB is unavailable or DB write throttling applies).
+func RegisterAuditLogHook(hook func(AuditLog)) {
+	auditLogHookMu.Lock()
+	auditLogHook = hook
+	auditLogHookMu.Unlock()
+}
+
+func dispatchAuditLogHook(entry AuditLog) {
+	auditLogHookMu.RLock()
+	hook := auditLogHook
+	auditLogHookMu.RUnlock()
+	if hook != nil {
+		hook(entry)
+	}
+}
+
+func allowSecurityFailureDBWrite(key string) bool {
+	if key == "" {
+		return true
+	}
+	now := time.Now()
+	securityFailureWriteMu.Lock()
+	defer securityFailureWriteMu.Unlock()
+	if len(securityFailureWriteBuckets) >= securityFailureMaxBucketCount {
+		for k, b := range securityFailureWriteBuckets {
+			if now.Sub(b.windowStart) >= securityFailureDBWriteWindow {
+				delete(securityFailureWriteBuckets, k)
+			}
+		}
+		if len(securityFailureWriteBuckets) >= securityFailureMaxBucketCount {
+			clear(securityFailureWriteBuckets)
+		}
+	}
+	bucket, ok := securityFailureWriteBuckets[key]
+	if !ok || now.Sub(bucket.windowStart) >= securityFailureDBWriteWindow {
+		securityFailureWriteBuckets[key] = &securityFailureWriteBucket{windowStart: now, count: 1}
+		return true
+	}
+	if bucket.count >= securityFailureDBWriteLimit {
+		return false
+	}
+	bucket.count++
+	return true
+}
+
+func normalizeAuditLogEntry(c *gin.Context, entry AuditLog) (context.Context, AuditLog) {
 	ctx := context.Background()
 	if c != nil && c.Request != nil {
 		ctx = c.Request.Context()
@@ -84,9 +149,13 @@ func RecordAuditLog(c *gin.Context, entry AuditLog) {
 			entry.Status = c.Writer.Status()
 		}
 		if entry.AuthMethod == "" {
-			entry.AuthMethod = "session"
-			if c.GetBool("use_access_token") {
-				entry.AuthMethod = "access_token"
+			if entry.UserId > 0 {
+				entry.AuthMethod = "session"
+				if c.GetBool("use_access_token") {
+					entry.AuthMethod = "access_token"
+				}
+			} else {
+				entry.AuthMethod = "anonymous"
 			}
 		}
 	}
@@ -102,16 +171,43 @@ func RecordAuditLog(c *gin.Context, entry AuditLog) {
 	switch entry.ActorRole {
 	case common.RoleCommonUser, common.RoleAdminUser, common.RoleRootUser:
 	default:
-		logger.LogError(ctx, common.LogText("audit actor role unavailable (request_id=%s, actor_role=%d)", entry.RequestId, entry.ActorRole))
-		entry.ActorRole = 0 // Unknown actors remain visible to root only.
+		if entry.UserId > 0 || entry.ActorRole != 0 {
+			logger.LogError(ctx, common.LogText("audit actor role unavailable (request_id=%s, actor_role=%d)", entry.RequestId, entry.ActorRole))
+		}
+		entry.ActorRole = 0 // Unknown/anonymous actors remain visible to root only.
 	}
-	if entry.Username == "" {
+	if entry.Username == "" && entry.UserId > 0 {
 		entry.Username, _ = GetUsernameById(entry.UserId, false)
 	}
 	ua := []rune(entry.UserAgent)
 	if len(ua) > 512 {
 		entry.UserAgent = string(ua[:512])
 	}
+	return ctx, entry
+}
+
+// RecordAuditLog captures safe request metadata only; raw URLs, query strings,
+// credentials and response/request bodies must never enter this table.
+func RecordAuditLog(c *gin.Context, entry AuditLog) {
+	ctx, normalized := normalizeAuditLogEntry(c, entry)
+	dispatchAuditLogHook(normalized)
+	writeAuditLogRow(ctx, normalized)
+}
+
+// RecordSecurityFailureAuditLog records a security failure event (such as failed
+// login, step-up failure, unauthorized probe, or invalid payment signature).
+// Every attempt is always forwarded to the real-time security alert hook, while
+// database persistence is bounded per throttleKey to prevent log-table flooding.
+func RecordSecurityFailureAuditLog(c *gin.Context, entry AuditLog, throttleKey string) {
+	ctx, normalized := normalizeAuditLogEntry(c, entry)
+	dispatchAuditLogHook(normalized)
+	if !allowSecurityFailureDBWrite(throttleKey) {
+		return
+	}
+	writeAuditLogRow(ctx, normalized)
+}
+
+func writeAuditLogRow(ctx context.Context, entry AuditLog) {
 	if LOG_DB == nil {
 		logger.LogError(ctx, common.LogText("audit log write failed (request_id=%s): log database unavailable", entry.RequestId))
 		return

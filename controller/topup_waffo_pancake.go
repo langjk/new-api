@@ -461,6 +461,10 @@ func WaffoPancakeWebhook(c *gin.Context) {
 	event, err := service.VerifyConfiguredWaffoPancakeWebhook(string(bodyBytes), signature)
 	if err != nil {
 		logger.LogWarn(c.Request.Context(), common.LogText("Waffo Pancake webhook signature verification failed path=%q client_ip=%s signature=%q body=%q error=%q", c.Request.RequestURI, c.ClientIP(), signature, string(bodyBytes), err.Error()))
+		recordSecurityFailureAudit(c, 0, 0, "", model.AuditCategorySecurity, "payment.webhook_invalid", http.StatusUnauthorized, map[string]any{
+			"provider":       "waffo_pancake",
+			"failure_reason": "invalid_signature",
+		})
 		c.String(http.StatusUnauthorized, "invalid signature")
 		return
 	}

@@ -132,6 +132,9 @@ func DeleteLoginSession(c *gin.Context) {
 			service.ClearRefreshCookie(c)
 		}
 	}
+	recordUserSecurityAudit(c, identity.UserID, "user.session_revoke", map[string]any{
+		"current": sid == identity.SessionID,
+	})
 	c.JSON(http.StatusOK, gin.H{"success": true, "message": "", "data": gin.H{"revoked_sid": sid, "current": sid == identity.SessionID}})
 }
 
@@ -145,6 +148,9 @@ func RevokeOtherLoginSessions(c *gin.Context) {
 		writeAuthSessionError(c, err)
 		return
 	}
+	recordUserSecurityAudit(c, identity.UserID, "user.sessions_revoke_others", map[string]any{
+		"revoked_count": count,
+	})
 	c.JSON(http.StatusOK, gin.H{"success": true, "message": "", "data": gin.H{"revoked_count": count}})
 }
 

@@ -65,6 +65,37 @@ func notifyAdmins(notifyType string, receives func(role int, setting dto.UserSet
 	return sentCount
 }
 
+// NotifySecurityAlertWatchers delivers high-priority security alerts to enabled
+// root users via their configured notification channel (Email, Webhook, Bark, or
+// Gotify). Alerts are scoped to root accounts to preserve role isolation for
+// root audit events, and bypass quota-warning rate limits so critical alerts are
+// not dropped.
+func NotifySecurityAlertWatchers(render func(lang string) (subject string, content string)) int {
+	if model.DB == nil {
+		return 0
+	}
+	var users []model.User
+	if err := model.DB.
+		Select("id", "email", "role", "status", "setting").
+		Where("status = ? AND role >= ?", common.UserStatusEnabled, common.RoleRootUser).
+		Find(&users).Error; err != nil {
+		common.SysLog(common.LogText("failed to query root users for security alert: %s", err.Error()))
+		return 0
+	}
+
+	sentCount := 0
+	for _, user := range users {
+		userSetting := user.GetSetting()
+		subject, content := render(userSetting.Language)
+		if err := deliverUserNotification(user.Id, user.Email, userSetting, dto.NewNotify(dto.NotifyTypeSecurityAlert, subject, content, nil)); err != nil {
+			common.SysLog(common.LogText("failed to send security alert to user %d: %s", user.Id, err.Error()))
+			continue
+		}
+		sentCount++
+	}
+	return sentCount
+}
+
 func NotifyUser(userId int, userEmail string, userSetting dto.UserSetting, data dto.Notify) error {
 	notifyType := userSetting.NotifyType
 	if notifyType == "" {
@@ -79,6 +110,15 @@ func NotifyUser(userId int, userEmail string, userSetting dto.UserSetting, data 
 	}
 	if !canSend {
 		return fmt.Errorf("notification limit exceeded for user %d with type %s", userId, notifyType)
+	}
+
+	return deliverUserNotification(userId, userEmail, userSetting, data)
+}
+
+func deliverUserNotification(userId int, userEmail string, userSetting dto.UserSetting, data dto.Notify) error {
+	notifyType := userSetting.NotifyType
+	if notifyType == "" {
+		notifyType = dto.NotifyTypeEmail
 	}
 
 	switch notifyType {

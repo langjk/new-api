@@ -51,6 +51,22 @@ var auditRouteActions = map[string]string{
 	"POST /api/option/payment_compliance":       "option.payment_compliance",
 	"POST /api/option/rest_model_ratio":         "option.reset_ratio",
 	"DELETE /api/option/channel_affinity_cache": "option.clear_affinity_cache",
+	"PATCH /api/option/request_policy":          "option.request_policy",
+	"PATCH /api/option/model_pricing":           "option.model_pricing",
+	"POST /api/option/security_alert/test":      "security_alert.test",
+
+	// 插件管理（root）
+	"POST /api/plugin/task":                          "plugin.task_upload",
+	"PUT /api/plugin/task":                           "plugin.task_upload",
+	"POST /api/plugin/task/:key/activate":            "plugin.task_activate",
+	"POST /api/plugin/task/:key/status":              "plugin.task_status",
+	"DELETE /api/plugin/task/:key/versions/:version": "plugin.task_delete",
+	"PUT /api/request_plugin/instances":              "plugin.request_update",
+
+	// 代理池与调度器（root）
+	"PUT /api/proxy-pool/":               "proxy_pool.update",
+	"PUT /api/dispatcher/config":         "dispatcher.config_update",
+	"POST /api/dispatcher/import-config": "dispatcher.import_config",
 
 	// 自定义 OAuth（root）
 	"POST /api/custom-oauth-provider/":      "custom_oauth.create",

@@ -86,7 +86,8 @@ func GetOptions(c *gin.Context) {
 	optionValues := make(map[string]string)
 	common.OptionMapRWMutex.Lock()
 	for k, v := range common.OptionMap {
-		if k == model.DispatchProxyPoolOption || k == "theme.frontend" || k == "billing_setting.billing_mode" || k == "billing_setting.billing_expr" || k == "ResendKeyConfigured" {
+		if k == model.DispatchProxyPoolOption || k == "theme.frontend" || k == "billing_setting.billing_mode" || k == "billing_setting.billing_expr" || k == "ResendKeyConfigured" ||
+			k == system_setting.SecurityAlertSecretConfiguredKey || k == system_setting.SecurityAlertEnvWebhookKey || k == system_setting.SecurityAlertEnvJSONLogForcedKey {
 			continue
 		}
 		value := common.Interface2String(v)
@@ -107,9 +108,20 @@ func GetOptions(c *gin.Context) {
 			optionValues[k] = value
 		}
 	}
-	options = append(options, &model.Option{
-		Key: "ResendKeyConfigured", Value: strconv.FormatBool(strings.TrimSpace(common.OptionMap["ResendApiKey"]) != ""),
-	})
+	options = append(options,
+		&model.Option{
+			Key: "ResendKeyConfigured", Value: strconv.FormatBool(strings.TrimSpace(common.OptionMap["ResendApiKey"]) != ""),
+		},
+		&model.Option{
+			Key: system_setting.SecurityAlertSecretConfiguredKey, Value: strconv.FormatBool(strings.TrimSpace(common.OptionMap[system_setting.SecurityAlertWebhookSecretKey]) != ""),
+		},
+		&model.Option{
+			Key: system_setting.SecurityAlertEnvWebhookKey, Value: strconv.FormatBool(system_setting.IsEnvSecurityAlertWebhookConfigured()),
+		},
+		&model.Option{
+			Key: system_setting.SecurityAlertEnvJSONLogForcedKey, Value: strconv.FormatBool(system_setting.IsEnvSecurityAlertJSONLogForced()),
+		},
+	)
 	common.OptionMapRWMutex.Unlock()
 	// Display the same effective expressions used by pricing and settlement,
 	// including built-in defaults absent from persisted administrator options.
@@ -448,4 +460,20 @@ func UpdateOption(c *gin.Context) {
 		"success": true,
 		"message": "",
 	})
+}
+
+func TestSecurityAlert(c *gin.Context) {
+	delivered, err := service.SendTestSecurityAlert(c.GetString("username"), c.ClientIP())
+	if err != nil {
+		if delivered == 0 && strings.Contains(err.Error(), "no security alert destination") {
+			common.ApiErrorT(c, "No security alert destination is configured. Configure a webhook URL or enable root notifications first.")
+			return
+		}
+		common.ApiErrorT(c, "Failed to deliver security alert test: {{error}}", map[string]any{"error": err.Error()})
+		return
+	}
+	recordManageAudit(c, "security_alert.test", map[string]any{
+		"delivered": delivered,
+	})
+	common.ApiSuccess(c, gin.H{"delivered": delivered})
 }

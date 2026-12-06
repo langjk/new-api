@@ -480,6 +480,10 @@ func EpayNotify(c *gin.Context) {
 		} else {
 			logger.LogWarn(c.Request.Context(), common.LogText("Epay webhook signature verification failed path=%q client_ip=%s verify_status=false", c.Request.RequestURI, c.ClientIP()))
 		}
+		recordSecurityFailureAudit(c, 0, 0, "", model.AuditCategorySecurity, "payment.webhook_invalid", http.StatusOK, map[string]any{
+			"provider":       "epay",
+			"failure_reason": "invalid_signature",
+		})
 		return
 	}
 	if !epayCallbackPartnerMatches(client, params) {

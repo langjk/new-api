@@ -168,6 +168,10 @@ func UniversalVerify(c *gin.Context) {
 	proof, err := service.VerifySecurityInput(identity, request)
 	if err != nil {
 		writeSecurityOperationError(c, err)
+		recordSecurityFailureAudit(c, identity.UserID, c.GetInt("role"), c.GetString("username"), model.AuditCategorySecurity, "user.security_verify_failed", c.Writer.Status(), map[string]any{
+			"method": request.Method,
+			"scope":  request.Scope,
+		})
 		return
 	}
 	recordUserSecurityAudit(c, identity.UserID, "user.security_verify", map[string]any{"method": proof.Method, "scope": proof.Scope})

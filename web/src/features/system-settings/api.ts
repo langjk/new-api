@@ -26,6 +26,7 @@ import type {
   SystemTaskListResponse,
   SystemTaskFilters,
   SystemTaskResponse,
+  TestSecurityAlertResponse,
   UpdateOptionRequest,
   UpdateOptionResponse,
   UpdatePasskeyDomainsRequest,
@@ -41,6 +42,13 @@ export async function getSystemOptions() {
 
 export async function updateSystemOption(request: UpdateOptionRequest) {
   const res = await api.put<UpdateOptionResponse>('/api/option/', request)
+  return res.data
+}
+
+export async function testSecurityAlert() {
+  const res = await api.post<TestSecurityAlertResponse>(
+    '/api/option/security_alert/test'
+  )
   return res.data
 }
 

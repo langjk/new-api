@@ -194,6 +194,22 @@ export function auditFieldLabel(key: string, t: TFunction): string {
       return t('Admin permissions updated')
     case 'provider_id':
       return t('Provider ID')
+    case 'attempted_username':
+      return t('Attempted username')
+    case 'required_role':
+      return t('Required role')
+    case 'permission':
+      return t('Permission')
+    case 'provider':
+      return t('Provider')
+    case 'scope':
+      return t('Scope')
+    case 'revoked_count':
+      return t('Revoked sessions')
+    case 'delivered':
+      return t('Delivered destinations')
+    case 'quota_raw':
+      return t('Raw quota')
     default:
       return key
   }

@@ -98,3 +98,13 @@ channel.upstream_update_failed_channels: "Failed channel IDs (showing {{.Shown}}
 channel.upstream_update_more_omitted: " ({{.Count}} more omitted)"
 
 channel.notify_scheduled_subject: "Channel \"{{.Name}}\" (#{{.Id}}) plugin notification"
+
+# Security monitoring alerts
+security.alert_subject: "[{{.SystemName}}] Security Alert ({{.Severity}}): {{.Action}}"
+security.alert_content: "Sensitive operation detected.\nAction: {{.Action}}\nSummary: {{.Summary}}\nActor: {{.Actor}} (role: {{.Role}}, auth: {{.AuthMethod}})\nIP: {{.IP}}\nRoute: {{.Route}}\nResult: {{.Result}}\nRequest ID: {{.RequestID}}"
+security.alert_burst_subject: "[{{.SystemName}}] Security Alert ({{.Severity}}): Repeated {{.Action}} ({{.Count}} times in {{.Window}}m)"
+security.alert_burst_content: "Repeated security failures exceeded threshold.\nAction: {{.Action}}\nCount: {{.Count}} times within {{.Window}} minutes\nActor: {{.Actor}}\nIP: {{.IP}}\nRoute: {{.Route}}\nLatest Summary: {{.Summary}}\nRequest ID: {{.RequestID}}"
+security.alert_admin_login_subject: "[{{.SystemName}}] Administrator Sign-in: {{.Actor}} ({{.IP}})"
+security.alert_admin_new_ip_subject: "[{{.SystemName}}] New IP/Device Administrator Sign-in: {{.Actor}} ({{.IP}})"
+security.alert_test_subject: "[{{.SystemName}}] Security Alert Test"
+security.alert_test_content: "This is a test security alert triggered by {{.Actor}} from IP {{.IP}}. Security monitoring delivery is working."

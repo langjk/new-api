@@ -391,6 +391,10 @@ func PasskeyLoginFinish(c *gin.Context) {
 	waUser, credential, err := wa.ValidatePasskeyLogin(handler, *sessionData, parsedCredential)
 	if err != nil {
 		writeSecurityOperationError(c, err)
+		recordSecurityFailureAudit(c, 0, 0, "", model.AuditCategoryLogin, "login.failed", c.Writer.Status(), map[string]any{
+			"method":         "passkey",
+			"failure_reason": "verification_failed",
+		})
 		return
 	}
 

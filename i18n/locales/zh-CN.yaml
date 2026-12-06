@@ -99,3 +99,13 @@ channel.upstream_update_failed_channels: "失败渠道 ID（展示 {{.Shown}}/{{
 channel.upstream_update_more_omitted: "（其余 {{.Count}} 个已省略）"
 
 channel.notify_scheduled_subject: "渠道“{{.Name}}” (#{{.Id}}) 插件通知"
+
+# 安全监控告警
+security.alert_subject: "[{{.SystemName}}] 安全告警 ({{.Severity}}): {{.Action}}"
+security.alert_content: "检测到高危敏感操作。\n操作: {{.Action}}\n摘要: {{.Summary}}\n操作者: {{.Actor}} (角色: {{.Role}}, 认证方式: {{.AuthMethod}})\n来源 IP: {{.IP}}\n接口: {{.Route}}\n结果: {{.Result}}\n请求 ID: {{.RequestID}}"
+security.alert_burst_subject: "[{{.SystemName}}] 安全告警 ({{.Severity}}): 频繁触发 {{.Action}}（{{.Window}} 分钟内 {{.Count}} 次）"
+security.alert_burst_content: "检测到短时间内频繁出现安全失败事件。\n操作: {{.Action}}\n触发次数: {{.Window}} 分钟内累计 {{.Count}} 次\n账号/目标: {{.Actor}}\n来源 IP: {{.IP}}\n接口: {{.Route}}\n最新摘要: {{.Summary}}\n请求 ID: {{.RequestID}}"
+security.alert_admin_login_subject: "[{{.SystemName}}] 管理员登录提醒: {{.Actor}} ({{.IP}})"
+security.alert_admin_new_ip_subject: "[{{.SystemName}}] 管理员新 IP/新设备登录告警: {{.Actor}} ({{.IP}})"
+security.alert_test_subject: "[{{.SystemName}}] 安全告警通道测试"
+security.alert_test_content: "这是一条由 {{.Actor}}（IP: {{.IP}}）触发的安全告警测试消息，说明安全监控推送配置正常。"

@@ -314,6 +314,10 @@ func ResetPassword(c *gin.Context) {
 		return
 	}
 	if !common.ConsumeCodeWithKey(req.Email, req.Token, common.PasswordResetPurpose) {
+		recordSecurityFailureAudit(c, 0, 0, "", model.AuditCategorySecurity, "user.password_reset", http.StatusOK, map[string]any{
+			"email":          maskEmailForAudit(req.Email),
+			"failure_reason": "invalid_or_expired_token",
+		})
 		common.ApiErrorT(c, "Password reset link is invalid or has expired")
 		return
 	}
@@ -321,12 +325,34 @@ func ResetPassword(c *gin.Context) {
 	err = model.ResetUserPasswordByEmail(req.Email, password)
 	if err != nil {
 		if errors.Is(err, model.ErrEmailNotFound) || errors.Is(err, model.ErrEmailAmbiguous) {
+			recordSecurityFailureAudit(c, 0, 0, "", model.AuditCategorySecurity, "user.password_reset", http.StatusOK, map[string]any{
+				"email":          maskEmailForAudit(req.Email),
+				"failure_reason": "account_not_found",
+			})
 			common.ApiErrorT(c, "Password reset link is invalid or has expired")
 			return
 		}
 		common.ApiError(c, err)
 		return
 	}
+	auditUserID, auditRole, auditUsername := 0, 0, ""
+	if resetUser, lookupErr := model.GetUniqueUserByEmail(req.Email); lookupErr == nil && resetUser != nil {
+		auditUserID, auditRole, auditUsername = resetUser.Id, resetUser.Role, resetUser.Username
+	}
+	params := map[string]any{"email": maskEmailForAudit(req.Email)}
+	model.RecordAuditLog(c, model.AuditLog{
+		UserId:    auditUserID,
+		Username:  auditUsername,
+		ActorRole: auditRole,
+		Category:  model.AuditCategorySecurity,
+		Action:    "user.password_reset",
+		Content:   auditContentEN("user.password_reset", params),
+		Status:    http.StatusOK,
+		Success:   true,
+		Other: model.AuditOther{
+			Op: &model.AuditOperation{Action: "user.password_reset", Params: params},
+		},
+	})
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"message": "",

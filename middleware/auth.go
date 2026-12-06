@@ -63,6 +63,15 @@ func authHelper(c *gin.Context, minRole int) {
 		return
 	}
 	if user.Role < minRole {
+		authMethod := "session"
+		if useAccessToken {
+			authMethod = "access_token"
+		}
+		recordAuthzDeniedAudit(c, user.Id, user.Username, user.Role, authMethod, map[string]any{
+			"required_role": minRole,
+			"method":        c.Request.Method,
+			"route":         c.FullPath(),
+		})
 		abortWithWebMessage(c, http.StatusForbidden, "AUTH_INSUFFICIENT_PRIVILEGE", common.NewMessage("Unauthorized, insufficient privileges"))
 		return
 	}
@@ -415,8 +424,39 @@ func RequirePermission(permission authz.Permission) func(c *gin.Context) {
 			c.Next()
 			return
 		}
+		recordAuthzDeniedAudit(c, userID, c.GetString("username"), role, auditAuthMethod(c), map[string]any{
+			"permission": permission.Resource + ":" + permission.Action,
+			"method":     c.Request.Method,
+			"route":      c.FullPath(),
+		})
 		abortWithWebMessage(c, http.StatusForbidden, "", common.NewMessage("Unauthorized, insufficient privileges"))
 	}
+}
+
+func recordAuthzDeniedAudit(c *gin.Context, userID int, username string, actorRole int, authMethod string, params map[string]any) {
+	route := c.FullPath()
+	method := c.Request.Method
+	model.RecordSecurityFailureAuditLog(c, model.AuditLog{
+		UserId:     userID,
+		Username:   username,
+		ActorRole:  actorRole,
+		Category:   model.AuditCategorySecurity,
+		Action:     "authz.denied",
+		AuthMethod: authMethod,
+		Content:    fmt.Sprintf("Denied unauthorized access to %s %s", method, route),
+		Status:     http.StatusForbidden,
+		Success:    false,
+		Other: model.AuditOther{
+			Op: &model.AuditOperation{Action: "authz.denied", Params: params},
+			AuditInfo: &model.AuditRequestInfo{
+				Method:  method,
+				Route:   route,
+				Path:    route,
+				Status:  http.StatusForbidden,
+				Success: false,
+			},
+		},
+	}, "authz.denied:"+c.ClientIP())
 }
 
 func WssAuth(c *gin.Context) {
@@ -712,7 +752,7 @@ func SetupContextForToken(c *gin.Context, token *model.Token, parts ...string) e
 		}
 	}
 	if len(parts) > 1 {
-		if model.IsAdmin(token.UserId) {
+		if model.IsRoot(token.UserId) {
 			id, err := strconv.Atoi(parts[1])
 			if err != nil {
 				abortWithOpenAiMessage(c, http.StatusBadRequest, i18n.T(c, i18n.MsgDistributorInvalidChannelId))
@@ -727,7 +767,7 @@ func SetupContextForToken(c *gin.Context, token *model.Token, parts ...string) e
 		} else {
 			c.Header("specific_channel_version", "701e3ae1dc3f7975556d354e0675168d004891c8")
 			abortWithOpenAiMessage(c, http.StatusForbidden, i18n.T(c, i18n.MsgAuthChannelSelectForbidden))
-			return errors.New("regular users cannot specify a channel")
+			return errors.New("only root users can specify a channel")
 		}
 	}
 	return nil

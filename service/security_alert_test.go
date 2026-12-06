@@ -1,0 +1,340 @@
+package service
+
+import (
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/setting/system_setting"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func newTestSecurityEngine(now *time.Time) (*securityAlertEngine, *[]string, *[]SecurityAlertWebhookPayload, *[]SecurityAlertWebhookPayload, *int) {
+	engine := newSecurityAlertEngine()
+	engine.syncDelivery = true
+	engine.nowFunc = func() time.Time { return *now }
+
+	var jsonLogs []string
+	var envPayloads []SecurityAlertWebhookPayload
+	var dbPayloads []SecurityAlertWebhookPayload
+	adminNotifications := 0
+
+	engine.jsonLogSink = func(line string) {
+		jsonLogs = append(jsonLogs, line)
+	}
+	engine.envWebhookSender = func(_, _ string, payload SecurityAlertWebhookPayload) error {
+		envPayloads = append(envPayloads, payload)
+		return nil
+	}
+	engine.dbWebhookSender = func(_, _ string, payload SecurityAlertWebhookPayload) error {
+		dbPayloads = append(dbPayloads, payload)
+		return nil
+	}
+	engine.adminNotifySender = func(render func(lang string) (string, string)) int {
+		title, content := render("en")
+		if title != "" && content != "" {
+			adminNotifications++
+			return 1
+		}
+		return 0
+	}
+	return engine, &jsonLogs, &envPayloads, &dbPayloads, &adminNotifications
+}
+
+func saveAndRestoreSecurityAlertSetting(t *testing.T, cfg system_setting.SecurityAlertSetting) {
+	t.Helper()
+	prev := system_setting.GetSecurityAlertSetting()
+	t.Cleanup(func() { system_setting.SetSecurityAlertSetting(prev) })
+	system_setting.SetSecurityAlertSetting(cfg)
+}
+
+func TestSecurityAlertEnvWebhookEnforcedWhenConsoleDisabled(t *testing.T) {
+	var mu sync.Mutex
+	var receivedBody []byte
+	var receivedSig string
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		require.NoError(t, err)
+		mu.Lock()
+		receivedBody = body
+		receivedSig = r.Header.Get("X-Webhook-Signature")
+		mu.Unlock()
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+
+	t.Setenv(system_setting.SecurityAlertEnvWebhookURLName, server.URL)
+	t.Setenv(system_setting.SecurityAlertEnvWebhookSecretName, "env-signing-secret")
+	saveAndRestoreSecurityAlertSetting(t, system_setting.SecurityAlertSetting{
+		Enabled:             false, // Console alerts turned off
+		WebhookURL:          "https://ignored.example.com/hook",
+		NotifyAdmins:        true,
+		AlertOnP0Operations: true,
+	})
+
+	now := time.Unix(1700000000, 0)
+	engine := newSecurityAlertEngine()
+	engine.syncDelivery = true
+	engine.nowFunc = func() time.Time { return now }
+	engine.jsonLogSink = func(string) {}
+	dbCalled := false
+	adminCalled := false
+	engine.dbWebhookSender = func(_, _ string, _ SecurityAlertWebhookPayload) error {
+		dbCalled = true
+		return nil
+	}
+	engine.adminNotifySender = func(func(lang string) (string, string)) int {
+		adminCalled = true
+		return 1
+	}
+
+	engine.handle(model.AuditLog{
+		EventId:   "evt-env-1",
+		RequestId: "req-env-1",
+		UserId:    1,
+		Username:  "root",
+		ActorRole: common.RoleRootUser,
+		Category:  model.AuditCategoryOperation,
+		Action:    "channel.key_view",
+		Ip:        "203.0.113.10",
+		Method:    "POST",
+		Route:     "/api/channel/:id/key",
+		Status:    200,
+		Success:   true,
+		Content:   "Viewed channel key openai (ID: 7)",
+		CreatedAt: now.Unix(),
+	})
+
+	assert.False(t, dbCalled, "DB webhook must not fire when console alerts are disabled")
+	assert.False(t, adminCalled, "Root notifications must not fire when console alerts are disabled")
+
+	mu.Lock()
+	defer mu.Unlock()
+	require.NotEmpty(t, receivedBody, "env webhook must still receive alert even when console alerts are disabled")
+
+	mac := hmac.New(sha256.New, []byte("env-signing-secret"))
+	mac.Write(receivedBody)
+	expectedSig := hex.EncodeToString(mac.Sum(nil))
+	assert.Equal(t, expectedSig, receivedSig)
+
+	var decoded SecurityAlertWebhookPayload
+	require.NoError(t, common.Unmarshal(receivedBody, &decoded))
+	assert.Equal(t, "security_alert", decoded.Type)
+	assert.Equal(t, "channel.key_view", decoded.Event.Action)
+	assert.Equal(t, SecuritySeverityCritical, decoded.Event.Severity)
+}
+
+func TestSecurityAlertAdminLoginNewIPDetection(t *testing.T) {
+	t.Setenv(system_setting.SecurityAlertEnvWebhookURLName, "")
+	saveAndRestoreSecurityAlertSetting(t, system_setting.SecurityAlertSetting{
+		Enabled:           true,
+		WebhookURL:        "https://hooks.example.com/alert",
+		NotifyAdmins:      true,
+		AlertOnAdminLogin: true,
+		AlertOnNewIPOnly:  true,
+	})
+
+	now := time.Unix(1700000000, 0)
+	engine, _, _, dbPayloads, adminCount := newTestSecurityEngine(&now)
+
+	entry := model.AuditLog{
+		EventId:   "evt-login-1",
+		UserId:    1,
+		Username:  "root",
+		ActorRole: common.RoleRootUser,
+		Category:  model.AuditCategoryLogin,
+		Action:    "login",
+		Ip:        "198.51.100.5",
+		UserAgent: "Mozilla/5.0 Chrome/120",
+		Success:   true,
+		CreatedAt: now.Unix(),
+	}
+	engine.handle(entry)
+	require.Len(t, *dbPayloads, 1)
+	assert.Equal(t, "admin_login_new_ip", (*dbPayloads)[0].Event.Rule)
+	assert.Equal(t, SecuritySeverityHigh, (*dbPayloads)[0].Event.Severity)
+	assert.Equal(t, 1, *adminCount)
+
+	// Same IP + UA should be suppressed when AlertOnNewIPOnly is enabled.
+	now = now.Add(5 * time.Minute)
+	entry.EventId = "evt-login-2"
+	entry.CreatedAt = now.Unix()
+	engine.handle(entry)
+	assert.Len(t, *dbPayloads, 1)
+
+	// Different IP must alert again.
+	now = now.Add(5 * time.Minute)
+	entry.EventId = "evt-login-3"
+	entry.Ip = "198.51.100.99"
+	entry.CreatedAt = now.Unix()
+	engine.handle(entry)
+	require.Len(t, *dbPayloads, 2)
+	assert.Equal(t, "admin_login_new_ip", (*dbPayloads)[1].Event.Rule)
+}
+
+func TestSecurityAlertFailureBurstSlidingWindowAndCooldown(t *testing.T) {
+	t.Setenv(system_setting.SecurityAlertEnvWebhookURLName, "")
+	saveAndRestoreSecurityAlertSetting(t, system_setting.SecurityAlertSetting{
+		Enabled:                  true,
+		WebhookURL:               "https://hooks.example.com/alert",
+		AlertOnAuthFailures:      true,
+		AuthFailureThreshold:     3,
+		AuthFailureWindowMinutes: 5,
+	})
+
+	now := time.Unix(1700000000, 0)
+	engine, _, _, dbPayloads, _ := newTestSecurityEngine(&now)
+
+	fire := func(id string) {
+		engine.handle(model.AuditLog{
+			EventId:   id,
+			Category:  model.AuditCategoryLogin,
+			Action:    "login.failed",
+			Ip:        "203.0.113.55",
+			Success:   false,
+			Status:    200,
+			CreatedAt: now.Unix(),
+			Other: model.AuditOther{
+				Op: &model.AuditOperation{
+					Action: "login.failed",
+					Params: model.AuditFields{
+						"method":             "password",
+						"attempted_username": "root",
+					},
+				},
+			},
+		})
+	}
+
+	fire("f1")
+	fire("f2")
+	assert.Empty(t, *dbPayloads, "below threshold must not alert")
+
+	fire("f3")
+	require.Len(t, *dbPayloads, 1, "reaching threshold must alert")
+	assert.Equal(t, "failure_burst", (*dbPayloads)[0].Event.Rule)
+	assert.Equal(t, 3, (*dbPayloads)[0].Event.Count)
+	assert.Equal(t, 5, (*dbPayloads)[0].Event.WindowMin)
+
+	// Additional failure within cooldown window should not spam.
+	now = now.Add(time.Minute)
+	fire("f4")
+	assert.Len(t, *dbPayloads, 1)
+
+	// After the 5-minute window expires, a new burst triggers again.
+	now = now.Add(6 * time.Minute)
+	fire("f5")
+	fire("f6")
+	assert.Len(t, *dbPayloads, 1)
+	fire("f7")
+	require.Len(t, *dbPayloads, 2)
+}
+
+func TestSecurityAlertQuotaThresholdAndSecretSanitization(t *testing.T) {
+	t.Setenv(system_setting.SecurityAlertEnvWebhookURLName, "")
+	t.Setenv(system_setting.SecurityAlertEnvJSONLogName, "true")
+	saveAndRestoreSecurityAlertSetting(t, system_setting.SecurityAlertSetting{
+		Enabled:              true,
+		WebhookURL:           "https://hooks.example.com/alert",
+		StructuredLogEnabled: false, // Env var must force JSON logs on
+		AlertOnP0Operations:  true,
+		QuotaAlertThreshold:  1000000,
+	})
+
+	now := time.Unix(1700000000, 0)
+	engine, jsonLogs, _, dbPayloads, _ := newTestSecurityEngine(&now)
+
+	// Below threshold: no alert, but JSON log still emitted because env var forces it.
+	engine.handle(model.AuditLog{
+		EventId:   "q1",
+		UserId:    1,
+		Username:  "root",
+		ActorRole: common.RoleRootUser,
+		Category:  model.AuditCategoryOperation,
+		Action:    "user.quota_add",
+		Success:   true,
+		CreatedAt: now.Unix(),
+		Other: model.AuditOther{
+			Op: &model.AuditOperation{
+				Action: "user.quota_add",
+				Params: model.AuditFields{
+					"quota":                 500000,
+					"password":              "MUST_NOT_APPEAR",
+					"verification_code":     "999999",
+					"revoked_access_tokens": 2,
+				},
+			},
+		},
+	})
+	assert.Empty(t, *dbPayloads)
+	require.Len(t, *jsonLogs, 1)
+	assert.NotContains(t, (*jsonLogs)[0], "MUST_NOT_APPEAR")
+	assert.NotContains(t, (*jsonLogs)[0], "999999")
+	assert.Contains(t, (*jsonLogs)[0], `"revoked_access_tokens":2`)
+
+	// Redemption batch exceeding threshold (5 * 300000 = 1500000 >= 1000000).
+	engine.handle(model.AuditLog{
+		EventId:   "q2",
+		UserId:    1,
+		Username:  "root",
+		ActorRole: common.RoleRootUser,
+		Category:  model.AuditCategoryOperation,
+		Action:    "redemption.create",
+		Success:   true,
+		CreatedAt: now.Unix(),
+		Other: model.AuditOther{
+			Op: &model.AuditOperation{
+				Action: "redemption.create",
+				Params: model.AuditFields{
+					"count":     5,
+					"quota_raw": 300000,
+				},
+			},
+		},
+	})
+	require.Len(t, *dbPayloads, 1)
+	assert.Equal(t, "quota_mutation", (*dbPayloads)[0].Event.Rule)
+
+	// Modifying security_alert.* option itself must always trigger tamper alert.
+	engine.handle(model.AuditLog{
+		EventId:   "opt1",
+		UserId:    1,
+		Username:  "root",
+		ActorRole: common.RoleRootUser,
+		Category:  model.AuditCategoryOperation,
+		Action:    "option.update",
+		Success:   true,
+		CreatedAt: now.Unix(),
+		Other: model.AuditOther{
+			Op: &model.AuditOperation{
+				Action: "option.update",
+				Params: model.AuditFields{"key": "security_alert.enabled"},
+			},
+		},
+	})
+	require.Len(t, *dbPayloads, 2)
+	assert.Equal(t, "security_alert_config_change", (*dbPayloads)[1].Event.Rule)
+}
+
+func TestValidateSecurityAlertOption(t *testing.T) {
+	require.Error(t, system_setting.ValidateSecurityAlertOption(system_setting.SecurityAlertEnvWebhookKey, "false"))
+	require.Error(t, system_setting.ValidateSecurityAlertOption(system_setting.SecurityAlertSecretConfiguredKey, "true"))
+	require.Error(t, system_setting.ValidateSecurityAlertOption(system_setting.SecurityAlertEnvJSONLogForcedKey, "false"))
+	require.Error(t, system_setting.ValidateSecurityAlertOption(system_setting.SecurityAlertWebhookURLKey, "ftp://evil.example.com"))
+	require.NoError(t, system_setting.ValidateSecurityAlertOption(system_setting.SecurityAlertWebhookURLKey, "https://hooks.example.com/security"))
+	require.NoError(t, system_setting.ValidateSecurityAlertOption(system_setting.SecurityAlertWebhookURLKey, ""))
+	require.Error(t, system_setting.ValidateSecurityAlertOption(system_setting.SecurityAlertFailureThresholdKey, "0"))
+	require.Error(t, system_setting.ValidateSecurityAlertOption(system_setting.SecurityAlertFailureWindowKey, "2000"))
+	require.Error(t, system_setting.ValidateSecurityAlertOption(system_setting.SecurityAlertQuotaThresholdKey, "-1"))
+	require.NoError(t, system_setting.ValidateSecurityAlertOption(system_setting.SecurityAlertQuotaThresholdKey, "0"))
+}

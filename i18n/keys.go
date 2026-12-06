@@ -121,3 +121,15 @@ const (
 	MsgChannelUpstreamUpdateFailedChannels  = "channel.upstream_update_failed_channels"
 	MsgChannelUpstreamUpdateMoreOmitted     = "channel.upstream_update_more_omitted"
 )
+
+// Security monitoring alerts sent to administrators and security webhooks
+const (
+	MsgSecurityAlertSubject         = "security.alert_subject"
+	MsgSecurityAlertContent         = "security.alert_content"
+	MsgSecurityAlertBurstSubject    = "security.alert_burst_subject"
+	MsgSecurityAlertBurstContent    = "security.alert_burst_content"
+	MsgSecurityAlertAdminLoginTitle = "security.alert_admin_login_subject"
+	MsgSecurityAlertNewIPLoginTitle = "security.alert_admin_new_ip_subject"
+	MsgSecurityAlertTestSubject     = "security.alert_test_subject"
+	MsgSecurityAlertTestContent     = "security.alert_test_content"
+)

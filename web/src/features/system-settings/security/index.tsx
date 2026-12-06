@@ -39,6 +39,21 @@ const defaultSecuritySettings: SecuritySettings = {
   'fetch_setting.allowed_ports': [],
   'fetch_setting.apply_ip_filter_for_domain': false,
   'token_setting.max_user_tokens': 1000,
+  'security_alert.enabled': false,
+  'security_alert.webhook_url': '',
+  'security_alert.webhook_secret': '',
+  'security_alert.webhook_secret_configured': false,
+  'security_alert.env_webhook_configured': false,
+  'security_alert.env_json_log_forced': false,
+  'security_alert.notify_admins': true,
+  'security_alert.structured_log_enabled': true,
+  'security_alert.alert_on_admin_login': true,
+  'security_alert.alert_on_new_ip_only': false,
+  'security_alert.alert_on_p0_operations': true,
+  'security_alert.alert_on_auth_failures': true,
+  'security_alert.auth_failure_threshold': 5,
+  'security_alert.auth_failure_window_minutes': 5,
+  'security_alert.quota_alert_threshold': 5000000,
 }
 
 export function SecuritySettings() {

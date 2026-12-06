@@ -362,6 +362,10 @@ func WaffoWebhook(c *gin.Context) {
 	// 验证请求签名
 	if !wh.VerifySignature(bodyStr, signature) {
 		logger.LogWarn(c.Request.Context(), common.LogText("Waffo webhook signature verification failed path=%q client_ip=%s signature=%q body=%q", c.Request.RequestURI, c.ClientIP(), signature, bodyStr))
+		recordSecurityFailureAudit(c, 0, 0, "", model.AuditCategorySecurity, "payment.webhook_invalid", http.StatusBadRequest, map[string]any{
+			"provider":       "waffo",
+			"failure_reason": "invalid_signature",
+		})
 		c.AbortWithStatus(http.StatusBadRequest)
 		return
 	}

@@ -70,6 +70,11 @@ func Login(c *gin.Context) {
 		}
 		password, err = common.DecryptPassword(loginRequest.PasswordEncrypted, loginRequest.EncryptionKeyID)
 		if err != nil {
+			recordSecurityFailureAudit(c, 0, 0, "", model.AuditCategoryLogin, "login.failed", http.StatusOK, map[string]any{
+				"method":             "password",
+				"attempted_username": truncateAuditIdentifier(username, 64),
+				"failure_reason":     "decrypt_failed",
+			})
 			common.ApiErrorT(c, "Username or password is incorrect, or user has been banned")
 			return
 		}
@@ -91,6 +96,11 @@ func Login(c *gin.Context) {
 		case errors.Is(err, model.ErrUserEmptyCredentials):
 			common.ApiErrorT(c, "Invalid parameters")
 		default:
+			recordSecurityFailureAudit(c, 0, 0, "", model.AuditCategoryLogin, "login.failed", http.StatusOK, map[string]any{
+				"method":             "password",
+				"attempted_username": truncateAuditIdentifier(username, 64),
+				"failure_reason":     "invalid_credentials",
+			})
 			common.ApiErrorT(c, "Username or password is incorrect, or user has been banned")
 		}
 		return

@@ -285,6 +285,9 @@ func validateOptionValue(key string, value string) error {
 	if key == "MaxTokenAutoGroups" {
 		return setting.ValidateMaxTokenAutoGroups(value)
 	}
+	if err := system_setting.ValidateSecurityAlertOption(key, value); err != nil {
+		return err
+	}
 	return nil
 }
 
