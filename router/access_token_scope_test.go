@@ -238,3 +238,90 @@ func TestAccessTokenVerificationScopesAreAllListed(t *testing.T) {
 		assert.True(t, listed, "verification scope %s has no access token rule", scope)
 	}
 }
+
+func TestP0ManagementRoutesRequireRoot(t *testing.T) {
+	setupRelayRouterTestDB(t)
+	require.NoError(t, model.DB.AutoMigrate(
+		&model.UserAccessToken{},
+		&model.AuditLog{},
+		&model.TopUp{},
+		&model.Redemption{},
+		&model.SubscriptionPlan{},
+		&model.UserSubscription{},
+	))
+	engine := gin.New()
+	SetApiRouter(engine)
+
+	issueToken := func(username string, role int) string {
+		user := model.User{
+			Username: username,
+			AffCode:  username,
+			Role:     role,
+			Group:    "default",
+			Status:   common.UserStatusEnabled,
+		}
+		require.NoError(t, model.DB.Create(&user).Error)
+		suffix, err := common.GenerateRandomCharsKey(43)
+		require.NoError(t, err)
+		raw := model.AccessTokenPrefix + suffix
+		token := model.UserAccessToken{
+			Name:      username,
+			TokenHash: model.AccessTokenFingerprint(raw),
+			TokenHint: model.AccessTokenHint(raw),
+		}
+		require.NoError(t, token.SetScopes([]string{
+			"user:read", "user:write",
+			"billing:read", "billing:write",
+			"redemption:read", "redemption:write",
+		}))
+		require.NoError(t, model.CreateUserAccessToken(user.Id, &token, service.AccessTokenMaxPerUser))
+		return raw
+	}
+
+	adminToken := issueToken("p0-admin", common.RoleAdminUser)
+	rootToken := issueToken("p0-root", common.RoleRootUser)
+
+	for _, tc := range []struct {
+		method string
+		path   string
+		rootOK bool
+	}{
+		{http.MethodGet, "/api/user/", true},
+		{http.MethodGet, "/api/user/topup", true},
+		{http.MethodPost, "/api/user/topup/complete", false},
+		{http.MethodDelete, "/api/user/999/2fa", false},
+		{http.MethodDelete, "/api/user/999/reset_passkey", false},
+		{http.MethodGet, "/api/subscription/admin/plans", true},
+		{http.MethodGet, "/api/redemption/", true},
+	} {
+		t.Run(tc.method+" "+tc.path, func(t *testing.T) {
+			unauthRec := httptest.NewRecorder()
+			engine.ServeHTTP(unauthRec, httptest.NewRequest(tc.method, tc.path, nil))
+			assert.Equal(t, http.StatusUnauthorized, unauthRec.Code)
+
+			adminReq := httptest.NewRequest(tc.method, tc.path, nil)
+			adminReq.Header.Set("Authorization", "Bearer "+adminToken)
+			adminRec := httptest.NewRecorder()
+			engine.ServeHTTP(adminRec, adminReq)
+			assert.Equal(t, http.StatusForbidden, adminRec.Code)
+
+			if tc.rootOK {
+				rootReq := httptest.NewRequest(tc.method, tc.path, nil)
+				rootReq.Header.Set("Authorization", "Bearer "+rootToken)
+				rootRec := httptest.NewRecorder()
+				engine.ServeHTTP(rootRec, rootReq)
+				assert.Equal(t, http.StatusOK, rootRec.Code)
+			}
+		})
+	}
+
+	// Admin PAT catalog must not expose Root-only billing or redemption scopes.
+	adminResources := map[string]bool{}
+	for _, group := range service.AccessTokenCatalog(1, common.RoleAdminUser) {
+		for _, res := range group.Resources {
+			adminResources[res.Resource] = true
+		}
+	}
+	assert.False(t, adminResources["billing"])
+	assert.False(t, adminResources["redemption"])
+}
