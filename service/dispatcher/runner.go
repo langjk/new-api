@@ -1768,6 +1768,32 @@ func buildChannelSyncLog(
 	}, true
 }
 
+func deletedChannelDisabledStats(prevQuota *int64, prevBanReason *string, prevBanTime *int64, errMsg string, now int64) *ChannelStats {
+	st := 3
+	reason := prevBanReason
+	if reason == nil || strings.TrimSpace(*reason) == "" {
+		msg := strings.TrimSpace(errMsg)
+		if msg == "" {
+			msg = "下游渠道不存在"
+		}
+		r := "[已删除] " + msg
+		reason = &r
+	}
+	banTime := prevBanTime
+	if banTime == nil || *banTime <= 0 {
+		bt := now
+		banTime = &bt
+	}
+	return &ChannelStats{
+		UsedQuota:   cloneInt64Ptr(prevQuota),
+		Status:      &st,
+		BanReason:   reason,
+		BanTime:     banTime,
+		UsageFinal:  true,
+		FetchedAtMs: now * 1000,
+	}
+}
+
 func (r *Runner) UsageSync(ctx context.Context, cfg model.DispatchConfig, force bool, snapshot map[usageTarget]ChannelStatsFetch) (UsageSyncReport, error) {
 	report := UsageSyncReport{}
 	syncedAt := time.Now().Unix()
@@ -1802,7 +1828,13 @@ func (r *Runner) UsageSync(ctx context.Context, cfg model.DispatchConfig, force 
 	observations := make(map[usageTarget]*ChannelStats)
 	if snapshot != nil {
 		for k, v := range snapshot {
-			observations[k] = v.Stats
+			if v.Stats != nil {
+				observations[k] = v.Stats
+			} else if v.NotFound {
+				observations[k] = deletedChannelDisabledStats(nil, nil, nil, v.Error, syncedAt)
+			} else {
+				observations[k] = nil
+			}
 		}
 	}
 
@@ -1827,6 +1859,18 @@ func (r *Runner) UsageSync(ctx context.Context, cfg model.DispatchConfig, force 
 				fetch = ChannelStatsFetch{Error: SafeFailure(cErr)}
 			}
 			stats := fetch.Stats
+			if stats == nil && fetch.NotFound {
+				delStats := deletedChannelDisabledStats(h.UsedQuota, h.BanReason, h.BanTime, fetch.Error, syncedAt)
+				observations[key] = delStats
+				_ = model.UpdateDispatchHistoryStats(h.Id, delStats.UsedQuota, delStats.BanReason, delStats.BanTime, "dead")
+				if fErr := model.FinalizeDispatchSettlement(h.Downstream, h.RemoteChannelId, syncedAt); fErr == nil {
+					report.Finalized++
+				}
+				if entry, ok := buildChannelSyncLog(syncedAt, masterID, h.Downstream, h.DownstreamGroup, h.RemoteChannelId, "dispatch_history", h.UsedQuota, h.BanReason, h.BanTime, delStats, model.DispatchChannelEventFinalized, ""); ok {
+					report.ChannelLogs = append(report.ChannelLogs, entry)
+				}
+				continue
+			}
 			observations[key] = stats
 			if stats == nil {
 				if entry, ok := buildChannelSyncLog(syncedAt, masterID, h.Downstream, h.DownstreamGroup, h.RemoteChannelId, "dispatch_history", h.UsedQuota, h.BanReason, h.BanTime, nil, "", fetch.Error); ok {
@@ -1891,6 +1935,19 @@ func (r *Runner) UsageSync(ctx context.Context, cfg model.DispatchConfig, force 
 				fetch = ChannelStatsFetch{Error: SafeFailure(cErr)}
 			}
 			stats := fetch.Stats
+			if stats == nil && fetch.NotFound {
+				delStats := deletedChannelDisabledStats(leg.UsedQuota, leg.BanReason, leg.BanTime, fetch.Error, syncedAt)
+				observations[key] = delStats
+				_ = model.SetDispatchStats(masterID, leg.Downstream, leg.DownstreamGroup, delStats.UsedQuota, delStats.BanReason, delStats.BanTime)
+				_ = model.MarkDispatchDead(masterID, leg.Downstream, leg.DownstreamGroup)
+				if fErr := model.FinalizeDispatchSettlement(leg.Downstream, *rid, syncedAt); fErr == nil {
+					report.Finalized++
+				}
+				if entry, ok := buildChannelSyncLog(syncedAt, masterID, leg.Downstream, leg.DownstreamGroup, *rid, "dispatch", leg.UsedQuota, leg.BanReason, leg.BanTime, delStats, model.DispatchChannelEventFinalized, ""); ok {
+					report.ChannelLogs = append(report.ChannelLogs, entry)
+				}
+				continue
+			}
 			observations[key] = stats
 			if stats == nil {
 				if entry, ok := buildChannelSyncLog(syncedAt, masterID, leg.Downstream, leg.DownstreamGroup, *rid, "dispatch", leg.UsedQuota, leg.BanReason, leg.BanTime, nil, "", fetch.Error); ok {
@@ -1948,17 +2005,27 @@ func (r *Runner) UsageSync(ctx context.Context, cfg model.DispatchConfig, force 
 			fetch = ChannelStatsFetch{Error: SafeFailure(cErr)}
 		}
 		stats := fetch.Stats
-		observations[key] = stats
-		if stats == nil {
-			if fetch.NotFound && (h.SettlementCompletedAt != nil || nowSec >= due) {
-				if fErr := model.FinalizeDispatchSettlement(h.Downstream, h.RemoteChannelId, nowSec); fErr == nil {
-					report.Finalized++
-					if entry, ok := buildChannelSyncLog(syncedAt, h.ChannelId, h.Downstream, h.DownstreamGroup, h.RemoteChannelId, h.SourceTable, h.UsedQuota, h.BanReason, h.BanTime, nil, model.DispatchChannelEventFinalized, fetch.Error); ok {
-						report.ChannelLogs = append(report.ChannelLogs, entry)
-					}
-					continue
+		if stats == nil && fetch.NotFound {
+			delStats := deletedChannelDisabledStats(h.UsedQuota, h.BanReason, h.BanTime, fetch.Error, nowSec)
+			observations[key] = delStats
+			if dispatchStatsChanged(h.UsedQuota, h.BanReason, h.BanTime, delStats) {
+				if h.SourceTable == "dispatch_history" {
+					_ = model.UpdateDispatchHistoryStats(h.HistoryId, delStats.UsedQuota, delStats.BanReason, delStats.BanTime, "dead")
+				} else {
+					_ = model.SetDispatchStats(h.ChannelId, h.Downstream, h.DownstreamGroup, delStats.UsedQuota, delStats.BanReason, delStats.BanTime)
 				}
 			}
+			if fErr := model.FinalizeDispatchSettlement(h.Downstream, h.RemoteChannelId, nowSec); fErr == nil {
+				report.Finalized++
+				report.DeadRefreshed++
+				if entry, ok := buildChannelSyncLog(syncedAt, h.ChannelId, h.Downstream, h.DownstreamGroup, h.RemoteChannelId, h.SourceTable, h.UsedQuota, h.BanReason, h.BanTime, delStats, model.DispatchChannelEventFinalized, ""); ok {
+					report.ChannelLogs = append(report.ChannelLogs, entry)
+				}
+				continue
+			}
+		}
+		observations[key] = stats
+		if stats == nil {
 			_ = model.RecordDispatchSettlementAttempt(h.Downstream, h.RemoteChannelId, nowSec)
 			report.DeadFailed++
 			if entry, ok := buildChannelSyncLog(syncedAt, h.ChannelId, h.Downstream, h.DownstreamGroup, h.RemoteChannelId, h.SourceTable, h.UsedQuota, h.BanReason, h.BanTime, nil, "", fetch.Error); ok {

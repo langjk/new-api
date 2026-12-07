@@ -841,6 +841,17 @@ func TestDeadSyncBackoffFairQuotaNotFoundFinalizeAndMutex(t *testing.T) {
 	seed(41, "ds-healthy", 401, now-2*86400)
 	seed(42, "ds-healthy", 402, now-2*86400+1)
 
+	// Also seed an active (status=ok) channel 33/remote 303 with last fetched used_quota=88888
+	// whose remote channel has been deleted (record not found).
+	require.NoError(t, model.DB.Create(&model.Channel{Id: 33, Name: "ch-33", Type: 1, Group: "ds-broken-g", Status: 1, Key: "k"}).Error)
+	rid303 := 303
+	lastQ303 := int64(88888)
+	require.NoError(t, model.DB.Create(&model.DispatchMapping{
+		ChannelId: 33, Downstream: "ds-broken", DownstreamGroup: "g",
+		Status: "ok", RemoteChannelId: &rid303, UsedQuota: &lastQ303,
+		CreatedAt: banAt, UpdatedAt: banAt,
+	}).Error)
+
 	makeClient := func(base string, h http.HandlerFunc) *DownstreamClient {
 		return &DownstreamClient{
 			baseURL: base, authMode: "token", token: "tok", userID: "1",
@@ -859,7 +870,7 @@ func TestDeadSyncBackoffFairQuotaNotFoundFinalizeAndMutex(t *testing.T) {
 	}
 
 	brokenClient := makeClient("http://broken.local", func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/api/channel/302" {
+		if r.URL.Path == "/api/channel/302" || r.URL.Path == "/api/channel/303" {
 			raw, _ := common.Marshal(map[string]any{"success": false, "message": "record not found"})
 			_, _ = w.Write(raw)
 			return
@@ -910,10 +921,35 @@ func TestDeadSyncBackoffFairQuotaNotFoundFinalizeAndMutex(t *testing.T) {
 	require.Len(t, failLogs, 1)
 	assert.Contains(t, failLogs[0].ErrorMessage, "HTTP 502")
 
-	// 302 returned "record not found" -> permanently finalized.
+	// 302 returned "record not found" -> permanently finalized, keeps last quota 50000.
 	var s302 model.DispatchUsageSettlement
 	require.NoError(t, model.DB.Where("downstream = ? AND remote_channel_id = ?", "ds-broken", 302).First(&s302).Error)
 	require.NotNil(t, s302.FinalizedAt)
+
+	// 303 (previously active) returned "record not found" -> treated as disabled (dead),
+	// keeps last successfully fetched quota 88888, finalized immediately, not counted as failure.
+	m303, err := model.GetDispatchMapping(33, "ds-broken", "g")
+	require.NoError(t, err)
+	require.NotNil(t, m303)
+	assert.Equal(t, "dead", m303.Status)
+	require.NotNil(t, m303.UsedQuota)
+	assert.Equal(t, int64(88888), *m303.UsedQuota)
+	require.NotNil(t, m303.BanReason)
+	assert.Contains(t, *m303.BanReason, "[已删除]")
+	var s303 model.DispatchUsageSettlement
+	require.NoError(t, model.DB.Where("downstream = ? AND remote_channel_id = ?", "ds-broken", 303).First(&s303).Error)
+	require.NotNil(t, s303.FinalizedAt)
+	var h303 model.DispatchDownstreamHealth
+	require.NoError(t, model.DB.Where("downstream = ? AND remote_channel_id = ?", "ds-broken", 303).First(&h303).Error)
+	require.NotNil(t, h303.Status)
+	assert.Equal(t, 3, *h303.Status)
+
+	// Batch log should only count 301 (HTTP 502) as failed, NOT deleted channels 302/303.
+	batchLogs, _, err := model.GetDispatchSyncLogs(model.DispatchSyncLogFilter{SyncType: model.DispatchSyncTypeUsage}, 0, 5)
+	require.NoError(t, err)
+	require.Len(t, batchLogs, 1)
+	assert.Equal(t, 1, batchLogs[0].FailedCount)
+	assert.Equal(t, 4, batchLogs[0].SuccessCount)
 
 	// 401 & 402 on ds-healthy -> finalized after 7 days.
 	for _, rid := range []int{401, 402} {
