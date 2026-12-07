@@ -2094,6 +2094,7 @@ export function ChannelMutateDrawer({
   )
 
   const proxyLockedForNonRoot = isEditing && isNonRootRestricted
+  const keyLockedForNonRoot = isEditing && isNonRootRestricted
   const proxyFields = (
     <FormField
       control={form.control}
@@ -4891,7 +4892,11 @@ export function ChannelMutateDrawer({
                     }
 
                     let keyDescription: ReactNode = t(FIELD_DESCRIPTIONS.KEY)
-                    if (isEditing) {
+                    if (keyLockedForNonRoot) {
+                      keyDescription = t(
+                        'Channel key cannot be changed after channel creation'
+                      )
+                    } else if (isEditing) {
                       let keyModeDescription = t(
                         'Append mode: New keys will be added to the end of the existing key list'
                       )
@@ -4922,6 +4927,8 @@ export function ChannelMutateDrawer({
                         <FormLabel required>{t('API Key')}</FormLabel>
                         <FormControl>
                           <Textarea
+                            readOnly={keyLockedForNonRoot}
+                            disabled={keyLockedForNonRoot}
                             placeholder={keyPlaceholder}
                             rows={isBatchMode ? 8 : 4}
                             {...field}

@@ -251,6 +251,29 @@ test('non-root admin edit keeps groups read-only and root can change them', asyn
   ).not.toBeInTheDocument()
 })
 
+test('non-root admin edit locks API Key after creation and root can replace it', async () => {
+  renderDrawer(existingChannel)
+  expect(await screen.findByLabelText(/API Key/)).toBeDisabled()
+  expect(
+    screen.getByText('Channel key cannot be changed after channel creation')
+  ).toBeInTheDocument()
+
+  cleanup()
+  client.clear()
+  const auth = useAuthStore.getState().auth
+  useAuthStore.setState({
+    auth: {
+      ...auth,
+      user: { id: 1, username: 'root', role: ROLE.SUPER_ADMIN },
+    },
+  })
+  renderDrawer(existingChannel)
+  expect(await screen.findByLabelText(/API Key/)).toBeEnabled()
+  expect(
+    screen.queryByText('Channel key cannot be changed after channel creation')
+  ).not.toBeInTheDocument()
+})
+
 test('non-root admin edit locks Proxy Address after creation', async () => {
   const user = userEvent.setup()
   renderDrawer(existingChannel)

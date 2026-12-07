@@ -1313,6 +1313,7 @@
     "Channel test mode": "Channel test mode",
     "Channel type": "Channel type",
     "Channel type {{type}} cannot be added to the non-root allowlist": "Channel type {{type}} cannot be added to the non-root allowlist",
+    "Channel key cannot be changed after channel creation": "Channel key cannot be changed after channel creation",
     "Channel type cannot be changed after channel creation": "Channel type cannot be changed after channel creation",
     "Channel type does not match the status endpoint": "Channel type does not match the status endpoint",
     "Channel type is not allowed for non-root administrators": "Channel type is not allowed for non-root administrators",

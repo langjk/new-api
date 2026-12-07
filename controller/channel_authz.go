@@ -1099,6 +1099,11 @@ func validateNonRootChannelUpdate(
 	if proxyChanged {
 		return common.NewMessage("Proxy cannot be changed after channel creation")
 	}
+	// A channel keeps the credential it was uploaded with; a supplier with a new
+	// key uploads a new channel. Resending the stored key is no change.
+	if channel.Key != "" && channel.Key != origin.Key {
+		return common.NewMessage("Channel key cannot be changed after channel creation")
+	}
 	if hasRequestFieldCaseInsensitive(requestData, "priority") &&
 		ptrInt64OrZero(channel.Priority) != ptrInt64OrZero(origin.Priority) {
 		return common.NewMessage("Unauthorized, insufficient privileges")
@@ -1150,11 +1155,7 @@ func validateNonRootChannelUpdate(
 		effectiveChannel.Type = origin.Type
 	}
 	requireOther := hasRequestFieldCaseInsensitive(requestData, "other")
-	var submittedKeys []string
-	if strings.TrimSpace(channel.Key) != "" {
-		submittedKeys = []string{channel.Key}
-	}
-	return validateNonRootProviderFields(&effectiveChannel, submittedKeys, requireOther)
+	return validateNonRootProviderFields(&effectiveChannel, nil, requireOther)
 }
 
 func validateNonRootFetchModelsPreview(c *gin.Context, req fetchModelsRequest) error {

@@ -1313,6 +1313,7 @@
     "Channel test mode": "渠道测试模式",
     "Channel type": "渠道类型",
     "Channel type {{type}} cannot be added to the non-root allowlist": "渠道类型 {{type}} 不能加入非 Root 管理员白名单",
+    "Channel key cannot be changed after channel creation": "渠道创建后不可修改密钥",
     "Channel type cannot be changed after channel creation": "渠道创建后不可修改渠道类型",
     "Channel type does not match the status endpoint": "渠道类型与状态接口不匹配",
     "Channel type is not allowed for non-root administrators": "非 Root 管理员不允许使用该渠道类型",

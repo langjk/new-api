@@ -1313,6 +1313,7 @@
     "Channel test mode": "Chế độ kiểm tra kênh",
     "Channel type": "Loại kênh",
     "Channel type {{type}} cannot be added to the non-root allowlist": "Không thể thêm loại kênh {{type}} vào danh sách cho phép của quản trị viên không phải root",
+    "Channel key cannot be changed after channel creation": "Không thể thay đổi khóa kênh sau khi tạo kênh",
     "Channel type cannot be changed after channel creation": "Không thể thay đổi loại kênh sau khi tạo kênh",
     "Channel type does not match the status endpoint": "Loại kênh không khớp với điểm cuối trạng thái",
     "Channel type is not allowed for non-root administrators": "Loại kênh này không được phép cho quản trị viên không phải root",

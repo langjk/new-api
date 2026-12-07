@@ -949,6 +949,19 @@ func TestChannelCreatePolicyAndNonRootRestrictions(t *testing.T) {
 		changeType := fmt.Sprintf(`{"id":%d,"type":14,"name":"edit-locked","models":"gpt-4o"}`, ch.Id)
 		assert.Contains(t, putUpdateChannel(t, 2, common.RoleAdminUser, changeType).Body.String(), "Channel type cannot be changed after channel creation")
 
+		// Replacing or appending a key rejected for non-root even with
+		// sensitive_write; resending the stored key is no change.
+		for _, body := range []string{
+			fmt.Sprintf(`{"id":%d,"key":"sk-replaced"}`, ch.Id),
+			fmt.Sprintf(`{"id":%d,"key":"sk-extra","key_mode":"append"}`, ch.Id),
+		} {
+			assert.Contains(t, putUpdateChannel(t, 2, common.RoleAdminUser, body).Body.String(), "Channel key cannot be changed after channel creation", "body=%s", body)
+		}
+		assert.Contains(t, putUpdateChannel(t, 2, common.RoleAdminUser, fmt.Sprintf(`{"id":%d,"key":"sk-edit"}`, ch.Id)).Body.String(), `"success":true`)
+		storedKey, err := model.GetChannelById(ch.Id, true)
+		require.NoError(t, err)
+		assert.Equal(t, "sk-edit", storedKey.Key)
+
 		// Resubmitting unchanged proxy + updating model_mapping succeeds for non-root.
 		keepProxy := fmt.Sprintf(`{"id":%d,"type":1,"name":"edit-locked-2","models":"gpt-4o","priority":5,"weight":10,"model_mapping":"{\"gpt-4o\":\"gpt-4o-mini\"}","setting":"{\"proxy\":\"socks5://1.1.1.1:1080\"}"}`, ch.Id)
 		assert.Contains(t, putUpdateChannel(t, 2, common.RoleAdminUser, keepProxy).Body.String(), `"success":true`)
@@ -997,9 +1010,12 @@ func TestChannelCreatePolicyAndNonRootRestrictions(t *testing.T) {
 			assert.Contains(t, putUpdateChannel(t, 2, common.RoleAdminUser, body).Body.String(), `"success":false`, "body=%s", body)
 		}
 
-		// Root can still change proxy and priority.
-		rootEdit := fmt.Sprintf(`{"id":%d,"priority":99,"setting":"{\"proxy\":\"socks5://8.8.8.8:1080\"}"}`, ch.Id)
+		// Root can still change proxy, priority, and key.
+		rootEdit := fmt.Sprintf(`{"id":%d,"priority":99,"key":"sk-root-rotated","setting":"{\"proxy\":\"socks5://8.8.8.8:1080\"}"}`, ch.Id)
 		assert.Contains(t, putUpdateChannel(t, 1, common.RoleRootUser, rootEdit).Body.String(), `"success":true`)
+		storedKey, err = model.GetChannelById(ch.Id, true)
+		require.NoError(t, err)
+		assert.Equal(t, "sk-root-rotated", storedKey.Key)
 	})
 
 	t.Run("identity-only model_mapping is cleared on create and update without high severity", func(t *testing.T) {

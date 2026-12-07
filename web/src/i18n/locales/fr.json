@@ -1313,6 +1313,7 @@
     "Channel test mode": "Mode de test des canaux",
     "Channel type": "Type de canal",
     "Channel type {{type}} cannot be added to the non-root allowlist": "Le type de canal {{type}} ne peut pas être ajouté à la liste blanche non-root",
+    "Channel key cannot be changed after channel creation": "La clé du canal ne peut plus être modifiée après la création du canal",
     "Channel type cannot be changed after channel creation": "Le type de canal ne peut plus être modifié après la création du canal",
     "Channel type does not match the status endpoint": "Le type de canal ne correspond pas au point d’accès d’état",
     "Channel type is not allowed for non-root administrators": "Ce type de canal n’est pas autorisé pour les administrateurs non-root",

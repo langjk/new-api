@@ -1313,6 +1313,7 @@
     "Channel test mode": "チャネルテストモード",
     "Channel type": "チャネルタイプ",
     "Channel type {{type}} cannot be added to the non-root allowlist": "チャネルタイプ {{type}} は非ルート管理者の許可リストに追加できません",
+    "Channel key cannot be changed after channel creation": "チャネル作成後はキーを変更できません",
     "Channel type cannot be changed after channel creation": "チャネル作成後はチャネルタイプを変更できません",
     "Channel type does not match the status endpoint": "チャネルの種類が状態エンドポイントと一致しません",
     "Channel type is not allowed for non-root administrators": "このチャネルタイプは非ルート管理者には許可されていません",

@@ -1313,6 +1313,7 @@
     "Channel test mode": "Режим проверки каналов",
     "Channel type": "Тип канала",
     "Channel type {{type}} cannot be added to the non-root allowlist": "Тип канала {{type}} нельзя добавить в белый список не-root администраторов",
+    "Channel key cannot be changed after channel creation": "Ключ канала нельзя изменить после создания канала",
     "Channel type cannot be changed after channel creation": "Тип канала нельзя изменить после создания канала",
     "Channel type does not match the status endpoint": "Тип канала не соответствует эндпоинту состояния",
     "Channel type is not allowed for non-root administrators": "Этот тип канала запрещён для администраторов без прав root",
