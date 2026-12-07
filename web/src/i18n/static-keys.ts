@@ -1008,6 +1008,7 @@ export const STATIC_I18N_KEYS = [
   'Query usage logs',
   'Query personal usage logs',
   'Query usage statistics',
+  'Query sync logs',
   'Export usage logs',
   'Query audit logs',
   'Query personal audit logs',
@@ -1065,4 +1066,6 @@ export const STATIC_I18N_KEYS = [
   'Permission denied',
   'Invalid payment webhook',
   'Security check failed',
+  // Fixed fetch failure sentence in channel owners' sync log rows.
+  'Failed to fetch downstream channel stats',
 ] as const

@@ -271,6 +271,9 @@ type DispatchChannelSyncLogFilter struct {
 	OnlyDelta       bool
 	StartTime       int64
 	EndTime         int64
+	// OwnerId > 0 limits rows to channels created by that user, and limits
+	// Keyword to the columns a channel owner is shown.
+	OwnerId int
 }
 
 // DispatchChannelSyncLogSummary holds aggregate stats for the current filtered query.
@@ -2241,10 +2244,18 @@ func applyDispatchChannelSyncLogFilter(tx *gorm.DB, filter DispatchChannelSyncLo
 	if filter.RemoteChannelId > 0 {
 		tx = tx.Where("remote_channel_id = ?", filter.RemoteChannelId)
 	}
+	if filter.OwnerId > 0 {
+		tx = tx.Where("channel_id IN (?)", DB.Model(&Channel{}).Select("id").Where("creator_id = ?", filter.OwnerId))
+	}
 	if filter.Keyword != "" {
 		like := "%" + filter.Keyword + "%"
-		tx = tx.Where("channel_name LIKE ? OR remote_channel_name LIKE ? OR downstream_group LIKE ? OR ban_reason LIKE ? OR error_message LIKE ?",
-			like, like, like, like, like)
+		if filter.OwnerId > 0 {
+			// Matching hidden columns would let an owner probe their content.
+			tx = tx.Where("channel_name LIKE ? OR downstream_group LIKE ?", like, like)
+		} else {
+			tx = tx.Where("channel_name LIKE ? OR remote_channel_name LIKE ? OR downstream_group LIKE ? OR ban_reason LIKE ? OR error_message LIKE ?",
+				like, like, like, like, like)
+		}
 	}
 	if filter.OnlyDelta {
 		tx = tx.Where("delta_quota <> 0")
@@ -2295,6 +2306,20 @@ func GetDispatchChannelSyncLogs(filter DispatchChannelSyncLogFilter, startIdx in
 		return nil, 0, summary, err
 	}
 	return rows, total, summary, nil
+}
+
+// DispatchChannelSyncLogDownstreams lists the downstream names that appear in
+// the sync logs of one owner's channels.
+func DispatchChannelSyncLogDownstreams(ownerId int) ([]string, error) {
+	names := make([]string, 0)
+	if DB == nil || ownerId <= 0 {
+		return names, nil
+	}
+	err := applyDispatchChannelSyncLogFilter(silentDB().Model(&DispatchChannelSyncLog{}), DispatchChannelSyncLogFilter{OwnerId: ownerId}).
+		Distinct("downstream").
+		Order("downstream").
+		Pluck("downstream", &names).Error
+	return names, err
 }
 
 // PruneDispatchChannelSyncLogs removes expired or excess per-channel sync log rows.

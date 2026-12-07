@@ -30,6 +30,8 @@ import {
   triggerDispatcherAction,
 } from '@/features/system-settings/operations/dispatcher-api'
 import { DispatcherSyncLogsCard } from '@/features/system-settings/operations/dispatcher-sync-logs-card'
+import { ROLE } from '@/lib/roles'
+import { useAuthStore } from '@/stores/auth-store'
 
 import { ChannelSyncLogsViewer } from './components/channel-sync-logs-viewer'
 
@@ -39,6 +41,9 @@ export function SyncLogs() {
   const { t } = useTranslation()
   const queryClient = useQueryClient()
   const [tab, setTab] = useState<SyncLogsTab>('channels')
+  const isRoot = useAuthStore(
+    (s) => (s.auth.user?.role ?? 0) >= ROLE.SUPER_ADMIN
+  )
 
   const syncNowMutation = useMutation({
     mutationFn: () => triggerDispatcherAction('usage_sync'),
@@ -54,6 +59,19 @@ export function SyncLogs() {
       })
     },
   })
+
+  // Other admins get only the trimmed log of their own channels: sync runs
+  // and manual syncs act on every channel and stay with Root.
+  if (!isRoot) {
+    return (
+      <SectionPageLayout fixedContent>
+        <SectionPageLayout.Title>{t('Sync Logs')}</SectionPageLayout.Title>
+        <SectionPageLayout.Content>
+          <ChannelSyncLogsViewer scope='own' />
+        </SectionPageLayout.Content>
+      </SectionPageLayout>
+    )
+  }
 
   return (
     <SectionPageLayout fixedContent={tab === 'channels'}>

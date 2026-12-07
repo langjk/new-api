@@ -1554,13 +1554,14 @@ func TestGetDispatcherSyncLogsRootOnlyAndFiltering(t *testing.T) {
 		},
 	}))
 
-	for _, role := range []int{common.RoleCommonUser, common.RoleAdminUser} {
+	for _, caller := range []struct{ id, role int }{{id: 2, role: common.RoleCommonUser}, {id: 0, role: common.RoleAdminUser}} {
 		rec := httptest.NewRecorder()
 		ctx, _ := gin.CreateTestContext(rec)
-		ctx.Set("role", role)
+		ctx.Set("id", caller.id)
+		ctx.Set("role", caller.role)
 		ctx.Request = httptest.NewRequest(http.MethodGet, "/api/dispatcher/channel-sync-logs", nil)
 		GetDispatcherChannelSyncLogs(ctx)
-		assert.Equal(t, http.StatusForbidden, rec.Code, "channel-sync-logs role=%d", role)
+		assert.Equal(t, http.StatusForbidden, rec.Code, "channel-sync-logs id=%d role=%d", caller.id, caller.role)
 	}
 
 	badChRec := httptest.NewRecorder()
@@ -1600,6 +1601,102 @@ func TestGetDispatcherSyncLogsRootOnlyAndFiltering(t *testing.T) {
 	assert.Equal(t, int64(4000), chResp.Data.Summary.TotalDeltaQuota)
 	require.Len(t, chResp.Data.Items, 1)
 	assert.Equal(t, "mang-alice-01", chResp.Data.Items[0].RemoteChannelName)
+}
+
+func TestChannelSyncLogsOwnerScopeAndRedaction(t *testing.T) {
+	setupChannelCreateTest(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.DispatchChannelSyncLog{}))
+	gin.SetMode(gin.TestMode)
+
+	own := model.Channel{Name: "own-azure", Key: "own-key", CreatorId: 2}
+	foreign := model.Channel{Name: "foreign-azure", Key: "foreign-key", CreatorId: 3}
+	require.NoError(t, model.DB.Create(&own).Error)
+	require.NoError(t, model.DB.Create(&foreign).Error)
+	prevQ, nextQ := int64(1000), int64(5000)
+	banTime := int64(1700000250)
+	remoteSt := 3
+	require.NoError(t, model.CreateDispatchChannelSyncLogsBatch([]model.DispatchChannelSyncLog{
+		{
+			SyncLogId: 41, SyncType: model.DispatchSyncTypeUsage, SyncedAt: 1700000300,
+			ChannelId: own.Id, ChannelName: "own-azure", Downstream: "ds-own", DownstreamGroup: "azure-gpt",
+			RemoteChannelId: 88, RemoteChannelName: "mang-hidden-name", Status: model.DispatchSyncStatusSuccess,
+			Event: model.DispatchChannelEventMarkedDead, PrevUsedQuota: &prevQ, UsedQuota: &nextQ, DeltaQuota: 4000,
+			RemoteStatus: &remoteSt, BanReason: "hidden-ban-reason", BanTime: &banTime,
+			Details: model.LongText(`{"remote_channel":{"name":"hidden-details"}}`),
+		},
+		{
+			SyncLogId: 42, SyncType: model.DispatchSyncTypeUsage, SyncedAt: 1700000400,
+			ChannelId: own.Id, ChannelName: "own-azure", Downstream: "ds-own", DownstreamGroup: "azure-gpt",
+			RemoteChannelId: 89, Status: model.DispatchSyncStatusFailed, Event: model.DispatchChannelEventFetchFailed,
+			ErrorMessage: "hidden-fetch-error https://ds-own.internal",
+		},
+		{
+			SyncLogId: 43, SyncType: model.DispatchSyncTypeUsage, SyncedAt: 1700000500,
+			ChannelId: foreign.Id, ChannelName: "foreign-azure", Downstream: "ds-foreign", DownstreamGroup: "azure-gpt",
+			RemoteChannelId: 90, Status: model.DispatchSyncStatusSuccess, Event: model.DispatchChannelEventQuotaChanged,
+			DeltaQuota: 7000,
+		},
+	}))
+
+	type ownerPage struct {
+		Success bool `json:"success"`
+		Data    struct {
+			Total       int                                 `json:"total"`
+			Items       []map[string]any                    `json:"items"`
+			Summary     model.DispatchChannelSyncLogSummary `json:"summary"`
+			Downstreams []string                            `json:"downstreams"`
+		} `json:"data"`
+	}
+	request := func(query string) (string, ownerPage) {
+		rec := httptest.NewRecorder()
+		ctx, _ := gin.CreateTestContext(rec)
+		ctx.Set("id", 2)
+		ctx.Set("role", common.RoleAdminUser)
+		ctx.Request = httptest.NewRequest(http.MethodGet, "/api/channel/sync-logs"+query, nil)
+		GetDispatcherChannelSyncLogs(ctx)
+		require.Equal(t, http.StatusOK, rec.Code)
+		var page ownerPage
+		require.NoError(t, common.Unmarshal(rec.Body.Bytes(), &page))
+		require.True(t, page.Success, rec.Body.String())
+		return rec.Body.String(), page
+	}
+
+	body, page := request("")
+	assert.Equal(t, 2, page.Data.Total)
+	assert.Equal(t, int64(4000), page.Data.Summary.TotalDeltaQuota, "summary covers only the owner's channels")
+	assert.Equal(t, int64(1), page.Data.Summary.FailedCount)
+	assert.Equal(t, []string{"ds-own"}, page.Data.Downstreams)
+	require.Len(t, page.Data.Items, 2)
+	for _, item := range page.Data.Items {
+		assert.Equal(t, float64(own.Id), item["channel_id"])
+		for _, field := range []string{"sync_log_id", "remote_channel_name", "ban_reason", "details"} {
+			assert.NotContains(t, item, field)
+		}
+	}
+	failed, deadRow := page.Data.Items[0], page.Data.Items[1]
+	assert.Equal(t, "Failed to fetch downstream channel stats", failed["error_message"])
+	assert.Equal(t, "", deadRow["error_message"])
+	assert.Equal(t, float64(88), deadRow["remote_channel_id"])
+	assert.Equal(t, float64(banTime), deadRow["ban_time"])
+	assert.Equal(t, float64(remoteSt), deadRow["remote_status"])
+	for _, hidden := range []string{"mang-hidden-name", "hidden-ban-reason", "hidden-details", "hidden-fetch-error", "foreign-azure", "ds-foreign"} {
+		assert.NotContains(t, body, hidden)
+	}
+
+	for _, tc := range []struct {
+		query string
+		total int
+	}{
+		{query: "?keyword=hidden", total: 0},
+		{query: "?keyword=mang-hidden", total: 0},
+		{query: "?keyword=own-azure", total: 2},
+		{query: "?keyword=azure-gpt", total: 2},
+		{query: fmt.Sprintf("?channel_id=%d", foreign.Id), total: 0},
+		{query: "?downstream=ds-foreign", total: 0},
+	} {
+		_, filtered := request(tc.query)
+		assert.Equal(t, tc.total, filtered.Data.Total, tc.query)
+	}
 }
 
 func TestGetDispatcherPushLogsRootOnlyAndFiltering(t *testing.T) {

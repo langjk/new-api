@@ -115,7 +115,7 @@ export function useSidebarData(badges: SidebarBadges = {}): SidebarData {
             title: t('Sync Logs'),
             url: '/usage-logs/sync',
             icon: RefreshCw,
-            requiredRole: ROLE.SUPER_ADMIN,
+            requiredRole: ROLE.ADMIN,
           },
           {
             title: t('Push Logs'),

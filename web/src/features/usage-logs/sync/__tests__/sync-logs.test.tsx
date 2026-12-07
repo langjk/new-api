@@ -22,17 +22,21 @@ import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import type {
+  ChannelSyncLogScope,
   DispatcherChannelSyncLogPage,
   DispatcherSyncLogPage,
 } from '@/features/system-settings/operations/dispatcher-api'
+import { useAuthStore } from '@/stores/auth-store'
 
+import { SyncLogs } from '..'
 import { ChannelSyncLogsViewer } from '../components/channel-sync-logs-viewer'
 
-const { get } = vi.hoisted(() => ({
+const { get, post } = vi.hoisted(() => ({
   get: vi.fn(),
+  post: vi.fn(),
 }))
 
-vi.mock('@/lib/api', () => ({ api: { get } }))
+vi.mock('@/lib/api', () => ({ api: { get, post } }))
 vi.mock('@/lib/format', () => ({
   formatNumber: (v: number) => String(v),
   formatLogQuota: (v: number) => `$${(v / 500000).toFixed(2)}`,
@@ -91,15 +95,46 @@ const sampleRunPage: DispatcherSyncLogPage = {
   items: [],
 }
 
-function renderViewer() {
+function renderViewer(scope?: ChannelSyncLogScope) {
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   })
   return render(
     <QueryClientProvider client={queryClient}>
-      <ChannelSyncLogsViewer />
+      <ChannelSyncLogsViewer scope={scope} />
     </QueryClientProvider>
   )
+}
+
+// What /api/channel/sync-logs returns to a non-root channel owner.
+const ownerChannelPage: DispatcherChannelSyncLogPage = {
+  page: 1,
+  page_size: 20,
+  total: 1,
+  downstreams: ['noahgrape'],
+  summary: { total_delta_quota: 0, failed_count: 1, dead_count: 0 },
+  items: [
+    {
+      id: 902,
+      sync_type: 'usage_sync',
+      trigger_source: 'scheduled',
+      synced_at: 1700000600,
+      channel_id: 42,
+      channel_name: 'prod-openai-01',
+      downstream: 'noahgrape',
+      downstream_group: 'gpt4',
+      remote_channel_id: 306,
+      source_table: 'dispatch',
+      status: 'failed',
+      event: 'fetch_failed',
+      prev_used_quota: 1000000,
+      used_quota: null,
+      delta_quota: 0,
+      remote_status: null,
+      ban_time: null,
+      error_message: 'Failed to fetch downstream channel stats',
+    },
+  ],
 }
 
 describe('ChannelSyncLogsViewer', () => {
@@ -322,5 +357,133 @@ describe('ChannelSyncLogsViewer', () => {
     expect(parsed.details?.security_gateway_summary?.item?.last_error).toBe(
       'gw_timeout'
     )
+  })
+})
+
+describe('ChannelSyncLogsViewer owner scope', () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+    get.mockResolvedValue({
+      data: { success: true, message: '', data: ownerChannelPage },
+    })
+  })
+
+  afterEach(() => {
+    cleanup()
+  })
+
+  it('queries the owner endpoint when scope is own', async () => {
+    renderViewer('own')
+
+    expect(await screen.findByText('prod-openai-01')).toBeTruthy()
+    expect(get).toHaveBeenCalledWith(
+      '/api/channel/sync-logs',
+      expect.objectContaining({
+        params: expect.objectContaining({ p: 1, page_size: 20 }),
+      })
+    )
+    expect(get).not.toHaveBeenCalledWith(
+      '/api/dispatcher/channel-sync-logs',
+      expect.anything()
+    )
+  })
+
+  it('limits keyword search to channel and group when scope is own', async () => {
+    renderViewer('own')
+
+    expect(await screen.findByText('prod-openai-01')).toBeTruthy()
+    expect(screen.getByLabelText('Search channel or group')).toBeTruthy()
+    expect(screen.queryByLabelText('Search channel, group, or reason')).toBe(
+      null
+    )
+  })
+
+  it('opens owner details without sync batch, raw JSON, or copy action', async () => {
+    const user = userEvent.setup()
+    renderViewer('own')
+
+    expect(await screen.findByText('prod-openai-01')).toBeTruthy()
+    await user.click(screen.getByRole('button', { name: 'View' }))
+
+    expect(
+      await screen.findByText('Downstream channel sync details')
+    ).toBeTruthy()
+    expect(screen.queryByText(/Sync batch ID/)).toBe(null)
+    expect(document.querySelector('pre')).toBe(null)
+    expect(screen.queryByRole('button', { name: 'Copy JSON' })).toBe(null)
+    expect(
+      screen.getAllByText('Failed to fetch downstream channel stats').length
+    ).toBeGreaterThan(0)
+  })
+})
+
+describe('SyncLogs page role gating', () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+    get.mockImplementation((url: string) => {
+      if (url === '/api/dispatcher/sync-logs') {
+        return Promise.resolve({
+          data: { success: true, message: '', data: sampleRunPage },
+        })
+      }
+      if (url === '/api/channel/sync-logs') {
+        return Promise.resolve({
+          data: { success: true, message: '', data: ownerChannelPage },
+        })
+      }
+      return Promise.resolve({
+        data: { success: true, message: '', data: sampleChannelPage },
+      })
+    })
+  })
+
+  afterEach(() => {
+    cleanup()
+    useAuthStore.getState().auth.setUser(null)
+  })
+
+  function renderPage() {
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    })
+    return render(
+      <QueryClientProvider client={queryClient}>
+        <SyncLogs />
+      </QueryClientProvider>
+    )
+  }
+
+  it('shows an admin only their own channel log without sync runs or manual sync', async () => {
+    useAuthStore.getState().auth.setUser({
+      id: 2,
+      username: 'supplier',
+      role: 10,
+    })
+    renderPage()
+
+    expect(await screen.findByText('prod-openai-01')).toBeTruthy()
+    expect(get).toHaveBeenCalledWith(
+      '/api/channel/sync-logs',
+      expect.anything()
+    )
+    expect(screen.queryByRole('button', { name: 'Sync usage now' })).toBe(null)
+    expect(screen.queryByRole('tab', { name: 'Sync runs' })).toBe(null)
+  })
+
+  it('keeps manual sync and sync runs for root', async () => {
+    useAuthStore.getState().auth.setUser({
+      id: 1,
+      username: 'root',
+      role: 100,
+    })
+    renderPage()
+
+    expect(await screen.findByText('mang-alice-305')).toBeTruthy()
+    expect(get).toHaveBeenCalledWith(
+      '/api/dispatcher/channel-sync-logs',
+      expect.anything()
+    )
+    expect(screen.getByRole('button', { name: 'Sync usage now' })).toBeTruthy()
+    expect(screen.getByRole('tab', { name: 'Sync runs' })).toBeTruthy()
   })
 })

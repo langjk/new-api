@@ -22,6 +22,7 @@ const ACCESS_TOKEN_ROUTE_LABELS: Record<string, string> = {
   // Channels
   'GET /api/channel/': 'Query channel list',
   'GET /api/channel/search': 'Search channels',
+  'GET /api/channel/sync-logs': 'Query sync logs',
   'GET /api/channel/:id': 'View channel details',
   'POST /api/channel/': 'Create channel',
   'PUT /api/channel/': 'Update channel',

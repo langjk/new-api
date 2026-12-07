@@ -35,6 +35,7 @@ import { Switch } from '@/components/ui/switch'
 import {
   DISPATCHER_CHANNEL_SYNC_LOGS_QUERY_KEY,
   getDispatcherChannelSyncLogs,
+  type ChannelSyncLogScope,
   type DispatcherChannelSyncLog,
 } from '@/features/system-settings/operations/dispatcher-api'
 import { toIntlLocale } from '@/i18n/languages'
@@ -153,9 +154,16 @@ function formatDeltaQuota(delta: number): string {
   return formatLogQuota(0)
 }
 
-export function ChannelSyncLogsViewer() {
+type ChannelSyncLogsViewerProps = {
+  /** Defaults to 'all' (Root). 'own' shows the trimmed view of the caller's channels. */
+  scope?: ChannelSyncLogScope
+}
+
+export function ChannelSyncLogsViewer(props: ChannelSyncLogsViewerProps) {
   const { t, i18n } = useTranslation()
   const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
+  const scope = props.scope ?? 'all'
+  const ownScope = scope === 'own'
 
   const [draft, setDraft] = useState<FilterDraft>(INITIAL_DRAFT)
   const [applied, setApplied] = useState<FilterDraft>(INITIAL_DRAFT)
@@ -180,8 +188,8 @@ export function ChannelSyncLogsViewer() {
   )
 
   const query = useQuery({
-    queryKey: [...DISPATCHER_CHANNEL_SYNC_LOGS_QUERY_KEY, queryParams],
-    queryFn: () => getDispatcherChannelSyncLogs(queryParams),
+    queryKey: [...DISPATCHER_CHANNEL_SYNC_LOGS_QUERY_KEY, scope, queryParams],
+    queryFn: () => getDispatcherChannelSyncLogs(queryParams, scope),
     refetchOnWindowFocus: false,
     retry: false,
   })
@@ -261,12 +269,14 @@ export function ChannelSyncLogsViewer() {
               <div className='font-mono text-xs font-medium'>
                 #{formatNumber(item.remote_channel_id, locale)}
               </div>
-              <div
-                className='text-muted-foreground max-w-[190px] truncate text-xs'
-                title={item.remote_channel_name}
-              >
-                {item.remote_channel_name || '-'}
-              </div>
+              {!ownScope && (
+                <div
+                  className='text-muted-foreground max-w-[190px] truncate text-xs'
+                  title={item.remote_channel_name}
+                >
+                  {item.remote_channel_name || '-'}
+                </div>
+              )}
             </div>
           )
         },
@@ -364,10 +374,12 @@ export function ChannelSyncLogsViewer() {
         size: 240,
         cell: ({ row }) => {
           const item = row.original
-          const msg = item.error_message || item.ban_reason
-          if (!msg) {
+          const rawMsg = item.error_message || item.ban_reason
+          if (!rawMsg) {
             return <span className='text-muted-foreground text-xs'>-</span>
           }
+          // Owner rows carry a fixed English sentence that is an i18n key.
+          const msg = ownScope ? t(rawMsg) : rawMsg
           return (
             <p
               className={
@@ -398,7 +410,7 @@ export function ChannelSyncLogsViewer() {
         ),
       },
     ],
-    [locale, t]
+    [locale, ownScope, t]
   )
 
   const { table } = useDataTable({
@@ -611,8 +623,16 @@ export function ChannelSyncLogsViewer() {
               />
 
               <Input
-                aria-label={t('Search channel, group, or reason')}
-                placeholder={t('Search channel, group, or reason')}
+                aria-label={
+                  ownScope
+                    ? t('Search channel or group')
+                    : t('Search channel, group, or reason')
+                }
+                placeholder={
+                  ownScope
+                    ? t('Search channel or group')
+                    : t('Search channel, group, or reason')
+                }
                 value={draft.keyword}
                 className='h-8 w-56'
                 onChange={(e) =>
@@ -702,7 +722,7 @@ export function ChannelSyncLogsViewer() {
         }
         footer={
           <div className='flex justify-end gap-2'>
-            {selected && (
+            {selected && !ownScope && (
               <CopyButton value={selectedJSON} variant='outline' size='sm'>
                 {t('Copy JSON')}
               </CopyButton>
@@ -770,18 +790,20 @@ export function ChannelSyncLogsViewer() {
                   {formatUnixTime(selected.ban_time, locale)}
                 </span>
               </div>
-              <div>
-                <span className='text-muted-foreground'>
-                  {t('Sync batch ID')}:{' '}
-                </span>
-                <span className='font-mono'>
-                  #{formatNumber(selected.sync_log_id, locale)}
-                </span>
-              </div>
+              {selected.sync_log_id !== undefined && (
+                <div>
+                  <span className='text-muted-foreground'>
+                    {t('Sync batch ID')}:{' '}
+                  </span>
+                  <span className='font-mono'>
+                    #{formatNumber(selected.sync_log_id, locale)}
+                  </span>
+                </div>
+              )}
             </div>
             {selected.error_message && (
               <div className='bg-destructive/10 text-destructive rounded-md p-2.5'>
-                {selected.error_message}
+                {ownScope ? t(selected.error_message) : selected.error_message}
               </div>
             )}
             {selected.ban_reason && (
@@ -789,9 +811,11 @@ export function ChannelSyncLogsViewer() {
                 {selected.ban_reason}
               </div>
             )}
-            <pre className='bg-muted max-h-96 overflow-auto rounded-md p-3 font-mono text-xs'>
-              {selectedJSON}
-            </pre>
+            {!ownScope && (
+              <pre className='bg-muted max-h-96 overflow-auto rounded-md p-3 font-mono text-xs'>
+                {selectedJSON}
+              </pre>
+            )}
           </div>
         )}
       </Dialog>

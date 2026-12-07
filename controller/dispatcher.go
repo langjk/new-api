@@ -154,8 +154,38 @@ func GetDispatcherSyncLogs(c *gin.Context) {
 	common.ApiSuccess(c, pageInfo)
 }
 
+// channelOwnerSyncLog is the per-channel sync log row shown to a non-root
+// channel owner. Like redactChannelDispatchInfo it carries only structured
+// fields: downstream channel names, free-form downstream text (ban reasons and
+// fetch errors), sync details and the root-only sync run id are left out, so a
+// field added to the stored log stays root-only until it is listed here.
+type channelOwnerSyncLog struct {
+	Id              int    `json:"id"`
+	SyncType        string `json:"sync_type"`
+	TriggerSource   string `json:"trigger_source"`
+	SyncedAt        int64  `json:"synced_at"`
+	ChannelId       int    `json:"channel_id"`
+	ChannelName     string `json:"channel_name"`
+	Downstream      string `json:"downstream"`
+	DownstreamGroup string `json:"downstream_group"`
+	RemoteChannelId int    `json:"remote_channel_id"`
+	SourceTable     string `json:"source_table"`
+	Status          string `json:"status"`
+	Event           string `json:"event"`
+	PrevUsedQuota   *int64 `json:"prev_used_quota"`
+	UsedQuota       *int64 `json:"used_quota"`
+	DeltaQuota      int64  `json:"delta_quota"`
+	RemoteStatus    *int   `json:"remote_status"`
+	BanTime         *int64 `json:"ban_time"`
+	ErrorMessage    string `json:"error_message"`
+}
+
+// GetDispatcherChannelSyncLogs lists per-channel sync logs. Root sees every
+// row in full; other admins see only rows of channels they created, as
+// channelOwnerSyncLog.
 func GetDispatcherChannelSyncLogs(c *gin.Context) {
-	if c.GetInt("role") < common.RoleRootUser {
+	isRoot := c.GetInt("role") >= common.RoleRootUser
+	if !isRoot && (c.GetInt("role") < common.RoleAdminUser || c.GetInt("id") <= 0) {
 		common.ApiErrorStatus(c, http.StatusForbidden, common.NewMessage("Unauthorized, insufficient privileges"))
 		return
 	}
@@ -246,12 +276,61 @@ func GetDispatcherChannelSyncLogs(c *gin.Context) {
 		return
 	}
 
+	if !isRoot {
+		filter.OwnerId = c.GetInt("id")
+	}
+
 	pageInfo := common.GetPageQuery(c)
 	pageSize := min(pageInfo.GetPageSize(), 100)
 	pageInfo.PageSize = pageSize
 	items, total, summary, err := model.GetDispatchChannelSyncLogs(filter, pageInfo.GetStartIdx(), pageSize)
 	if err != nil {
 		common.ApiErrorStatus(c, http.StatusInternalServerError, common.NewMessage("Failed to load sync logs"))
+		return
+	}
+
+	if !isRoot {
+		// Configured downstreams the owner has no logs on stay hidden.
+		downstreams, err := model.DispatchChannelSyncLogDownstreams(filter.OwnerId)
+		if err != nil {
+			common.ApiErrorStatus(c, http.StatusInternalServerError, common.NewMessage("Failed to load sync logs"))
+			return
+		}
+		ownerItems := make([]channelOwnerSyncLog, 0, len(items))
+		for _, item := range items {
+			errorMessage := ""
+			if item.Status == model.DispatchSyncStatusFailed {
+				errorMessage = "Failed to fetch downstream channel stats"
+			}
+			ownerItems = append(ownerItems, channelOwnerSyncLog{
+				Id:              item.Id,
+				SyncType:        item.SyncType,
+				TriggerSource:   item.TriggerSource,
+				SyncedAt:        item.SyncedAt,
+				ChannelId:       item.ChannelId,
+				ChannelName:     item.ChannelName,
+				Downstream:      item.Downstream,
+				DownstreamGroup: item.DownstreamGroup,
+				RemoteChannelId: item.RemoteChannelId,
+				SourceTable:     item.SourceTable,
+				Status:          item.Status,
+				Event:           item.Event,
+				PrevUsedQuota:   item.PrevUsedQuota,
+				UsedQuota:       item.UsedQuota,
+				DeltaQuota:      item.DeltaQuota,
+				RemoteStatus:    item.RemoteStatus,
+				BanTime:         item.BanTime,
+				ErrorMessage:    errorMessage,
+			})
+		}
+		common.ApiSuccess(c, gin.H{
+			"page":        pageInfo.Page,
+			"page_size":   pageSize,
+			"total":       total,
+			"items":       ownerItems,
+			"summary":     summary,
+			"downstreams": downstreams,
+		})
 		return
 	}
 

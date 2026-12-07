@@ -161,9 +161,14 @@ export type DispatcherChannelSyncEvent =
   | 'post_ban_monitor'
   | 'fetch_failed'
 
+/**
+ * Rows from the 'own' scope (non-root channel owners) omit sync_log_id,
+ * remote_channel_name, ban_reason and details, and carry a fixed English
+ * error_message that is an i18n key.
+ */
 export type DispatcherChannelSyncLog = {
   id: number
-  sync_log_id: number
+  sync_log_id?: number
   sync_type: DispatcherSyncType | string
   trigger_source: DispatcherSyncTriggerSource | string
   synced_at: number
@@ -172,7 +177,7 @@ export type DispatcherChannelSyncLog = {
   downstream: string
   downstream_group: string
   remote_channel_id: number
-  remote_channel_name: string
+  remote_channel_name?: string
   source_table: string
   status: 'success' | 'failed' | string
   event: DispatcherChannelSyncEvent | string
@@ -180,7 +185,7 @@ export type DispatcherChannelSyncLog = {
   used_quota: number | null
   delta_quota: number
   remote_status: number | null
-  ban_reason: string
+  ban_reason?: string
   ban_time: number | null
   error_message: string
   details?: string
@@ -397,8 +402,12 @@ export async function getDispatcherPushLogs(
   }
 }
 
+/** 'all' is the Root view; 'own' is the trimmed view of the caller's channels. */
+export type ChannelSyncLogScope = 'all' | 'own'
+
 export async function getDispatcherChannelSyncLogs(
-  params: DispatcherChannelSyncLogsParams = {}
+  params: DispatcherChannelSyncLogsParams = {},
+  scope: ChannelSyncLogScope = 'all'
 ): Promise<DispatcherChannelSyncLogPage> {
   const query: Record<string, string | number | boolean> = {
     p: params.page ?? 1,
@@ -418,7 +427,9 @@ export async function getDispatcherChannelSyncLogs(
   if (params.endTimestamp) query.end_timestamp = params.endTimestamp
 
   const response = await api.get<ServerResponse<DispatcherChannelSyncLogPage>>(
-    '/api/dispatcher/channel-sync-logs',
+    scope === 'own'
+      ? '/api/channel/sync-logs'
+      : '/api/dispatcher/channel-sync-logs',
     { params: query }
   )
   const data = requireServerSuccess(response.data).data

@@ -99,7 +99,7 @@ None of this exists upstream (`git log origin/main..HEAD` shows the fork's histo
   - Per-channel delivery status is stored as JSON text in `channels.dispatch_info`. Repush and bind-existing requests: `model/dispatch_request.go`, `controller/channel_dispatch.go`.
   - Usage sync per downstream `statistics_mode` (`data` | `log_stat` | `none`).
   - Dead-channel finalization: after 7 days without usage change, or when the remote channel returns 404 or is deleted. Supplier downstreams such as `man` also get a 24h fallback settlement. Channels in `UsageDeadGroup` are never routed.
-  - Also: group-ratio sync, dashboard sync, Azure tier probing, and persisted sync logs (Root-only page).
+  - Also: group-ratio sync, dashboard sync, Azure tier probing, and persisted sync logs (Root sees everything; other admins get a trimmed view of their own channels' sync logs at `/api/channel/sync-logs`).
 - **Azure**:
   - Per-model tier, region and PTU are stored in `channels.azure_meta`.
   - Tier table: `model/azure_tiers.go`, `controller/azure_tiers.go`. Region and tier filters: `controller/channel_azure_filter.go`.
