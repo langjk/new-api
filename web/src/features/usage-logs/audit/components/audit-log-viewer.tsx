@@ -60,16 +60,19 @@ export function AuditLogViewer(props: {
   const defaultTimeRange: AuditTimeRange = props.accessOnly
     ? {}
     : todayAuditRange()
+  const defaultSeverity = props.accessOnly ? undefined : 'critical,high'
   const [filters, setFilters] = useState<AuditFilters>(() => ({
     p: 1,
     page_size: 20,
     ...defaultTimeRange,
+    ...(defaultSeverity ? { severity: defaultSeverity } : {}),
   }))
   const defaultCategoryMode = props.accessOnly ? 'access_token' : 'core'
   const [categoryMode, setCategoryMode] = useState<string>(defaultCategoryMode)
   const defaultTokenScope = props.defaultTokenScope ?? 'all'
   const [tokenScope, setTokenScope] = useState<string>(defaultTokenScope)
   const params: AuditFilters = { ...filters }
+  if (params.severity === undefined) delete params.severity
   if (props.accessOnly) {
     params.category = 'access_token'
   } else if (categoryMode === 'core') {
@@ -169,6 +172,7 @@ export function AuditLogViewer(props: {
               table={table}
               filters={filters}
               defaultTimeRange={defaultTimeRange}
+              defaultSeverity={defaultSeverity}
               onChange={update}
               scope={props.scope}
               accessOnly={props.accessOnly}
@@ -196,6 +200,7 @@ export function AuditLogViewer(props: {
                   p: 1,
                   page_size: filters.page_size,
                   ...defaultTimeRange,
+                  ...(defaultSeverity ? { severity: defaultSeverity } : {}),
                 })
               }}
             />

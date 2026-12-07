@@ -163,13 +163,46 @@ describe('ChannelSyncLogsViewer', () => {
     cleanup()
   })
 
-  it('renders detailed downstream channel sync rows, filters, and opens detail dialog', async () => {
+  it('renders detailed downstream channel sync rows, defaults to today and usage-changed only, opens status guide and detail dialog, and applies filters', async () => {
     const user = userEvent.setup()
     renderViewer()
 
     expect(await screen.findByText('mang-alice-305')).toBeTruthy()
     expect(screen.getByText('prod-openai-01')).toBeTruthy()
     expect(screen.getByText('insufficient_quota')).toBeTruthy()
+
+    // Defaults: today range + only_delta=true
+    const initialParams = get.mock.calls[0]?.[1]?.params as Record<
+      string,
+      unknown
+    >
+    expect(initialParams.only_delta).toBe(true)
+    expect(initialParams.start_timestamp).toEqual(expect.any(Number))
+    expect(initialParams.end_timestamp).toEqual(expect.any(Number))
+    expect(screen.getByRole('button', { name: 'Reset' })).toBeDisabled()
+
+    // Open status guide popover
+    await user.click(screen.getByRole('button', { name: 'Status guide' }))
+    expect(
+      await screen.findByText(
+        'Downstream channel usage changed during this sync.'
+      )
+    ).toBeTruthy()
+    expect(
+      screen.getByText('Channel is active on the downstream site.')
+    ).toBeTruthy()
+    await user.keyboard('{Escape}')
+
+    // Toggle Usage changed only off
+    await user.click(screen.getByRole('switch', { name: 'Usage changed only' }))
+    await waitFor(() => {
+      const lastParams = get.mock.calls.at(-1)?.[1]?.params as Record<
+        string,
+        unknown
+      >
+      expect(lastParams.only_delta).toBeUndefined()
+    })
+    expect(screen.getByRole('button', { name: 'Reset' })).toBeEnabled()
 
     await user.click(
       within(screen.getByRole('table')).getByRole('button', { name: 'View' })
@@ -235,18 +268,31 @@ describe('ChannelSyncLogsViewer', () => {
       )
     })
 
-    await user.click(screen.getByRole('button', { name: 'Date Range' }))
+    await user.click(
+      screen.getByRole('button', { name: /^\d{4}-\d{2}-\d{2} / })
+    )
     await user.click(screen.getByRole('button', { name: '7 Days' }))
     await waitFor(() => {
-      expect(get).toHaveBeenCalledWith(
-        '/api/dispatcher/channel-sync-logs',
-        expect.objectContaining({
-          params: expect.objectContaining({
-            start_timestamp: expect.any(Number),
-            end_timestamp: expect.any(Number),
-          }),
-        })
-      )
+      const lastParams = get.mock.calls.at(-1)?.[1]?.params as Record<
+        string,
+        unknown
+      >
+      expect(lastParams.start_timestamp).not.toBe(initialParams.start_timestamp)
+    })
+
+    await user.click(screen.getByRole('button', { name: 'Reset' }))
+    await waitFor(() => {
+      const lastParams = get.mock.calls.at(-1)?.[1]?.params as Record<
+        string,
+        unknown
+      >
+      expect(lastParams).toEqual({
+        p: 1,
+        page_size: 20,
+        only_delta: true,
+        start_timestamp: initialParams.start_timestamp,
+        end_timestamp: initialParams.end_timestamp,
+      })
     })
   })
 

@@ -1080,11 +1080,17 @@ it('defaults to Core audit excluding access token calls, displays severity tiers
 
   await waitFor(() =>
     expect(get).toHaveBeenCalledWith('/api/audit', {
-      params: expect.objectContaining({ exclude_category: 'access_token' }),
+      params: expect.objectContaining({
+        exclude_category: 'access_token',
+        severity: 'critical,high',
+      }),
     })
   )
   expect(screen.getByRole('combobox', { name: 'Category' })).toHaveValue(
     'Core audit'
+  )
+  expect(screen.getByRole('combobox', { name: 'Severity' })).toHaveValue(
+    'High & above'
   )
   const reset = screen.getByRole('button', { name: 'Reset' })
   expect(reset).toBeDisabled()
@@ -1097,7 +1103,9 @@ it('defaults to Core audit excluding access token calls, displays severity tiers
   expect(highRow).toHaveTextContent('High risk')
   expect(highRow).toHaveTextContent('Sensitive data exported')
   expect(highRow).toHaveClass('bg-amber-50/45')
-  const medRow = screen.getByRole('row', { name: /Created channel supplier-az/ })
+  const medRow = screen.getByRole('row', {
+    name: /Created channel supplier-az/,
+  })
   expect(medRow).toHaveTextContent('Medium risk')
   expect(medRow).toHaveTextContent('Supplier configured model mapping')
   const autoDisableRow = screen.getByRole('row', {
@@ -1121,15 +1129,14 @@ it('defaults to Core audit excluding access token calls, displays severity tiers
   )
 
   await user.click(screen.getByRole('combobox', { name: 'Severity' }))
-  await user.click(await screen.findByRole('option', { name: 'High & above' }))
-  await waitFor(() =>
-    expect(get).toHaveBeenLastCalledWith('/api/audit', {
-      params: expect.objectContaining({
-        exclude_category: 'access_token',
-        severity: 'critical,high',
-      }),
-    })
+  await user.click(
+    await screen.findByRole('option', { name: 'All severities' })
   )
+  await waitFor(() => {
+    const lastParams = get.mock.lastCall?.[1]?.params as Record<string, unknown>
+    expect(lastParams.exclude_category).toBe('access_token')
+    expect(lastParams).not.toHaveProperty('severity')
+  })
 
   await user.click(screen.getByRole('combobox', { name: 'Category' }))
   await user.click(
@@ -1139,7 +1146,7 @@ it('defaults to Core audit excluding access token calls, displays severity tiers
     const lastParams = get.mock.lastCall?.[1]?.params as Record<string, unknown>
     expect(lastParams).not.toHaveProperty('exclude_category')
     expect(lastParams).not.toHaveProperty('category')
-    expect(lastParams.severity).toBe('critical,high')
+    expect(lastParams).not.toHaveProperty('severity')
   })
 
   expect(reset).toBeEnabled()
@@ -1147,10 +1154,13 @@ it('defaults to Core audit excluding access token calls, displays severity tiers
   await waitFor(() => {
     const lastParams = get.mock.lastCall?.[1]?.params as Record<string, unknown>
     expect(lastParams.exclude_category).toBe('access_token')
-    expect(lastParams).not.toHaveProperty('severity')
+    expect(lastParams.severity).toBe('critical,high')
   })
   expect(screen.getByRole('combobox', { name: 'Category' })).toHaveValue(
     'Core audit'
+  )
+  expect(screen.getByRole('combobox', { name: 'Severity' })).toHaveValue(
+    'High & above'
   )
   expect(reset).toBeDisabled()
 })

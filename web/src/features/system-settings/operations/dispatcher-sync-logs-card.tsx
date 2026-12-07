@@ -35,7 +35,9 @@ import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { NativeSelect, NativeSelectOption } from '@/components/ui/native-select'
 import { CompactDateTimeRangePicker } from '@/features/usage-logs/components/compact-date-time-range-picker'
+import { SyncStatusGuidePopover } from '@/features/usage-logs/sync/components/sync-status-guide-popover'
 import { toIntlLocale } from '@/i18n/languages'
+import dayjs from '@/lib/dayjs'
 import { formatNumber } from '@/lib/format'
 
 import {
@@ -45,6 +47,14 @@ import {
 } from './dispatcher-api'
 
 const PAGE_SIZE = 10
+
+function getTodayTimeRange(): { startTimestamp: number; endTimestamp: number } {
+  const now = dayjs()
+  return {
+    startTimestamp: now.startOf('day').unix(),
+    endTimestamp: now.endOf('day').unix(),
+  }
+}
 
 function formatUnixTime(ts: number, locale: string | undefined): string {
   if (!ts || ts <= 0) return '-'
@@ -113,12 +123,17 @@ export function DispatcherSyncLogsCard() {
   const { t, i18n } = useTranslation()
   const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
 
+  const [defaultTimeRange, setDefaultTimeRange] = useState(getTodayTimeRange)
   const [page, setPage] = useState(1)
   const [syncType, setSyncType] = useState('')
   const [status, setStatus] = useState('')
   const [triggerSource, setTriggerSource] = useState('')
-  const [startTimestamp, setStartTimestamp] = useState<number | undefined>()
-  const [endTimestamp, setEndTimestamp] = useState<number | undefined>()
+  const [startTimestamp, setStartTimestamp] = useState<number | undefined>(
+    () => defaultTimeRange.startTimestamp
+  )
+  const [endTimestamp, setEndTimestamp] = useState<number | undefined>(
+    () => defaultTimeRange.endTimestamp
+  )
   const [selectedLog, setSelectedLog] = useState<DispatcherSyncLog | null>(null)
 
   const invalidRange =
@@ -130,15 +145,17 @@ export function DispatcherSyncLogsCard() {
     Boolean(syncType) ||
     Boolean(status) ||
     Boolean(triggerSource) ||
-    startTimestamp !== undefined ||
-    endTimestamp !== undefined
+    startTimestamp !== defaultTimeRange.startTimestamp ||
+    endTimestamp !== defaultTimeRange.endTimestamp
 
   const resetFilters = () => {
+    const nextDefaultTimeRange = getTodayTimeRange()
+    setDefaultTimeRange(nextDefaultTimeRange)
     setSyncType('')
     setStatus('')
     setTriggerSource('')
-    setStartTimestamp(undefined)
-    setEndTimestamp(undefined)
+    setStartTimestamp(nextDefaultTimeRange.startTimestamp)
+    setEndTimestamp(nextDefaultTimeRange.endTimestamp)
     setPage(1)
   }
 
@@ -445,6 +462,7 @@ export function DispatcherSyncLogsCard() {
           >
             {t('Reset')}
           </Button>
+          <SyncStatusGuidePopover mode='runs' />
           <Button
             type='button'
             variant='outline'

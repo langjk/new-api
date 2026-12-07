@@ -19,6 +19,7 @@ For commercial licensing, please contact support@quantumnous.com
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import {
   cleanup,
+  fireEvent,
   render,
   screen,
   waitFor,
@@ -130,13 +131,21 @@ describe('PushLogsViewer', () => {
     cleanup()
   })
 
-  it('renders push log entries, opens details dialog with parsed JSON, and applies filters', async () => {
+  it('renders push log entries, defaults to today, opens details dialog with parsed JSON, and applies filters', async () => {
     const user = userEvent.setup()
     renderViewer()
 
     expect(await screen.findByText('prod-openai-42')).toBeTruthy()
     expect(screen.getByText('mang-alice-501')).toBeTruthy()
     expect(screen.getByText('downstream rejected creation')).toBeTruthy()
+
+    const initialParams = get.mock.calls[0]?.[1]?.params as Record<
+      string,
+      unknown
+    >
+    expect(initialParams.start_timestamp).toEqual(expect.any(Number))
+    expect(initialParams.end_timestamp).toEqual(expect.any(Number))
+    expect(screen.getByRole('button', { name: 'Reset' })).toBeDisabled()
 
     const viewButtons = within(screen.getByRole('table')).getAllByRole(
       'button',
@@ -201,26 +210,31 @@ describe('PushLogsViewer', () => {
       )
     })
 
-    // Apply time range via preset and clear/reset
-    await user.click(screen.getByRole('button', { name: 'Date Range' }))
-    await user.click(screen.getByRole('button', { name: 'Today' }))
+    // Change time range via preset and reset back to today
+    await user.click(
+      screen.getByRole('button', { name: /^\d{4}-\d{2}-\d{2} / })
+    )
+    await user.click(screen.getByRole('button', { name: '7 Days' }))
     await waitFor(() => {
-      expect(get).toHaveBeenCalledWith(
-        '/api/dispatcher/push-logs',
-        expect.objectContaining({
-          params: expect.objectContaining({
-            start_timestamp: expect.any(Number),
-            end_timestamp: expect.any(Number),
-          }),
-        })
-      )
+      const lastParams = get.mock.calls.at(-1)?.[1]?.params as Record<
+        string,
+        unknown
+      >
+      expect(lastParams.start_timestamp).not.toBe(initialParams.start_timestamp)
     })
 
     await user.click(screen.getByRole('button', { name: 'Reset' }))
     await waitFor(() => {
       const lastCall = get.mock.calls.at(-1)
       expect(lastCall?.[0]).toBe('/api/dispatcher/push-logs')
-      expect(lastCall?.[1]).toEqual({ params: { p: 1, page_size: 20 } })
+      expect(lastCall?.[1]).toEqual({
+        params: {
+          p: 1,
+          page_size: 20,
+          start_timestamp: initialParams.start_timestamp,
+          end_timestamp: initialParams.end_timestamp,
+        },
+      })
     })
   })
 
@@ -231,9 +245,15 @@ describe('PushLogsViewer', () => {
     expect(await screen.findByText('prod-openai-42')).toBeTruthy()
     const callsBefore = get.mock.calls.length
 
-    await user.click(screen.getByRole('button', { name: 'Date Range' }))
-    await user.type(screen.getByLabelText('Start Time'), '2026-06-02T10:00:00')
-    await user.type(screen.getByLabelText('End Time'), '2026-06-01T10:00:00')
+    await user.click(
+      screen.getByRole('button', { name: /^\d{4}-\d{2}-\d{2} / })
+    )
+    fireEvent.change(screen.getByLabelText('Start Time'), {
+      target: { value: '2026-06-02T10:00:00' },
+    })
+    fireEvent.change(screen.getByLabelText('End Time'), {
+      target: { value: '2026-06-01T10:00:00' },
+    })
     await user.click(screen.getByRole('button', { name: 'Confirm' }))
 
     expect(

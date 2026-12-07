@@ -260,13 +260,17 @@ describe('DispatcherSection', () => {
           page_size: 10,
           sync_type: 'dashboard_sync',
           status: 'failed',
+          start_timestamp: expect.any(Number),
+          end_timestamp: expect.any(Number),
         },
       })
     })
 
     await user.selectOptions(screen.getByLabelText('Trigger'), 'manual')
-    await user.click(screen.getByRole('button', { name: 'Date Range' }))
-    await user.click(screen.getByRole('button', { name: 'Today' }))
+    await user.click(
+      screen.getByRole('button', { name: /^\d{4}-\d{2}-\d{2} / })
+    )
+    await user.click(screen.getByRole('button', { name: '7 Days' }))
 
     await waitFor(() => {
       expect(get).toHaveBeenCalledWith(
@@ -285,12 +289,22 @@ describe('DispatcherSection', () => {
       )
     })
 
+    await user.click(screen.getByRole('button', { name: 'Status guide' }))
+    expect(
+      await screen.findByText(
+        'Some targets succeeded while others failed in this run.'
+      )
+    ).toBeTruthy()
+    await user.keyboard('{Escape}')
+
     await user.click(screen.getByRole('button', { name: 'Reset' }))
     await waitFor(() => {
       expect(get).toHaveBeenLastCalledWith('/api/dispatcher/sync-logs', {
         params: {
           p: 1,
           page_size: 10,
+          start_timestamp: expect.any(Number),
+          end_timestamp: expect.any(Number),
         },
       })
     })

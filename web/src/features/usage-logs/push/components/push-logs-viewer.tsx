@@ -35,6 +35,7 @@ import {
   type DispatcherPushLog,
 } from '@/features/system-settings/operations/dispatcher-api'
 import { toIntlLocale } from '@/i18n/languages'
+import dayjs from '@/lib/dayjs'
 import { formatNumber } from '@/lib/format'
 
 import { CompactDateTimeRangePicker } from '../../components/compact-date-time-range-picker'
@@ -70,6 +71,17 @@ const INITIAL_DRAFT: FilterDraft = {
   channelId: '',
   remoteChannelId: '',
   keyword: '',
+}
+
+function getTodayTimeRange(): Pick<
+  FilterDraft,
+  'startTimestamp' | 'endTimestamp'
+> {
+  const now = dayjs()
+  return {
+    startTimestamp: now.startOf('day').unix(),
+    endTimestamp: now.endOf('day').unix(),
+  }
 }
 
 function formatUnixTime(ts: number | null, locale: string | undefined): string {
@@ -152,8 +164,15 @@ export function PushLogsViewer() {
   const { t, i18n } = useTranslation()
   const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
 
-  const [draft, setDraft] = useState<FilterDraft>(INITIAL_DRAFT)
-  const [applied, setApplied] = useState<FilterDraft>(INITIAL_DRAFT)
+  const [defaultTimeRange, setDefaultTimeRange] = useState(getTodayTimeRange)
+  const [draft, setDraft] = useState<FilterDraft>(() => ({
+    ...INITIAL_DRAFT,
+    ...defaultTimeRange,
+  }))
+  const [applied, setApplied] = useState<FilterDraft>(() => ({
+    ...INITIAL_DRAFT,
+    ...defaultTimeRange,
+  }))
   const [pagination, setPagination] = useState({ pageIndex: 0, pageSize: 20 })
   const [selected, setSelected] = useState<DispatcherPushLog | null>(null)
 
@@ -451,8 +470,14 @@ export function PushLogsViewer() {
   }
 
   const resetFilters = () => {
-    setDraft(INITIAL_DRAFT)
-    setApplied(INITIAL_DRAFT)
+    const nextDefaultTimeRange = getTodayTimeRange()
+    const nextDraft: FilterDraft = {
+      ...INITIAL_DRAFT,
+      ...nextDefaultTimeRange,
+    }
+    setDefaultTimeRange(nextDefaultTimeRange)
+    setDraft(nextDraft)
+    setApplied(nextDraft)
     setPagination((prev) => ({ ...prev, pageIndex: 0 }))
   }
 
@@ -469,10 +494,11 @@ export function PushLogsViewer() {
     draft.event,
     draft.status,
   ].filter(Boolean).length
-  const hasTimeFilter =
-    draft.startTimestamp !== undefined || draft.endTimestamp !== undefined
+  const hasCustomTimeRange =
+    draft.startTimestamp !== defaultTimeRange.startTimestamp ||
+    draft.endTimestamp !== defaultTimeRange.endTimestamp
   const hasActiveFilters =
-    hasTimeFilter || primaryFilterCount > 0 || advancedFilterCount > 0
+    hasCustomTimeRange || primaryFilterCount > 0 || advancedFilterCount > 0
 
   const dateRangeFilter = (
     <LogsFilterField wide>
@@ -855,9 +881,7 @@ export function PushLogsViewer() {
               </div>
               {selected.creator_username && (
                 <div>
-                  <span className='text-muted-foreground'>
-                    {t('Vendor')}:{' '}
-                  </span>
+                  <span className='text-muted-foreground'>{t('Vendor')}: </span>
                   <span className='font-mono'>
                     {selected.creator_parent_username
                       ? `${selected.creator_parent_username} / ${selected.creator_username}`

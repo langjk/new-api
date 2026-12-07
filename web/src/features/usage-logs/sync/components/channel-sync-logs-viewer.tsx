@@ -38,6 +38,7 @@ import {
   type DispatcherChannelSyncLog,
 } from '@/features/system-settings/operations/dispatcher-api'
 import { toIntlLocale } from '@/i18n/languages'
+import dayjs from '@/lib/dayjs'
 import { formatLogQuota, formatNumber } from '@/lib/format'
 
 import { CompactDateTimeRangePicker } from '../../components/compact-date-time-range-picker'
@@ -46,6 +47,7 @@ import {
   LogsFilterInput,
   LogsFilterToolbar,
 } from '../../components/logs-filter-toolbar'
+import { SyncStatusGuidePopover } from './sync-status-guide-popover'
 
 const EMPTY_ITEMS: DispatcherChannelSyncLog[] = []
 
@@ -67,6 +69,8 @@ type FilterDraft = {
   endTimestamp?: number
 }
 
+const DEFAULT_ONLY_DELTA = true
+
 const INITIAL_DRAFT: FilterDraft = {
   downstream: '',
   downstreamGroup: '',
@@ -80,7 +84,18 @@ const INITIAL_DRAFT: FilterDraft = {
   remoteChannelId: '',
   syncLogId: '',
   keyword: '',
-  onlyDelta: false,
+  onlyDelta: DEFAULT_ONLY_DELTA,
+}
+
+function getTodayTimeRange(): Pick<
+  FilterDraft,
+  'startTimestamp' | 'endTimestamp'
+> {
+  const now = dayjs()
+  return {
+    startTimestamp: now.startOf('day').unix(),
+    endTimestamp: now.endOf('day').unix(),
+  }
 }
 
 function formatUnixTime(ts: number | null, locale: string | undefined): string {
@@ -185,8 +200,15 @@ export function ChannelSyncLogsViewer(props: ChannelSyncLogsViewerProps) {
   const scope = props.scope ?? 'all'
   const ownScope = scope === 'own'
 
-  const [draft, setDraft] = useState<FilterDraft>(INITIAL_DRAFT)
-  const [applied, setApplied] = useState<FilterDraft>(INITIAL_DRAFT)
+  const [defaultTimeRange, setDefaultTimeRange] = useState(getTodayTimeRange)
+  const [draft, setDraft] = useState<FilterDraft>(() => ({
+    ...INITIAL_DRAFT,
+    ...defaultTimeRange,
+  }))
+  const [applied, setApplied] = useState<FilterDraft>(() => ({
+    ...INITIAL_DRAFT,
+    ...defaultTimeRange,
+  }))
   const [pagination, setPagination] = useState({ pageIndex: 0, pageSize: 20 })
   const [selected, setSelected] = useState<DispatcherChannelSyncLog | null>(
     null
@@ -516,12 +538,19 @@ export function ChannelSyncLogsViewer(props: ChannelSyncLogsViewerProps) {
   }
 
   const resetFilters = () => {
-    setDraft(INITIAL_DRAFT)
-    setApplied(INITIAL_DRAFT)
+    const nextDefaultTimeRange = getTodayTimeRange()
+    const nextDraft: FilterDraft = {
+      ...INITIAL_DRAFT,
+      ...nextDefaultTimeRange,
+    }
+    setDefaultTimeRange(nextDefaultTimeRange)
+    setDraft(nextDraft)
+    setApplied(nextDraft)
     setPagination((prev) => ({ ...prev, pageIndex: 0 }))
   }
 
   const advancedFilterCount = [
+    draft.status,
     draft.syncType,
     draft.triggerSource,
     draft.sourceTable,
@@ -530,18 +559,18 @@ export function ChannelSyncLogsViewer(props: ChannelSyncLogsViewerProps) {
     draft.remoteChannelId.trim(),
     ownScope ? '' : draft.syncLogId.trim(),
     draft.keyword.trim(),
-    draft.onlyDelta,
   ].filter(Boolean).length
   const primaryFilterCount = [
     draft.downstream,
     draft.event,
-    draft.status,
     draft.remoteStatus,
+    draft.onlyDelta !== DEFAULT_ONLY_DELTA,
   ].filter(Boolean).length
-  const hasTimeFilter =
-    draft.startTimestamp !== undefined || draft.endTimestamp !== undefined
+  const hasCustomTimeRange =
+    draft.startTimestamp !== defaultTimeRange.startTimestamp ||
+    draft.endTimestamp !== defaultTimeRange.endTimestamp
   const hasActiveFilters =
-    hasTimeFilter || primaryFilterCount > 0 || advancedFilterCount > 0
+    hasCustomTimeRange || primaryFilterCount > 0 || advancedFilterCount > 0
 
   const dateRangeFilter = (
     <LogsFilterField wide>
@@ -629,21 +658,6 @@ export function ChannelSyncLogsViewer(props: ChannelSyncLogsViewerProps) {
 
       <LogsFilterField>
         <NativeSelect
-          aria-label={t('Status')}
-          className='w-full'
-          value={draft.status}
-          onChange={(e) => applyImmediate({ status: e.target.value })}
-        >
-          <NativeSelectOption value=''>{t('All statuses')}</NativeSelectOption>
-          <NativeSelectOption value='success'>
-            {t('Success')}
-          </NativeSelectOption>
-          <NativeSelectOption value='failed'>{t('Failed')}</NativeSelectOption>
-        </NativeSelect>
-      </LogsFilterField>
-
-      <LogsFilterField>
-        <NativeSelect
           aria-label={t('Downstream status')}
           className='w-full'
           value={draft.remoteStatus}
@@ -661,11 +675,44 @@ export function ChannelSyncLogsViewer(props: ChannelSyncLogsViewerProps) {
           </NativeSelectOption>
         </NativeSelect>
       </LogsFilterField>
+
+      <LogsFilterField>
+        <div className='border-input flex h-8 items-center gap-2 rounded-lg border px-2.5'>
+          <Switch
+            id='sync-logs-only-delta'
+            checked={draft.onlyDelta}
+            onCheckedChange={(checked) =>
+              applyImmediate({ onlyDelta: checked })
+            }
+          />
+          <Label
+            htmlFor='sync-logs-only-delta'
+            className='cursor-pointer truncate text-xs'
+          >
+            {t('Usage changed only')}
+          </Label>
+        </div>
+      </LogsFilterField>
     </>
   )
 
   const advancedFilters = (
     <>
+      <LogsFilterField>
+        <NativeSelect
+          aria-label={t('Status')}
+          className='w-full'
+          value={draft.status}
+          onChange={(e) => applyImmediate({ status: e.target.value })}
+        >
+          <NativeSelectOption value=''>{t('All statuses')}</NativeSelectOption>
+          <NativeSelectOption value='success'>
+            {t('Success')}
+          </NativeSelectOption>
+          <NativeSelectOption value='failed'>{t('Failed')}</NativeSelectOption>
+        </NativeSelect>
+      </LogsFilterField>
+
       <LogsFilterField>
         <NativeSelect
           aria-label={t('Sync type')}
@@ -792,24 +839,6 @@ export function ChannelSyncLogsViewer(props: ChannelSyncLogsViewerProps) {
           }}
         />
       </LogsFilterField>
-
-      <LogsFilterField>
-        <div className='border-input flex h-8 items-center gap-2 rounded-lg border px-2.5'>
-          <Switch
-            id='sync-logs-only-delta'
-            checked={draft.onlyDelta}
-            onCheckedChange={(checked) =>
-              applyImmediate({ onlyDelta: checked })
-            }
-          />
-          <Label
-            htmlFor='sync-logs-only-delta'
-            className='cursor-pointer truncate text-xs'
-          >
-            {t('Usage changed only')}
-          </Label>
-        </div>
-      </LogsFilterField>
     </>
   )
 
@@ -903,14 +932,17 @@ export function ChannelSyncLogsViewer(props: ChannelSyncLogsViewerProps) {
               onSearch={applySearch}
               onReset={resetFilters}
               actionEnd={
-                <Button
-                  type='button'
-                  variant='outline'
-                  disabled={query.isFetching || invalidRange}
-                  onClick={() => void query.refetch()}
-                >
-                  {t('Refresh')}
-                </Button>
+                <>
+                  <SyncStatusGuidePopover mode='channels' />
+                  <Button
+                    type='button'
+                    variant='outline'
+                    disabled={query.isFetching || invalidRange}
+                    onClick={() => void query.refetch()}
+                  >
+                    {t('Refresh')}
+                  </Button>
+                </>
               }
             />
 
@@ -983,9 +1015,7 @@ export function ChannelSyncLogsViewer(props: ChannelSyncLogsViewerProps) {
               </div>
               {selected.creator_username && (
                 <div>
-                  <span className='text-muted-foreground'>
-                    {t('Vendor')}:{' '}
-                  </span>
+                  <span className='text-muted-foreground'>{t('Vendor')}: </span>
                   <span className='font-mono'>
                     {selected.creator_parent_username
                       ? `${selected.creator_parent_username} / ${selected.creator_username}`

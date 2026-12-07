@@ -56,6 +56,7 @@ export function AuditLogFilterBar(props: {
   table: Table<AuditLog>
   filters: AuditFilters
   defaultTimeRange: Pick<AuditFilters, 'start_timestamp' | 'end_timestamp'>
+  defaultSeverity?: string
   onChange: (patch: Partial<AuditFilters>) => void
   scope: 'all' | 'self'
   accessOnly?: boolean
@@ -226,7 +227,7 @@ export function AuditLogFilterBar(props: {
     advancedCount +
     [
       props.filters.success,
-      props.filters.severity,
+      props.filters.severity !== props.defaultSeverity,
       !props.accessOnly && props.categoryMode !== props.defaultCategoryMode,
       props.tokenScope !== props.defaultTokenScope,
     ].filter(Boolean).length
