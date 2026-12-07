@@ -652,12 +652,13 @@ func TestDeadChannelSevenDaySettlementLifecycle(t *testing.T) {
 	savedCfg, err := model.SaveDispatchConfig(cfg, false)
 	require.NoError(t, err)
 
-	// Four dead legs:
+	// Five dead legs:
 	// 201: settled 8 days ago, no usage change -> finalized & stopped polling
-	// 202: settled 8 days ago, usage increased -> 7-day timer reset, NOT finalized
-	// 203: settled 3 days ago, no usage change -> stable_since preserved, NOT finalized yet
-	// 204: settled 5 days ago, re-enabled downstream (status=1) -> restored to ok & settlement deleted
-	for _, cid := range []int{21, 22, 23, 24} {
+	// 202: settled 8 days ago, usage increased -> 7-day timer reset, NOT finalized (post_ban_monitor)
+	// 203: settled 3 days ago, no usage change -> stable_since preserved, NOT finalized yet (post_ban_monitor)
+	// 204: settled 5 days ago, re-enabled downstream (status=1) -> restored to ok & settlement deleted (reactivated)
+	// 205: banned 10 minutes ago (within 30m settlement window), still disabled -> ban_recheck
+	for _, cid := range []int{21, 22, 23, 24, 25} {
 		require.NoError(t, model.DB.Create(&model.Channel{
 			Id: cid, Name: fmt.Sprintf("ch-%d", cid), Type: 1, Group: "ds-life-g1", Status: 1, Key: "k",
 		}).Error)
@@ -692,6 +693,18 @@ func TestDeadChannelSevenDaySettlementLifecycle(t *testing.T) {
 	seedDead(22, 202, 8, 2)
 	seedDead(23, 203, 3, 2)
 	seedDead(24, 204, 5, 2)
+	recentBan := now - 600
+	rid205 := 205
+	q205 := initQ
+	require.NoError(t, model.DB.Create(&model.DispatchMapping{
+		ChannelId: 25, Downstream: "ds-life", DownstreamGroup: "g1",
+		Status: "dead", RemoteChannelId: &rid205, UsedQuota: &q205, BanTime: &recentBan,
+		CreatedAt: recentBan, UpdatedAt: recentBan,
+	}).Error)
+	require.NoError(t, model.DB.Create(&model.DispatchUsageSettlement{
+		Downstream: "ds-life", RemoteChannelId: 205,
+		DueAt: recentBan + 1800,
+	}).Error)
 
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var payload map[string]any
@@ -704,6 +717,8 @@ func TestDeadChannelSevenDaySettlementLifecycle(t *testing.T) {
 			payload = map[string]any{"success": true, "data": map[string]any{"id": 203, "status": 3, "used_quota": 100000}}
 		case "/api/channel/204":
 			payload = map[string]any{"success": true, "data": map[string]any{"id": 204, "status": 1, "used_quota": 100000}}
+		case "/api/channel/205":
+			payload = map[string]any{"success": true, "data": map[string]any{"id": 205, "status": 2, "used_quota": 100000}}
 		default:
 			w.WriteHeader(http.StatusNotFound)
 			return
@@ -779,7 +794,8 @@ func TestDeadChannelSevenDaySettlementLifecycle(t *testing.T) {
 		assert.NotEqual(t, 201, row.RemoteChannelId, "finalized leg must not be polled again")
 	}
 
-	// Verify channel sync logs recorded finalized event for leg 201.
+	// Verify channel sync logs recorded finalized for 201, post_ban_monitor for 202/203,
+	// reactivated for 204, and ban_recheck for 205 (within 30m ban window).
 	finLogs, finTotal, _, err := model.GetDispatchChannelSyncLogs(model.DispatchChannelSyncLogFilter{
 		Event: model.DispatchChannelEventFinalized,
 	}, 0, 10)
@@ -787,6 +803,30 @@ func TestDeadChannelSevenDaySettlementLifecycle(t *testing.T) {
 	assert.Equal(t, int64(1), finTotal)
 	require.Len(t, finLogs, 1)
 	assert.Equal(t, 201, finLogs[0].RemoteChannelId)
+
+	monitorLogs, monitorTotal, _, err := model.GetDispatchChannelSyncLogs(model.DispatchChannelSyncLogFilter{
+		Event: model.DispatchChannelEventPostBanMonitor,
+	}, 0, 10)
+	require.NoError(t, err)
+	assert.Equal(t, int64(2), monitorTotal)
+	require.Len(t, monitorLogs, 2)
+	monitorByRemote := make(map[int]*model.DispatchChannelSyncLog, len(monitorLogs))
+	for _, entry := range monitorLogs {
+		monitorByRemote[entry.RemoteChannelId] = entry
+	}
+	require.Contains(t, monitorByRemote, 202)
+	assert.Equal(t, int64(50000), monitorByRemote[202].DeltaQuota)
+	require.Contains(t, monitorByRemote, 203)
+	assert.Equal(t, int64(0), monitorByRemote[203].DeltaQuota)
+
+	recheckLogs, recheckTotal, _, err := model.GetDispatchChannelSyncLogs(model.DispatchChannelSyncLogFilter{
+		Event: model.DispatchChannelEventBanRecheck,
+	}, 0, 10)
+	require.NoError(t, err)
+	assert.Equal(t, int64(1), recheckTotal)
+	require.Len(t, recheckLogs, 1)
+	assert.Equal(t, 205, recheckLogs[0].RemoteChannelId)
+	assert.Equal(t, int64(0), recheckLogs[0].DeltaQuota)
 
 	// Verify DispatchAutoDisableCandidates still accepts finalized leg with old CheckedAtMs as status=3.
 	require.NoError(t, model.DB.Model(&model.DispatchDownstreamHealth{}).
@@ -1155,6 +1195,17 @@ func TestSupplierDeadSettlementFallbackAndNoReopen(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, m604.UsedQuota)
 	assert.Equal(t, int64(0), *m604.UsedQuota)
+
+	// Verify channel log event classification for fallback settlement and post-30m monitoring:
+	// 601/602 -> post_ban_monitor (past 30m, waiting or transiently updating), 603/604 -> settled (first settled).
+	eventsByRemote := make(map[int]string, len(report.ChannelLogs))
+	for _, entry := range report.ChannelLogs {
+		eventsByRemote[entry.RemoteChannelId] = entry.Event
+	}
+	assert.Equal(t, model.DispatchChannelEventPostBanMonitor, eventsByRemote[601])
+	assert.Equal(t, model.DispatchChannelEventPostBanMonitor, eventsByRemote[602])
+	assert.Equal(t, model.DispatchChannelEventSettled, eventsByRemote[603])
+	assert.Equal(t, model.DispatchChannelEventSettled, eventsByRemote[604])
 }
 
 func TestAzureProbeDueSchedule(t *testing.T) {
@@ -1421,4 +1472,242 @@ func TestAzureNewProbeAllModelsAnd24hRefresh(t *testing.T) {
 	require.Len(t, mergedEntries, 2)
 	assert.EqualValues(t, 5, mergedEntries[0]["tier"])
 	assert.EqualValues(t, 4, mergedEntries[1]["tier"])
+}
+
+func TestChannelSyncLogPersistsFullSanitizedDetails(t *testing.T) {
+	setupDispatcherTestDB(t)
+
+	now := time.Now().Unix()
+	tag := "azure-vendor-a"
+	azureMeta := `[{"model":"gpt-5","tier":3,"tpm":2500000,"region":"eastus2","probed_at":1700000000}]`
+	masterCh := model.Channel{
+		Id:          77,
+		Type:        constant.ChannelTypeAzure,
+		Status:      common.ChannelStatusEnabled,
+		Name:        "master-man-77",
+		Group:       "man:azure_eastus2",
+		Tag:         &tag,
+		Key:         "sk-master-top-secret-key",
+		CreatedTime: now - 7200,
+		AzureMeta:   &azureMeta,
+	}
+	require.NoError(t, model.DB.Create(&masterCh).Error)
+
+	remoteID := 3948
+	prevQuota := int64(313230)
+	prevReason := "[手动禁用]"
+	require.NoError(t, model.DB.Create(&model.DispatchMapping{
+		ChannelId:       77,
+		Downstream:      "man",
+		DownstreamGroup: "azure_eastus2",
+		Status:          "dead",
+		RemoteChannelId: &remoteID,
+		UsedQuota:       &prevQuota,
+		BanReason:       &prevReason,
+		CreatedAt:       now - 7200,
+		UpdatedAt:       now - 3600,
+	}).Error)
+	dueAt := now - 3600
+	require.NoError(t, model.DB.Create(&model.DispatchUsageSettlement{
+		Downstream:      "man",
+		RemoteChannelId: remoteID,
+		DueAt:           dueAt,
+	}).Error)
+
+	failRemoteID := 3949
+	require.NoError(t, model.DB.Create(&model.DispatchMapping{
+		ChannelId:       77,
+		Downstream:      "man",
+		DownstreamGroup: "azure_westus",
+		Status:          "ok",
+		RemoteChannelId: &failRemoteID,
+		CreatedAt:       now - 7200,
+		UpdatedAt:       now - 3600,
+	}).Error)
+
+	cfg := model.DefaultDispatchConfig()
+	cfg.Enabled = true
+	cfg.Downstreams = []model.DispatchDownstreamConfig{
+		{
+			Name:           "man",
+			BaseURL:        "http://man.local",
+			AuthMode:       "token",
+			Token:          "tok-man-secret",
+			UserID:         "1",
+			Enabled:        true,
+			StatisticsMode: "none",
+		},
+	}
+	cfg.RoutePrefixes = map[string]string{"man": "man"}
+	savedCfg, err := model.SaveDispatchConfig(cfg, false)
+	require.NoError(t, err)
+
+	manClient := &DownstreamClient{
+		baseURL:        "http://man.local",
+		authMode:       "token",
+		token:          "tok-man-secret",
+		gatewaySummary: true,
+		supplierQuota:  true,
+		httpClient: &http.Client{
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				rec := httptest.NewRecorder()
+				switch {
+				case r.URL.Path == "/api/channel/3948":
+					payload := map[string]any{
+						"success": true,
+						"message": "ok",
+						"data": map[string]any{
+							"id":              3948,
+							"type":            3,
+							"name":            "mang-42ff",
+							"group":           "azure_eastus2",
+							"status":          2,
+							"key":             "sk-remote-secret-must-redact",
+							"created_time":    now - 7000,
+							"response_time":   420,
+							"other_info":      `{"status_reason":"upstream 401","status_time":1700001000,"operator":"ops-bot"}`,
+							"setting":         `{"proxy":"http://alice:supersecret@10.0.0.1:8080","region":"eastus2"}`,
+							"header_override": `{"Authorization":"Bearer secret-header-token","X-Trace":"trace-123"}`,
+							"channel_display_quota": map[string]any{
+								"status":          "ready",
+								"from_ms":         1,
+								"snapshot_at_ms":  now * 1000,
+								"confirmed_quota": "313230",
+								"pending_count":   0,
+							},
+						},
+					}
+					raw, _ := common.Marshal(payload)
+					_, _ = rec.Write(raw)
+				case r.URL.Path == "/api/channel/security_gateway/summary":
+					payload := map[string]any{
+						"success": true,
+						"data": map[string]any{
+							"items": []any{
+								map[string]any{
+									"channel_id":                3948,
+									"phase":                     "disabled_retained",
+									"last_status":               "failed",
+									"binding_status":            "active",
+									"security_gateway_required": true,
+									"last_error":                "gateway_health_check_timeout",
+									"gateway_token":             "gw-secret-token",
+								},
+							},
+						},
+					}
+					raw, _ := common.Marshal(payload)
+					_, _ = rec.Write(raw)
+				case r.URL.Path == "/api/channel/3949":
+					rec.Header().Set("Retry-After", "120")
+					rec.WriteHeader(http.StatusTooManyRequests)
+					_, _ = rec.WriteString(`{"success":false,"message":"rate limited","access_token":"leak-me-not"}`)
+				default:
+					rec.WriteHeader(http.StatusNotFound)
+				}
+				return rec.Result(), nil
+			}),
+		},
+	}
+
+	runner := NewRunner()
+	defer runner.closeClients()
+	runner.cfg = savedCfg
+	runner.clients["man"] = manClient
+	runner.usageClient["man"] = manClient
+
+	snapshot := map[usageTarget]ChannelStatsFetch{
+		{downstream: "man", remoteID: 3948}: manClient.FetchChannelStats(context.Background(), 3948),
+		{downstream: "man", remoteID: 3949}: manClient.FetchChannelStats(context.Background(), 3949),
+	}
+	started := time.Now()
+	report, err := runner.UsageSync(context.Background(), savedCfg, false, snapshot)
+	require.NoError(t, err)
+	runner.recordUsageSyncLog(model.DispatchSyncTypeManUsage, model.DispatchSyncTriggerManual, started, report, nil)
+
+	okLogs, okTotal, _, err := model.GetDispatchChannelSyncLogs(model.DispatchChannelSyncLogFilter{
+		Downstream:      "man",
+		RemoteChannelId: 3948,
+	}, 0, 10)
+	require.NoError(t, err)
+	require.Equal(t, int64(1), okTotal)
+	require.Len(t, okLogs, 1)
+
+	detailsRaw := string(okLogs[0].Details)
+	require.NotEmpty(t, detailsRaw)
+	assert.NotContains(t, detailsRaw, "sk-master-top-secret-key")
+	assert.NotContains(t, detailsRaw, "sk-remote-secret-must-redact")
+	assert.NotContains(t, detailsRaw, "supersecret")
+	assert.NotContains(t, detailsRaw, "secret-header-token")
+	assert.NotContains(t, detailsRaw, "gw-secret-token")
+
+	var details map[string]any
+	require.NoError(t, common.UnmarshalJsonStr(detailsRaw, &details))
+	assert.Equal(t, "dead_settlement", details["sync_phase"])
+
+	fetchInfo, ok := details["fetch"].(map[string]any)
+	require.True(t, ok)
+	assert.EqualValues(t, 200, fetchInfo["http_status"])
+
+	remoteCh, ok := details["remote_channel"].(map[string]any)
+	require.True(t, ok)
+	assert.Equal(t, "[REDACTED]", remoteCh["key"])
+	assert.EqualValues(t, 420, remoteCh["response_time"])
+
+	otherInfo, ok := remoteCh["other_info"].(map[string]any)
+	require.True(t, ok)
+	assert.Equal(t, "ops-bot", otherInfo["operator"])
+	assert.Equal(t, "upstream 401", otherInfo["status_reason"])
+
+	setting, ok := remoteCh["setting"].(map[string]any)
+	require.True(t, ok)
+	assert.Equal(t, "http://REDACTED@10.0.0.1:8080", setting["proxy"])
+	assert.Equal(t, "eastus2", setting["region"])
+
+	headerOverride, ok := remoteCh["header_override"].(map[string]any)
+	require.True(t, ok)
+	assert.Equal(t, "[REDACTED]", headerOverride["Authorization"])
+	assert.Equal(t, "trace-123", headerOverride["X-Trace"])
+
+	gwSummary, ok := details["security_gateway_summary"].(map[string]any)
+	require.True(t, ok)
+	assert.EqualValues(t, 200, gwSummary["http_status"])
+	assert.Equal(t, true, gwSummary["ok"])
+	gwItem, ok := gwSummary["item"].(map[string]any)
+	require.True(t, ok)
+	assert.Equal(t, "gateway_health_check_timeout", gwItem["last_error"])
+	assert.Equal(t, "[REDACTED]", gwItem["gateway_token"])
+
+	settlement, ok := details["settlement"].(map[string]any)
+	require.True(t, ok)
+	assert.Equal(t, true, settlement["settled"])
+	assert.Equal(t, true, settlement["first_settled"])
+
+	masterMeta, ok := details["master_channel"].(map[string]any)
+	require.True(t, ok)
+	assert.Equal(t, "azure-vendor-a", masterMeta["tag"])
+	masterAzure, ok := masterMeta["azure_meta"].([]any)
+	require.True(t, ok)
+	require.Len(t, masterAzure, 1)
+
+	failLogs, failTotal, _, err := model.GetDispatchChannelSyncLogs(model.DispatchChannelSyncLogFilter{
+		Downstream:      "man",
+		RemoteChannelId: 3949,
+		Event:           model.DispatchChannelEventFetchFailed,
+	}, 0, 10)
+	require.NoError(t, err)
+	require.Equal(t, int64(1), failTotal)
+	require.Len(t, failLogs, 1)
+	failDetailsRaw := string(failLogs[0].Details)
+	assert.NotContains(t, failDetailsRaw, "leak-me-not")
+	var failDetails map[string]any
+	require.NoError(t, common.UnmarshalJsonStr(failDetailsRaw, &failDetails))
+	failFetch, ok := failDetails["fetch"].(map[string]any)
+	require.True(t, ok)
+	assert.EqualValues(t, 429, failFetch["http_status"])
+	assert.Equal(t, "120", failFetch["retry_after"])
+	respBody, ok := failFetch["response_body"].(map[string]any)
+	require.True(t, ok)
+	assert.Equal(t, "rate limited", respBody["message"])
+	assert.Equal(t, "[REDACTED]", respBody["access_token"])
 }

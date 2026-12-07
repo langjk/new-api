@@ -1420,6 +1420,15 @@ func TestGetDispatcherSyncLogsRootOnlyAndFiltering(t *testing.T) {
 	GetDispatcherChannelSyncLogs(badChCtx)
 	assert.Equal(t, http.StatusBadRequest, badChRec.Code)
 
+	for _, ev := range []string{model.DispatchChannelEventBanRecheck, model.DispatchChannelEventPostBanMonitor} {
+		evRec := httptest.NewRecorder()
+		evCtx, _ := gin.CreateTestContext(evRec)
+		evCtx.Set("role", common.RoleRootUser)
+		evCtx.Request = httptest.NewRequest(http.MethodGet, "/api/dispatcher/channel-sync-logs?event="+ev, nil)
+		GetDispatcherChannelSyncLogs(evCtx)
+		assert.Equal(t, http.StatusOK, evRec.Code, "event=%s", ev)
+	}
+
 	chRec := httptest.NewRecorder()
 	chCtx, _ := gin.CreateTestContext(chRec)
 	chCtx.Set("role", common.RoleRootUser)

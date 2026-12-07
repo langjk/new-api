@@ -62,7 +62,7 @@ const INITIAL_DRAFT: FilterDraft = {
   onlyDelta: false,
 }
 
-function formatUnixTime(ts: number | null, locale: string): string {
+function formatUnixTime(ts: number | null, locale: string | undefined): string {
   if (!ts || ts <= 0) return '-'
   return new Date(ts * 1000).toLocaleString(locale)
 }
@@ -92,11 +92,49 @@ function getEventBadge(
       return { label: t('Lifecycle ended'), variant: 'neutral' }
     case 'ban_updated':
       return { label: t('Ban info updated'), variant: 'warning' }
+    case 'ban_recheck':
+      return { label: t('30m ban readback'), variant: 'cyan' }
+    case 'post_ban_monitor':
+      return { label: t('Post-30m status monitor'), variant: 'blue' }
     case 'fetch_failed':
       return { label: t('Fetch failed'), variant: 'danger' }
     default:
       return { label: event || '-', variant: 'neutral' }
   }
+}
+
+const BAN_READBACK_WINDOW_SECONDS = 1800
+
+function getDeadCheckMarker(
+  item: DispatcherChannelSyncLog,
+  t: (key: string) => string
+): string | null {
+  if (
+    item.event === 'marked_dead' ||
+    item.event === 'reactivated' ||
+    item.event === 'finalized' ||
+    item.event === 'fetch_failed' ||
+    item.event === 'ban_recheck' ||
+    item.event === 'post_ban_monitor'
+  ) {
+    return null
+  }
+  if (item.event === 'settled') {
+    return t('Post-30m status monitor')
+  }
+  const isDisabledRemote = item.remote_status === 2 || item.remote_status === 3
+  if (
+    isDisabledRemote &&
+    (item.event === 'quota_changed' || item.event === 'ban_updated') &&
+    item.ban_time !== null &&
+    item.ban_time > 0
+  ) {
+    if (item.synced_at < item.ban_time + BAN_READBACK_WINDOW_SECONDS) {
+      return t('30m ban readback')
+    }
+    return t('Post-30m status monitor')
+  }
+  return null
 }
 
 function getRemoteStatusBadge(
@@ -284,18 +322,29 @@ export function ChannelSyncLogsViewer() {
       {
         id: 'status_event',
         header: t('Event & downstream status'),
-        size: 170,
+        size: 195,
         cell: ({ row }) => {
           const item = row.original
           const ev = getEventBadge(item.event, t)
           const rs = getRemoteStatusBadge(item.remote_status, t)
+          const deadCheckMarker = getDeadCheckMarker(item, t)
           return (
             <div className='flex flex-col items-start gap-1'>
-              <StatusBadge
-                variant={ev.variant}
-                label={ev.label}
-                copyable={false}
-              />
+              <div className='flex flex-wrap items-center gap-1'>
+                <StatusBadge
+                  variant={ev.variant}
+                  label={ev.label}
+                  copyable={false}
+                />
+                {deadCheckMarker && (
+                  <Badge
+                    variant='outline'
+                    className='h-4 px-1 text-[10px] font-normal'
+                  >
+                    {deadCheckMarker}
+                  </Badge>
+                )}
+              </div>
               {item.remote_status !== null && (
                 <StatusBadge
                   variant={rs.variant}
@@ -381,7 +430,16 @@ export function ChannelSyncLogsViewer() {
     setPagination((prev) => ({ ...prev, pageIndex: 0 }))
   }
 
-  const selectedJSON = selected ? JSON.stringify(selected, null, 2) : ''
+  const selectedJSON = useMemo(() => {
+    if (!selected) return ''
+    if (!selected.details) return JSON.stringify(selected, null, 2)
+    try {
+      const parsedDetails: unknown = JSON.parse(selected.details)
+      return JSON.stringify({ ...selected, details: parsedDetails }, null, 2)
+    } catch {
+      return JSON.stringify(selected, null, 2)
+    }
+  }, [selected])
 
   return (
     <div className='flex h-full min-h-0 flex-col'>
@@ -490,6 +548,12 @@ export function ChannelSyncLogsViewer() {
                 </NativeSelectOption>
                 <NativeSelectOption value='ban_updated'>
                   {t('Ban info updated')}
+                </NativeSelectOption>
+                <NativeSelectOption value='ban_recheck'>
+                  {t('30m ban readback')}
+                </NativeSelectOption>
+                <NativeSelectOption value='post_ban_monitor'>
+                  {t('Post-30m status monitor')}
                 </NativeSelectOption>
                 <NativeSelectOption value='fetch_failed'>
                   {t('Fetch failed')}
@@ -725,7 +789,7 @@ export function ChannelSyncLogsViewer() {
                 {selected.ban_reason}
               </div>
             )}
-            <pre className='bg-muted max-h-72 overflow-auto rounded-md p-3 font-mono text-xs'>
+            <pre className='bg-muted max-h-96 overflow-auto rounded-md p-3 font-mono text-xs'>
               {selectedJSON}
             </pre>
           </div>

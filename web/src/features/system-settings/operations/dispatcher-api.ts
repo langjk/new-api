@@ -157,6 +157,8 @@ export type DispatcherChannelSyncEvent =
   | 'settled'
   | 'finalized'
   | 'ban_updated'
+  | 'ban_recheck'
+  | 'post_ban_monitor'
   | 'fetch_failed'
 
 export type DispatcherChannelSyncLog = {
@@ -181,6 +183,7 @@ export type DispatcherChannelSyncLog = {
   ban_reason: string
   ban_time: number | null
   error_message: string
+  details?: string
 }
 
 export type DispatcherChannelSyncLogSummary = {

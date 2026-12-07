@@ -1719,6 +1719,192 @@ func dispatchStatsChanged(prevQuota *int64, prevReason *string, prevTime *int64,
 	return false
 }
 
+const maxChannelSyncDetailsBytes = 128 * 1024
+
+type channelSyncLogLocalContext struct {
+	Phase         string  `json:"phase,omitempty"`
+	PrevStatus    string  `json:"prev_status,omitempty"`
+	NextStatus    string  `json:"next_status,omitempty"`
+	PrevBanReason *string `json:"prev_ban_reason,omitempty"`
+	PrevBanTime   *int64  `json:"prev_ban_time,omitempty"`
+	MappingId     int     `json:"mapping_id,omitempty"`
+	HistoryId     int     `json:"history_id,omitempty"`
+	IdentityId    *int    `json:"identity_id,omitempty"`
+	Attempts      int     `json:"attempts,omitempty"`
+	CreatedAt     int64   `json:"created_at,omitempty"`
+	UpdatedAt     int64   `json:"updated_at,omitempty"`
+	RetiredAt     int64   `json:"retired_at,omitempty"`
+}
+
+type channelSyncLogSettlementContext struct {
+	DueAt               int64  `json:"due_at"`
+	EffectiveDueAt      int64  `json:"effective_due_at"`
+	CompletedAt         *int64 `json:"completed_at,omitempty"`
+	StableSince         *int64 `json:"stable_since,omitempty"`
+	LastAttemptAt       *int64 `json:"last_attempt_at,omitempty"`
+	RemoteDisabled      bool   `json:"remote_disabled"`
+	RemoteActive        bool   `json:"remote_active"`
+	UsageFinalEffective bool   `json:"usage_final_effective"`
+	FallbackSettle      bool   `json:"fallback_settle"`
+	Settled             bool   `json:"settled"`
+	FirstSettled        bool   `json:"first_settled"`
+	Finalized           bool   `json:"finalized"`
+}
+
+func trimLongSyncStrings(v any, maxRunes int, depth int) any {
+	if v == nil || depth > 12 {
+		return v
+	}
+	switch val := v.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(val))
+		for k, item := range val {
+			out[k] = trimLongSyncStrings(item, maxRunes, depth+1)
+		}
+		return out
+	case []any:
+		out := make([]any, len(val))
+		for i, item := range val {
+			out[i] = trimLongSyncStrings(item, maxRunes, depth+1)
+		}
+		return out
+	case string:
+		runes := []rune(val)
+		if len(runes) <= maxRunes {
+			return val
+		}
+		return string(runes[:maxRunes]) + "...[truncated]"
+	default:
+		return v
+	}
+}
+
+func encodeChannelSyncDetails(details map[string]any) model.LongText {
+	if len(details) == 0 {
+		return ""
+	}
+	raw, err := common.Marshal(details)
+	if err != nil {
+		return ""
+	}
+	if len(raw) <= maxChannelSyncDetailsBytes {
+		return model.LongText(raw)
+	}
+	trimmed := make(map[string]any, len(details)+1)
+	for k, v := range details {
+		trimmed[k] = trimLongSyncStrings(v, 2048, 0)
+	}
+	trimmed["_truncated"] = true
+	if raw, err = common.Marshal(trimmed); err == nil && len(raw) <= maxChannelSyncDetailsBytes {
+		return model.LongText(raw)
+	}
+	compact := make(map[string]any, len(trimmed))
+	for k, v := range trimmed {
+		if k == "remote_channel" {
+			compact[k] = map[string]any{"_truncated": true}
+			continue
+		}
+		compact[k] = v
+	}
+	compact["_truncated"] = true
+	if raw, err = common.Marshal(compact); err == nil {
+		return model.LongText(raw)
+	}
+	return ""
+}
+
+func buildChannelSyncDetails(
+	fetch ChannelStatsFetch,
+	stats *ChannelStats,
+	local channelSyncLogLocalContext,
+	settlement *channelSyncLogSettlementContext,
+) model.LongText {
+	details := make(map[string]any, 7)
+	if local.Phase != "" {
+		details["sync_phase"] = local.Phase
+	}
+
+	fetchInfo := make(map[string]any, 7)
+	if fetch.HTTPStatus > 0 {
+		fetchInfo["http_status"] = fetch.HTTPStatus
+	}
+	if fetch.FetchedAtMs > 0 {
+		fetchInfo["fetched_at_ms"] = fetch.FetchedAtMs
+	} else if stats != nil && stats.FetchedAtMs > 0 {
+		fetchInfo["fetched_at_ms"] = stats.FetchedAtMs
+	}
+	if fetch.LatencyMs > 0 {
+		fetchInfo["latency_ms"] = fetch.LatencyMs
+	} else if stats != nil && stats.LatencyMs > 0 {
+		fetchInfo["latency_ms"] = stats.LatencyMs
+	}
+	if fetch.NotFound {
+		fetchInfo["not_found"] = true
+	}
+	if fetch.RetryAfter != "" {
+		fetchInfo["retry_after"] = fetch.RetryAfter
+	}
+	if strings.TrimSpace(fetch.Error) != "" {
+		fetchInfo["error"] = strings.TrimSpace(fetch.Error)
+	}
+	if fetch.ResponseBody != nil {
+		fetchInfo["response_body"] = fetch.ResponseBody
+	}
+	if len(fetchInfo) > 0 {
+		details["fetch"] = fetchInfo
+	}
+
+	if stats != nil {
+		parsed := map[string]any{
+			"usage_final":        stats.UsageFinal,
+			"activation_pending": stats.ActivationPending,
+		}
+		if stats.Group != "" {
+			parsed["remote_group"] = stats.Group
+		}
+		if stats.RawStatus != nil {
+			parsed["remote_status_raw"] = *stats.RawStatus
+		}
+		if stats.Status != nil {
+			parsed["remote_status"] = *stats.Status
+		}
+		if stats.UsedQuota != nil {
+			parsed["used_quota"] = *stats.UsedQuota
+		}
+		if stats.UsageSnapshotMs != nil {
+			parsed["usage_snapshot_ms"] = *stats.UsageSnapshotMs
+		}
+		if stats.RawBanReason != nil {
+			parsed["ban_reason_raw"] = *stats.RawBanReason
+		}
+		if stats.BanReason != nil {
+			parsed["ban_reason"] = *stats.BanReason
+		}
+		if stats.RawBanTime != nil {
+			parsed["ban_time_raw"] = *stats.RawBanTime
+		}
+		if stats.BanTime != nil {
+			parsed["ban_time"] = *stats.BanTime
+		}
+		if stats.RemoteMessage != "" {
+			parsed["remote_message"] = stats.RemoteMessage
+		}
+		details["parsed"] = parsed
+	}
+
+	details["local"] = local
+	if settlement != nil {
+		details["settlement"] = settlement
+	}
+	if stats != nil && len(stats.RawChannel) > 0 {
+		details["remote_channel"] = stats.RawChannel
+	}
+	if stats != nil && stats.GatewaySummary != nil {
+		details["security_gateway_summary"] = stats.GatewaySummary
+	}
+	return encodeChannelSyncDetails(details)
+}
+
 func buildChannelSyncLog(
 	syncedAt int64,
 	channelID int,
@@ -1729,9 +1915,11 @@ func buildChannelSyncLog(
 	prevQuota *int64,
 	prevBanReason *string,
 	prevBanTime *int64,
+	fetch ChannelStatsFetch,
 	stats *ChannelStats,
 	eventOverride string,
-	fetchErr string,
+	local channelSyncLogLocalContext,
+	settlement *channelSyncLogSettlementContext,
 ) (model.DispatchChannelSyncLog, bool) {
 	if stats == nil {
 		if eventOverride == model.DispatchChannelEventFinalized {
@@ -1748,10 +1936,11 @@ func buildChannelSyncLog(
 				UsedQuota:       cloneInt64Ptr(prevQuota),
 				BanReason:       ptrStringValue(prevBanReason),
 				BanTime:         cloneInt64Ptr(prevBanTime),
-				ErrorMessage:    fetchErr,
+				ErrorMessage:    fetch.Error,
+				Details:         buildChannelSyncDetails(fetch, nil, local, settlement),
 			}, true
 		}
-		errMsg := strings.TrimSpace(fetchErr)
+		errMsg := strings.TrimSpace(fetch.Error)
 		if errMsg == "" {
 			errMsg = "Failed to fetch downstream channel stats"
 		}
@@ -1766,6 +1955,7 @@ func buildChannelSyncLog(
 			Event:           model.DispatchChannelEventFetchFailed,
 			PrevUsedQuota:   cloneInt64Ptr(prevQuota),
 			ErrorMessage:    errMsg,
+			Details:         buildChannelSyncDetails(fetch, nil, local, settlement),
 		}, true
 	}
 	delta := computeUsageSyncDelta(prevQuota, stats.UsedQuota)
@@ -1804,6 +1994,7 @@ func buildChannelSyncLog(
 		RemoteStatus:      cloneIntPtr(stats.Status),
 		BanReason:         ptrStringValue(stats.BanReason),
 		BanTime:           cloneInt64Ptr(stats.BanTime),
+		Details:           buildChannelSyncDetails(fetch, stats, local, settlement),
 	}, true
 }
 
@@ -1900,6 +2091,14 @@ func (r *Runner) UsageSync(ctx context.Context, cfg model.DispatchConfig, force 
 			} else {
 				fetch = ChannelStatsFetch{Error: SafeFailure(cErr)}
 			}
+			localHist := channelSyncLogLocalContext{
+				Phase:         "live_history",
+				PrevStatus:    h.Status,
+				PrevBanReason: h.BanReason,
+				PrevBanTime:   cloneInt64Ptr(h.BanTime),
+				HistoryId:     h.Id,
+				RetiredAt:     h.RetiredAt,
+			}
 			stats := fetch.Stats
 			if stats == nil && fetch.NotFound {
 				delStats := deletedChannelDisabledStats(h.UsedQuota, h.BanReason, h.BanTime, fetch.Error, syncedAt)
@@ -1908,14 +2107,16 @@ func (r *Runner) UsageSync(ctx context.Context, cfg model.DispatchConfig, force 
 				if fErr := model.FinalizeDispatchSettlement(h.Downstream, h.RemoteChannelId, syncedAt); fErr == nil {
 					report.Finalized++
 				}
-				if entry, ok := buildChannelSyncLog(syncedAt, masterID, h.Downstream, h.DownstreamGroup, h.RemoteChannelId, "dispatch_history", h.UsedQuota, h.BanReason, h.BanTime, delStats, model.DispatchChannelEventFinalized, ""); ok {
+				localHist.NextStatus = "dead"
+				if entry, ok := buildChannelSyncLog(syncedAt, masterID, h.Downstream, h.DownstreamGroup, h.RemoteChannelId, "dispatch_history", h.UsedQuota, h.BanReason, h.BanTime, fetch, delStats, model.DispatchChannelEventFinalized, localHist, nil); ok {
 					report.ChannelLogs = append(report.ChannelLogs, entry)
 				}
 				continue
 			}
 			observations[key] = stats
 			if stats == nil {
-				if entry, ok := buildChannelSyncLog(syncedAt, masterID, h.Downstream, h.DownstreamGroup, h.RemoteChannelId, "dispatch_history", h.UsedQuota, h.BanReason, h.BanTime, nil, "", fetch.Error); ok {
+				localHist.NextStatus = h.Status
+				if entry, ok := buildChannelSyncLog(syncedAt, masterID, h.Downstream, h.DownstreamGroup, h.RemoteChannelId, "dispatch_history", h.UsedQuota, h.BanReason, h.BanTime, fetch, nil, "", localHist, nil); ok {
 					report.ChannelLogs = append(report.ChannelLogs, entry)
 				}
 				continue
@@ -1933,7 +2134,8 @@ func (r *Runner) UsageSync(ctx context.Context, cfg model.DispatchConfig, force 
 					recomputeCIDs[masterID] = true
 				}
 			}
-			if entry, ok := buildChannelSyncLog(syncedAt, masterID, h.Downstream, h.DownstreamGroup, h.RemoteChannelId, "dispatch_history", h.UsedQuota, h.BanReason, h.BanTime, stats, eventOverride, ""); ok {
+			localHist.NextStatus = nextStatus
+			if entry, ok := buildChannelSyncLog(syncedAt, masterID, h.Downstream, h.DownstreamGroup, h.RemoteChannelId, "dispatch_history", h.UsedQuota, h.BanReason, h.BanTime, fetch, stats, eventOverride, localHist, nil); ok {
 				report.ChannelLogs = append(report.ChannelLogs, entry)
 			}
 		}
@@ -1976,6 +2178,17 @@ func (r *Runner) UsageSync(ctx context.Context, cfg model.DispatchConfig, force 
 			} else {
 				fetch = ChannelStatsFetch{Error: SafeFailure(cErr)}
 			}
+			localLeg := channelSyncLogLocalContext{
+				Phase:         "live_mapping",
+				PrevStatus:    leg.Status,
+				PrevBanReason: leg.BanReason,
+				PrevBanTime:   cloneInt64Ptr(leg.BanTime),
+				MappingId:     leg.Id,
+				IdentityId:    cloneIntPtr(leg.IdentityId),
+				Attempts:      leg.Attempts,
+				CreatedAt:     leg.CreatedAt,
+				UpdatedAt:     leg.UpdatedAt,
+			}
 			stats := fetch.Stats
 			if stats == nil && fetch.NotFound {
 				delStats := deletedChannelDisabledStats(leg.UsedQuota, leg.BanReason, leg.BanTime, fetch.Error, syncedAt)
@@ -1985,14 +2198,16 @@ func (r *Runner) UsageSync(ctx context.Context, cfg model.DispatchConfig, force 
 				if fErr := model.FinalizeDispatchSettlement(leg.Downstream, *rid, syncedAt); fErr == nil {
 					report.Finalized++
 				}
-				if entry, ok := buildChannelSyncLog(syncedAt, masterID, leg.Downstream, leg.DownstreamGroup, *rid, "dispatch", leg.UsedQuota, leg.BanReason, leg.BanTime, delStats, model.DispatchChannelEventFinalized, ""); ok {
+				localLeg.NextStatus = "dead"
+				if entry, ok := buildChannelSyncLog(syncedAt, masterID, leg.Downstream, leg.DownstreamGroup, *rid, "dispatch", leg.UsedQuota, leg.BanReason, leg.BanTime, fetch, delStats, model.DispatchChannelEventFinalized, localLeg, nil); ok {
 					report.ChannelLogs = append(report.ChannelLogs, entry)
 				}
 				continue
 			}
 			observations[key] = stats
 			if stats == nil {
-				if entry, ok := buildChannelSyncLog(syncedAt, masterID, leg.Downstream, leg.DownstreamGroup, *rid, "dispatch", leg.UsedQuota, leg.BanReason, leg.BanTime, nil, "", fetch.Error); ok {
+				localLeg.NextStatus = leg.Status
+				if entry, ok := buildChannelSyncLog(syncedAt, masterID, leg.Downstream, leg.DownstreamGroup, *rid, "dispatch", leg.UsedQuota, leg.BanReason, leg.BanTime, fetch, nil, "", localLeg, nil); ok {
 					report.ChannelLogs = append(report.ChannelLogs, entry)
 				}
 				continue
@@ -2003,14 +2218,16 @@ func (r *Runner) UsageSync(ctx context.Context, cfg model.DispatchConfig, force 
 			}
 			eventOverride := ""
 			markedDead := stats.Status != nil && (*stats.Status == 2 || *stats.Status == 3) && !stats.ActivationPending
+			localLeg.NextStatus = "ok"
 			if markedDead {
 				_ = model.MarkDispatchDead(masterID, leg.Downstream, leg.DownstreamGroup)
 				eventOverride = model.DispatchChannelEventMarkedDead
+				localLeg.NextStatus = "dead"
 			}
 			if !equalInt64Ptr(leg.UsedQuota, stats.UsedQuota) || markedDead {
 				recomputeCIDs[masterID] = true
 			}
-			if entry, ok := buildChannelSyncLog(syncedAt, masterID, leg.Downstream, leg.DownstreamGroup, *rid, "dispatch", leg.UsedQuota, leg.BanReason, leg.BanTime, stats, eventOverride, ""); ok {
+			if entry, ok := buildChannelSyncLog(syncedAt, masterID, leg.Downstream, leg.DownstreamGroup, *rid, "dispatch", leg.UsedQuota, leg.BanReason, leg.BanTime, fetch, stats, eventOverride, localLeg, nil); ok {
 				report.ChannelLogs = append(report.ChannelLogs, entry)
 			}
 		}
@@ -2046,6 +2263,21 @@ func (r *Runner) UsageSync(ctx context.Context, cfg model.DispatchConfig, force 
 		} else {
 			fetch = ChannelStatsFetch{Error: SafeFailure(cErr)}
 		}
+		localDead := channelSyncLogLocalContext{
+			Phase:         "dead_settlement",
+			PrevStatus:    "dead",
+			NextStatus:    "dead",
+			PrevBanReason: h.BanReason,
+			PrevBanTime:   cloneInt64Ptr(h.BanTime),
+			HistoryId:     h.HistoryId,
+		}
+		settlementCtx := &channelSyncLogSettlementContext{
+			DueAt:          h.SettlementDueAt,
+			EffectiveDueAt: due,
+			CompletedAt:    cloneInt64Ptr(h.SettlementCompletedAt),
+			StableSince:    cloneInt64Ptr(h.SettlementStableSince),
+			LastAttemptAt:  cloneInt64Ptr(h.SettlementLastAttemptAt),
+		}
 		stats := fetch.Stats
 		if stats == nil && fetch.NotFound {
 			delStats := deletedChannelDisabledStats(h.UsedQuota, h.BanReason, h.BanTime, fetch.Error, nowSec)
@@ -2060,7 +2292,9 @@ func (r *Runner) UsageSync(ctx context.Context, cfg model.DispatchConfig, force 
 			if fErr := model.FinalizeDispatchSettlement(h.Downstream, h.RemoteChannelId, nowSec); fErr == nil {
 				report.Finalized++
 				report.DeadRefreshed++
-				if entry, ok := buildChannelSyncLog(syncedAt, h.ChannelId, h.Downstream, h.DownstreamGroup, h.RemoteChannelId, h.SourceTable, h.UsedQuota, h.BanReason, h.BanTime, delStats, model.DispatchChannelEventFinalized, ""); ok {
+				settlementCtx.RemoteDisabled = true
+				settlementCtx.Finalized = true
+				if entry, ok := buildChannelSyncLog(syncedAt, h.ChannelId, h.Downstream, h.DownstreamGroup, h.RemoteChannelId, h.SourceTable, h.UsedQuota, h.BanReason, h.BanTime, fetch, delStats, model.DispatchChannelEventFinalized, localDead, settlementCtx); ok {
 					report.ChannelLogs = append(report.ChannelLogs, entry)
 				}
 				continue
@@ -2070,7 +2304,7 @@ func (r *Runner) UsageSync(ctx context.Context, cfg model.DispatchConfig, force 
 		if stats == nil {
 			_ = model.RecordDispatchSettlementAttempt(h.Downstream, h.RemoteChannelId, nowSec)
 			report.DeadFailed++
-			if entry, ok := buildChannelSyncLog(syncedAt, h.ChannelId, h.Downstream, h.DownstreamGroup, h.RemoteChannelId, h.SourceTable, h.UsedQuota, h.BanReason, h.BanTime, nil, "", fetch.Error); ok {
+			if entry, ok := buildChannelSyncLog(syncedAt, h.ChannelId, h.Downstream, h.DownstreamGroup, h.RemoteChannelId, h.SourceTable, h.UsedQuota, h.BanReason, h.BanTime, fetch, nil, "", localDead, settlementCtx); ok {
 				report.ChannelLogs = append(report.ChannelLogs, entry)
 			}
 			continue
@@ -2094,6 +2328,11 @@ func (r *Runner) UsageSync(ctx context.Context, cfg model.DispatchConfig, force 
 		// land and reset the 7-day countdown. Do not reopen already-settled rows on transient !usageFinal.
 		const deadUsageFinalFallbackSeconds int64 = 24 * 3600
 		fallbackSettle := fetchedSec >= due+deadUsageFinalFallbackSeconds
+		settlementCtx.EffectiveDueAt = due
+		settlementCtx.RemoteDisabled = remoteDisabled
+		settlementCtx.RemoteActive = remoteActive
+		settlementCtx.UsageFinalEffective = usageFinal
+		settlementCtx.FallbackSettle = fallbackSettle
 		if dispatchStatsChanged(h.UsedQuota, h.BanReason, h.BanTime, stats) {
 			if h.SourceTable == "dispatch_history" {
 				_ = model.UpdateDispatchHistoryStats(h.HistoryId, stats.UsedQuota, stats.BanReason, stats.BanTime, "dead")
@@ -2107,6 +2346,7 @@ func (r *Runner) UsageSync(ctx context.Context, cfg model.DispatchConfig, force 
 				report.Reactivated += int(n)
 				if n > 0 {
 					eventOverride = model.DispatchChannelEventReactivated
+					localDead.NextStatus = "ok"
 					recomputeCIDs[h.ChannelId] = true
 				}
 			}
@@ -2120,19 +2360,22 @@ func (r *Runner) UsageSync(ctx context.Context, cfg model.DispatchConfig, force 
 			finalized, firstSettled, sErr := model.SettleDispatchUsage(h.Downstream, h.RemoteChannelId, nowSec, usageChanged)
 			if sErr == nil {
 				report.Settled++
+				settlementCtx.Settled = true
+				settlementCtx.FirstSettled = firstSettled
+				settlementCtx.Finalized = finalized
 				switch {
 				case finalized:
 					report.Finalized++
 					if eventOverride == "" {
 						eventOverride = model.DispatchChannelEventFinalized
 					}
-				case usageChanged:
-					if eventOverride == "" {
-						eventOverride = model.DispatchChannelEventQuotaChanged
-					}
 				case firstSettled:
 					if eventOverride == "" {
 						eventOverride = model.DispatchChannelEventSettled
+					}
+				default:
+					if eventOverride == "" {
+						eventOverride = model.DispatchChannelEventPostBanMonitor
 					}
 				}
 			}
@@ -2140,8 +2383,15 @@ func (r *Runner) UsageSync(ctx context.Context, cfg model.DispatchConfig, force 
 			// Advance last_attempt_at even when settlement is not ready (e.g. UsageFinal=false)
 			// so persistent dead-queue ordering rotates past this channel instead of starving older ones.
 			_ = model.RecordDispatchSettlementAttempt(h.Downstream, h.RemoteChannelId, nowSec)
+			if remoteDisabled && eventOverride == "" {
+				if fetchedSec < due {
+					eventOverride = model.DispatchChannelEventBanRecheck
+				} else {
+					eventOverride = model.DispatchChannelEventPostBanMonitor
+				}
+			}
 		}
-		if entry, ok := buildChannelSyncLog(syncedAt, h.ChannelId, h.Downstream, h.DownstreamGroup, h.RemoteChannelId, h.SourceTable, h.UsedQuota, h.BanReason, h.BanTime, stats, eventOverride, ""); ok {
+		if entry, ok := buildChannelSyncLog(syncedAt, h.ChannelId, h.Downstream, h.DownstreamGroup, h.RemoteChannelId, h.SourceTable, h.UsedQuota, h.BanReason, h.BanTime, fetch, stats, eventOverride, localDead, settlementCtx); ok {
 			report.ChannelLogs = append(report.ChannelLogs, entry)
 		}
 	}
@@ -2525,10 +2775,62 @@ func (r *Runner) persistSyncLog(entry *model.DispatchSyncLog, channelLogs []mode
 				remotePairs = append(remotePairs, [2]any{channelLogs[i].Downstream, channelLogs[i].RemoteChannelId})
 			}
 		}
-		chNames, remoteNames := model.LookupDispatchChannelAndRemoteNames(chIDs, remotePairs)
+		chMeta, remoteNames := model.LookupDispatchChannelMetaAndRemoteNames(chIDs, remotePairs)
 		for i := range channelLogs {
-			if name := chNames[channelLogs[i].ChannelId]; name != "" {
-				channelLogs[i].ChannelName = name
+			if meta, ok := chMeta[channelLogs[i].ChannelId]; ok {
+				if meta.Name != "" {
+					channelLogs[i].ChannelName = meta.Name
+				}
+				masterInfo := map[string]any{
+					"type":       meta.Type,
+					"status":     meta.Status,
+					"used_quota": meta.UsedQuota,
+				}
+				if meta.Group != "" {
+					masterInfo["group"] = meta.Group
+				}
+				if meta.Tag != nil && strings.TrimSpace(*meta.Tag) != "" {
+					masterInfo["tag"] = *meta.Tag
+				}
+				if meta.Balance != 0 {
+					masterInfo["balance"] = meta.Balance
+				}
+				if meta.CreatedTime > 0 {
+					masterInfo["created_time"] = meta.CreatedTime
+				}
+				if meta.TestTime > 0 {
+					masterInfo["test_time"] = meta.TestTime
+				}
+				if meta.ResponseTime > 0 {
+					masterInfo["response_time"] = meta.ResponseTime
+				}
+				if meta.Priority != nil {
+					masterInfo["priority"] = *meta.Priority
+				}
+				if meta.Weight != nil {
+					masterInfo["weight"] = *meta.Weight
+				}
+				if meta.AutoBan != nil {
+					masterInfo["auto_ban"] = *meta.AutoBan
+				}
+				if meta.Remark != nil && strings.TrimSpace(*meta.Remark) != "" {
+					masterInfo["remark"] = *meta.Remark
+				}
+				if strings.TrimSpace(meta.OtherInfo) != "" {
+					masterInfo["other_info"] = sanitizeDownstreamValue(meta.OtherInfo, "other_info", 0)
+				}
+				if meta.AzureMeta != nil && strings.TrimSpace(*meta.AzureMeta) != "" {
+					masterInfo["azure_meta"] = sanitizeDownstreamValue(*meta.AzureMeta, "azure_meta", 0)
+				}
+				var detailsMap map[string]any
+				if channelLogs[i].Details != "" {
+					_ = common.UnmarshalJsonStr(string(channelLogs[i].Details), &detailsMap)
+				}
+				if detailsMap == nil {
+					detailsMap = make(map[string]any, 1)
+				}
+				detailsMap["master_channel"] = masterInfo
+				channelLogs[i].Details = encodeChannelSyncDetails(detailsMap)
 			}
 			if channelLogs[i].RemoteChannelName == "" {
 				if rn := remoteNames[channelLogs[i].Downstream+"\x00"+strconv.Itoa(channelLogs[i].RemoteChannelId)]; rn != "" {

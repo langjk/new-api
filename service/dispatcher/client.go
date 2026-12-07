@@ -30,23 +30,45 @@ type CreateResult struct {
 	Uncertain bool
 }
 
+type GatewaySummaryFetch struct {
+	HTTPStatus int            `json:"http_status,omitempty"`
+	OK         bool           `json:"ok"`
+	Pending    bool           `json:"pending"`
+	LatencyMs  int64          `json:"latency_ms,omitempty"`
+	Error      string         `json:"error,omitempty"`
+	Item       map[string]any `json:"item,omitempty"`
+	Raw        any            `json:"raw,omitempty"`
+}
+
 type ChannelStats struct {
 	UsedQuota         *int64
 	Status            *int
+	RawStatus         *int
 	BanReason         *string
+	RawBanReason      *string
 	BanTime           *int64
+	RawBanTime        *int64
 	UsageFinal        bool
 	UsageSnapshotMs   *int64
 	ActivationPending bool
 	Name              string
 	Group             string
 	FetchedAtMs       int64
+	LatencyMs         int64
+	RemoteMessage     string
+	RawChannel        map[string]any
+	GatewaySummary    *GatewaySummaryFetch
 }
 
 type ChannelStatsFetch struct {
-	Stats    *ChannelStats
-	NotFound bool
-	Error    string
+	Stats        *ChannelStats
+	NotFound     bool
+	Error        string
+	HTTPStatus   int
+	RetryAfter   string
+	FetchedAtMs  int64
+	LatencyMs    int64
+	ResponseBody any
 }
 
 type AzureProbeResult struct {
@@ -553,20 +575,126 @@ func formatHTTPError(statusCode int, data []byte) (string, bool) {
 	return base, notFound
 }
 
+func isSensitiveSyncKey(key string) bool {
+	k := strings.ToLower(strings.TrimSpace(key))
+	if k == "" {
+		return false
+	}
+	switch k {
+	case "key", "keys", "api_key", "apikey", "access_key", "secret_key", "private_key", "private_key_id",
+		"secret", "client_secret", "signing_secret", "token", "access_token", "refresh_token", "id_token",
+		"auth_token", "password", "passwd", "pwd", "authorization", "proxy-authorization", "cookie",
+		"set-cookie", "session", "session_id", "x-api-key", "x-goog-api-key", "credentials",
+		"service_account", "vertex_credentials", "aws_secret_access_key", "aws_access_key_id", "sk":
+		return true
+	}
+	for _, suffix := range []string{"_secret", "_password", "_passwd", "_api_key", "_access_key", "_secret_key", "_private_key", "_token"} {
+		if strings.HasSuffix(k, suffix) {
+			return true
+		}
+	}
+	return false
+}
+
+func isEmbeddedJSONKey(key string) bool {
+	switch strings.ToLower(strings.TrimSpace(key)) {
+	case "other_info", "setting", "channel_info", "security_gateway", "model_mapping",
+		"status_code_mapping", "param_override", "header_override", "azure_meta",
+		"dispatch_info", "channel_display_quota":
+		return true
+	default:
+		return false
+	}
+}
+
+func sanitizeSyncString(s string) string {
+	trimmed := strings.TrimSpace(s)
+	if trimmed == "" {
+		return s
+	}
+	if strings.HasPrefix(strings.ToLower(trimmed), "bearer ") {
+		return "[REDACTED]"
+	}
+	if strings.Contains(trimmed, "://") && strings.Contains(trimmed, "@") {
+		if parsed, err := url.Parse(trimmed); err == nil && parsed.User != nil {
+			parsed.User = url.User("REDACTED")
+			return parsed.String()
+		}
+	}
+	return s
+}
+
+func sanitizeDownstreamValue(v any, key string, depth int) any {
+	if v == nil || depth > 12 {
+		return v
+	}
+	if isSensitiveSyncKey(key) {
+		if s, ok := v.(string); ok && strings.TrimSpace(s) == "" {
+			return ""
+		}
+		return "[REDACTED]"
+	}
+	switch val := v.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(val))
+		for k, item := range val {
+			out[k] = sanitizeDownstreamValue(item, k, depth+1)
+		}
+		return out
+	case []any:
+		out := make([]any, len(val))
+		for i, item := range val {
+			out[i] = sanitizeDownstreamValue(item, "", depth+1)
+		}
+		return out
+	case string:
+		trimmed := strings.TrimSpace(val)
+		if isEmbeddedJSONKey(key) && trimmed != "" && (trimmed[0] == '{' || trimmed[0] == '[') {
+			var decoded any
+			if common.UnmarshalJsonStr(trimmed, &decoded) == nil && decoded != nil {
+				return sanitizeDownstreamValue(decoded, "", depth+1)
+			}
+		}
+		return sanitizeSyncString(val)
+	default:
+		return v
+	}
+}
+
+func sanitizeRawResponseBody(data []byte) any {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 {
+		return nil
+	}
+	var parsed any
+	if common.Unmarshal(trimmed, &parsed) == nil && parsed != nil {
+		return sanitizeDownstreamValue(parsed, "", 0)
+	}
+	return sanitizeSyncString(truncateString(string(trimmed), 2048))
+}
+
 func (c *DownstreamClient) GetChannelStats(ctx context.Context, channelID int) *ChannelStats {
 	return c.FetchChannelStats(ctx, channelID).Stats
 }
 
 func (c *DownstreamClient) FetchChannelStats(ctx context.Context, channelID int) ChannelStatsFetch {
-	startedMs := time.Now().UnixMilli()
+	started := time.Now()
+	startedMs := started.UnixMilli()
 	resp, data, err := c.usageGet(ctx, fmt.Sprintf("%s/api/channel/%d", c.baseURL, channelID), 20*time.Second)
+	latencyMs := max(0, time.Since(started).Milliseconds())
 	if err != nil || resp.StatusCode >= 400 {
 		var warn string
 		notFound := false
+		httpStatus := 0
+		retryAfter := ""
+		var respBody any
 		if err != nil {
 			warn = SafeFailure(err)
 		} else {
+			httpStatus = resp.StatusCode
+			retryAfter = strings.TrimSpace(resp.Header.Get("Retry-After"))
 			warn, notFound = formatHTTPError(resp.StatusCode, data)
+			respBody = sanitizeRawResponseBody(data)
 		}
 		if c.supplierQuota {
 			c.usageMu.Lock()
@@ -577,11 +705,28 @@ func (c *DownstreamClient) FetchChannelStats(ctx context.Context, channelID int)
 				common.SysLog(common.LogText("supplier usage read failed: %s", warn))
 			}
 		}
-		return ChannelStatsFetch{NotFound: notFound, Error: warn}
+		return ChannelStatsFetch{
+			NotFound:     notFound,
+			Error:        warn,
+			HTTPStatus:   httpStatus,
+			RetryAfter:   retryAfter,
+			FetchedAtMs:  startedMs,
+			LatencyMs:    latencyMs,
+			ResponseBody: respBody,
+		}
 	}
+	httpStatus := resp.StatusCode
+	retryAfter := strings.TrimSpace(resp.Header.Get("Retry-After"))
 	var body map[string]any
 	if err := common.Unmarshal(data, &body); err != nil || body == nil {
-		return ChannelStatsFetch{Error: "下游返回非 JSON 响应"}
+		return ChannelStatsFetch{
+			Error:        "下游返回非 JSON 响应",
+			HTTPStatus:   httpStatus,
+			RetryAfter:   retryAfter,
+			FetchedAtMs:  startedMs,
+			LatencyMs:    latencyMs,
+			ResponseBody: sanitizeRawResponseBody(data),
+		}
 	}
 	if ok, _ := body["success"].(bool); !ok {
 		msg, _ := body["message"].(string)
@@ -590,15 +735,37 @@ func (c *DownstreamClient) FetchChannelStats(ctx context.Context, channelID int)
 		if cleaned == "" {
 			cleaned = "下游返回 success=false"
 		}
-		return ChannelStatsFetch{NotFound: notFound, Error: cleaned}
+		return ChannelStatsFetch{
+			NotFound:     notFound,
+			Error:        cleaned,
+			HTTPStatus:   httpStatus,
+			RetryAfter:   retryAfter,
+			FetchedAtMs:  startedMs,
+			LatencyMs:    latencyMs,
+			ResponseBody: sanitizeDownstreamValue(body, "", 0),
+		}
 	}
 	chData, ok := body["data"].(map[string]any)
 	if !ok {
-		return ChannelStatsFetch{Error: "下游返回缺少 data 字段"}
+		return ChannelStatsFetch{
+			Error:        "下游返回缺少 data 字段",
+			HTTPStatus:   httpStatus,
+			RetryAfter:   retryAfter,
+			FetchedAtMs:  startedMs,
+			LatencyMs:    latencyMs,
+			ResponseBody: sanitizeDownstreamValue(body, "", 0),
+		}
 	}
 	gotID, okID := parseJSONInt(chData["id"])
 	if !okID || gotID != channelID {
-		return ChannelStatsFetch{Error: "下游返回渠道 ID 不匹配"}
+		return ChannelStatsFetch{
+			Error:        "下游返回渠道 ID 不匹配",
+			HTTPStatus:   httpStatus,
+			RetryAfter:   retryAfter,
+			FetchedAtMs:  startedMs,
+			LatencyMs:    latencyMs,
+			ResponseBody: sanitizeDownstreamValue(body, "", 0),
+		}
 	}
 	if c.supplierQuota {
 		c.usageMu.Lock()
@@ -616,8 +783,11 @@ func (c *DownstreamClient) FetchChannelStats(ctx context.Context, channelID int)
 	}
 
 	var status *int
+	var rawStatus *int
 	if st, okSt := parseJSONInt(chData["status"]); okSt {
 		status = &st
+		rawSt := st
+		rawStatus = &rawSt
 	}
 
 	var baseReason *string
@@ -632,6 +802,16 @@ func (c *DownstreamClient) FetchChannelStats(ctx context.Context, channelID int)
 				banTime = &t
 			}
 		}
+	}
+	var rawBanReason *string
+	if baseReason != nil {
+		r := *baseReason
+		rawBanReason = &r
+	}
+	var rawBanTime *int64
+	if banTime != nil {
+		t := *banTime
+		rawBanTime = &t
 	}
 
 	var reason *string
@@ -650,14 +830,16 @@ func (c *DownstreamClient) FetchChannelStats(ctx context.Context, channelID int)
 	}
 
 	pending := activationPending(chData)
+	var gwSummary *GatewaySummaryFetch
 	if c.gatewaySummary && status != nil && (*status == 2 || *status == 3) {
-		gwPending, okGW := c.gatewayPending(ctx, channelID)
-		if !okGW {
+		gw := c.fetchGatewaySummary(ctx, channelID)
+		gwSummary = &gw
+		if !gw.OK {
 			status = nil
 			reason = nil
 			banTime = nil
 		} else {
-			pending = pending || gwPending
+			pending = pending || gw.Pending
 		}
 	}
 	if pending || (status != nil && *status == 1) {
@@ -666,69 +848,115 @@ func (c *DownstreamClient) FetchChannelStats(ctx context.Context, channelID int)
 	}
 	name, _ := chData["name"].(string)
 	group, _ := chData["group"].(string)
+	remoteMsg, _ := body["message"].(string)
+	rawChannel, _ := sanitizeDownstreamValue(chData, "", 0).(map[string]any)
 	return ChannelStatsFetch{
 		Stats: &ChannelStats{
 			UsedQuota:         usedQuota,
 			Status:            status,
+			RawStatus:         rawStatus,
 			BanReason:         reason,
+			RawBanReason:      rawBanReason,
 			BanTime:           banTime,
+			RawBanTime:        rawBanTime,
 			UsageFinal:        usageFinal,
 			UsageSnapshotMs:   usageSnapshotMs,
 			ActivationPending: pending,
 			Name:              name,
 			Group:             group,
 			FetchedAtMs:       startedMs,
+			LatencyMs:         latencyMs,
+			RemoteMessage:     strings.TrimSpace(remoteMsg),
+			RawChannel:        rawChannel,
+			GatewaySummary:    gwSummary,
 		},
+		HTTPStatus:  httpStatus,
+		RetryAfter:  retryAfter,
+		FetchedAtMs: startedMs,
+		LatencyMs:   latencyMs,
 	}
 }
 
-func (c *DownstreamClient) gatewayPending(ctx context.Context, channelID int) (bool, bool) {
+func (c *DownstreamClient) fetchGatewaySummary(ctx context.Context, channelID int) GatewaySummaryFetch {
+	started := time.Now()
 	q := url.Values{}
 	q.Set("channel_ids", strconv.Itoa(channelID))
 	resp, data, err := c.usageGet(ctx, c.baseURL+"/api/channel/security_gateway/summary?"+q.Encode(), 20*time.Second)
-	if err != nil || resp.StatusCode >= 400 {
-		return false, false
+	latencyMs := max(0, time.Since(started).Milliseconds())
+	if err != nil {
+		return GatewaySummaryFetch{
+			LatencyMs: latencyMs,
+			Error:     SafeFailure(err),
+		}
+	}
+	result := GatewaySummaryFetch{
+		HTTPStatus: resp.StatusCode,
+		LatencyMs:  latencyMs,
+	}
+	if resp.StatusCode >= 400 {
+		result.Error, _ = formatHTTPError(resp.StatusCode, data)
+		result.Raw = sanitizeRawResponseBody(data)
+		return result
 	}
 	var body map[string]any
 	if err := common.Unmarshal(data, &body); err != nil || body == nil || body["success"] != true {
-		return false, false
+		result.Raw = sanitizeRawResponseBody(data)
+		if body != nil {
+			if msg, _ := body["message"].(string); strings.TrimSpace(msg) != "" {
+				result.Error = sanitizeRemoteMessage(msg)
+			}
+		}
+		return result
 	}
 	dataObj, ok := body["data"].(map[string]any)
 	if !ok {
-		return false, false
+		result.Raw = sanitizeDownstreamValue(body, "", 0)
+		return result
 	}
 	items, ok := dataObj["items"].([]any)
 	if !ok {
-		return false, false
+		result.Raw = sanitizeDownstreamValue(dataObj, "", 0)
+		return result
 	}
 	if len(items) == 0 {
-		return false, true
+		result.OK = true
+		result.Raw = sanitizeDownstreamValue(dataObj, "", 0)
+		return result
 	}
 	if len(items) != 1 {
-		return false, false
+		result.Raw = sanitizeDownstreamValue(dataObj, "", 0)
+		return result
 	}
 	item, ok := items[0].(map[string]any)
 	if !ok {
-		return false, false
+		result.Raw = sanitizeDownstreamValue(dataObj, "", 0)
+		return result
 	}
 	cid, okID := parseJSONInt(item["channel_id"])
 	if !okID || cid != channelID {
-		return false, false
+		result.Raw = sanitizeDownstreamValue(item, "", 0)
+		return result
 	}
+	result.Item, _ = sanitizeDownstreamValue(item, "", 0).(map[string]any)
 	if item["last_status"] == "failed" || item["binding_status"] == "failed" {
-		return false, true
+		result.OK = true
+		return result
 	}
 	if req, okReq := item["security_gateway_required"].(bool); okReq && !req {
-		return false, true
+		result.OK = true
+		return result
 	}
 	phase, _ := item["phase"].(string)
 	switch phase {
 	case "creating", "replacing", "health_verifying":
-		return true, true
+		result.OK = true
+		result.Pending = true
+		return result
 	case "ready", "active", "disabled_retained", "absent", "releasing":
-		return false, true
+		result.OK = true
+		return result
 	default:
-		return false, false
+		return result
 	}
 }
 

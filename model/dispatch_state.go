@@ -51,13 +51,15 @@ const (
 	DispatchChannelSyncLogRetentionSeconds int64 = 30 * 86400
 	DispatchChannelSyncLogMaxRows                = 200000
 
-	DispatchChannelEventQuotaChanged = "quota_changed"
-	DispatchChannelEventMarkedDead   = "marked_dead"
-	DispatchChannelEventReactivated  = "reactivated"
-	DispatchChannelEventSettled      = "settled"
-	DispatchChannelEventFinalized    = "finalized"
-	DispatchChannelEventBanUpdated   = "ban_updated"
-	DispatchChannelEventFetchFailed  = "fetch_failed"
+	DispatchChannelEventQuotaChanged   = "quota_changed"
+	DispatchChannelEventMarkedDead     = "marked_dead"
+	DispatchChannelEventReactivated    = "reactivated"
+	DispatchChannelEventSettled        = "settled"
+	DispatchChannelEventFinalized      = "finalized"
+	DispatchChannelEventBanUpdated     = "ban_updated"
+	DispatchChannelEventBanRecheck     = "ban_recheck"
+	DispatchChannelEventPostBanMonitor = "post_ban_monitor"
+	DispatchChannelEventFetchFailed    = "fetch_failed"
 )
 
 // DispatchMapping tracks the current delivery state of one (channel, downstream, downstream_group) leg.
@@ -186,27 +188,49 @@ type DispatchSyncLogFilter struct {
 
 // DispatchChannelSyncLog records per-downstream-channel usage/status sync details for Root inspection.
 type DispatchChannelSyncLog struct {
-	Id                int    `json:"id" gorm:"primaryKey;autoIncrement"`
-	SyncLogId         int    `json:"sync_log_id" gorm:"not null;default:0;index"`
-	SyncType          string `json:"sync_type" gorm:"type:varchar(32);not null"`
-	TriggerSource     string `json:"trigger_source" gorm:"type:varchar(16);not null;default:'scheduled'"`
-	SyncedAt          int64  `json:"synced_at" gorm:"type:bigint;not null;index:idx_dcs_synced_at;index:idx_dcs_ds_time,priority:2;index:idx_dcs_channel_time,priority:2"`
-	ChannelId         int    `json:"channel_id" gorm:"not null;index:idx_dcs_channel_time,priority:1"`
-	ChannelName       string `json:"channel_name" gorm:"type:varchar(191);not null;default:''"`
-	Downstream        string `json:"downstream" gorm:"type:varchar(64);not null;index:idx_dcs_ds_time,priority:1"`
-	DownstreamGroup   string `json:"downstream_group" gorm:"type:varchar(191);not null;default:''"`
-	RemoteChannelId   int    `json:"remote_channel_id" gorm:"not null;index"`
-	RemoteChannelName string `json:"remote_channel_name" gorm:"type:varchar(191);not null;default:''"`
-	SourceTable       string `json:"source_table" gorm:"type:varchar(24);not null;default:'dispatch'"`
-	Status            string `json:"status" gorm:"type:varchar(16);not null;index"`
-	Event             string `json:"event" gorm:"type:varchar(32);not null;index"`
-	PrevUsedQuota     *int64 `json:"prev_used_quota" gorm:"type:bigint"`
-	UsedQuota         *int64 `json:"used_quota" gorm:"type:bigint"`
-	DeltaQuota        int64  `json:"delta_quota" gorm:"type:bigint;not null;default:0"`
-	RemoteStatus      *int   `json:"remote_status"`
-	BanReason         string `json:"ban_reason" gorm:"type:text"`
-	BanTime           *int64 `json:"ban_time" gorm:"type:bigint"`
-	ErrorMessage      string `json:"error_message" gorm:"type:text"`
+	Id                int      `json:"id" gorm:"primaryKey;autoIncrement"`
+	SyncLogId         int      `json:"sync_log_id" gorm:"not null;default:0;index"`
+	SyncType          string   `json:"sync_type" gorm:"type:varchar(32);not null"`
+	TriggerSource     string   `json:"trigger_source" gorm:"type:varchar(16);not null;default:'scheduled'"`
+	SyncedAt          int64    `json:"synced_at" gorm:"type:bigint;not null;index:idx_dcs_synced_at;index:idx_dcs_ds_time,priority:2;index:idx_dcs_channel_time,priority:2"`
+	ChannelId         int      `json:"channel_id" gorm:"not null;index:idx_dcs_channel_time,priority:1"`
+	ChannelName       string   `json:"channel_name" gorm:"type:varchar(191);not null;default:''"`
+	Downstream        string   `json:"downstream" gorm:"type:varchar(64);not null;index:idx_dcs_ds_time,priority:1"`
+	DownstreamGroup   string   `json:"downstream_group" gorm:"type:varchar(191);not null;default:''"`
+	RemoteChannelId   int      `json:"remote_channel_id" gorm:"not null;index"`
+	RemoteChannelName string   `json:"remote_channel_name" gorm:"type:varchar(191);not null;default:''"`
+	SourceTable       string   `json:"source_table" gorm:"type:varchar(24);not null;default:'dispatch'"`
+	Status            string   `json:"status" gorm:"type:varchar(16);not null;index"`
+	Event             string   `json:"event" gorm:"type:varchar(32);not null;index"`
+	PrevUsedQuota     *int64   `json:"prev_used_quota" gorm:"type:bigint"`
+	UsedQuota         *int64   `json:"used_quota" gorm:"type:bigint"`
+	DeltaQuota        int64    `json:"delta_quota" gorm:"type:bigint;not null;default:0"`
+	RemoteStatus      *int     `json:"remote_status"`
+	BanReason         string   `json:"ban_reason" gorm:"type:text"`
+	BanTime           *int64   `json:"ban_time" gorm:"type:bigint"`
+	ErrorMessage      string   `json:"error_message" gorm:"type:text"`
+	Details           LongText `json:"details,omitempty"`
+}
+
+// DispatchMasterChannelMeta holds non-secret master channel metadata captured alongside sync logs.
+type DispatchMasterChannelMeta struct {
+	Id           int     `json:"-"`
+	Name         string  `json:"-"`
+	Type         int     `json:"type"`
+	Status       int     `json:"status"`
+	Group        string  `json:"group,omitempty"`
+	Tag          *string `json:"tag,omitempty"`
+	UsedQuota    int64   `json:"used_quota"`
+	Balance      float64 `json:"balance,omitempty"`
+	CreatedTime  int64   `json:"created_time,omitempty"`
+	TestTime     int64   `json:"test_time,omitempty"`
+	ResponseTime int     `json:"response_time,omitempty"`
+	Priority     *int64  `json:"priority,omitempty"`
+	Weight       *uint   `json:"weight,omitempty"`
+	AutoBan      *int    `json:"auto_ban,omitempty"`
+	Remark       *string `json:"remark,omitempty"`
+	OtherInfo    string  `json:"-"`
+	AzureMeta    *string `json:"-"`
 }
 
 // DispatchChannelSyncLogFilter specifies query filters for listing per-channel sync logs.
@@ -2023,21 +2047,45 @@ func PruneDispatchSyncLogs(retentionSeconds int64, maxRows int) error {
 	return nil
 }
 
-// LookupDispatchChannelAndRemoteNames loads master channel names and cached remote names in batch.
-func LookupDispatchChannelAndRemoteNames(channelIDs []int, remotePairs [][2]any) (map[int]string, map[string]string) {
-	chNames := make(map[int]string, len(channelIDs))
+// LookupDispatchChannelMetaAndRemoteNames loads non-secret master channel metadata and cached remote names in batch.
+func LookupDispatchChannelMetaAndRemoteNames(channelIDs []int, remotePairs [][2]any) (map[int]DispatchMasterChannelMeta, map[string]string) {
+	chMeta := make(map[int]DispatchMasterChannelMeta, len(channelIDs))
 	remoteNames := make(map[string]string, len(remotePairs))
 	if DB == nil {
-		return chNames, remoteNames
+		return chMeta, remoteNames
 	}
 	if len(channelIDs) > 0 {
-		var channels []struct {
-			Id   int
-			Name string
-		}
-		if err := silentDB().Table("channels").Select("id, name").Where("id IN ?", channelIDs).Scan(&channels).Error; err == nil {
+		var channels []Channel
+		err := silentDB().
+			Select([]string{
+				"id", "name", "type", "status", "group", "tag",
+				"used_quota", "balance", "created_time", "test_time",
+				"response_time", "priority", "weight", "auto_ban",
+				"remark", "other_info", "azure_meta",
+			}).
+			Where("id IN ?", channelIDs).
+			Find(&channels).Error
+		if err == nil {
 			for _, ch := range channels {
-				chNames[ch.Id] = ch.Name
+				chMeta[ch.Id] = DispatchMasterChannelMeta{
+					Id:           ch.Id,
+					Name:         ch.Name,
+					Type:         ch.Type,
+					Status:       ch.Status,
+					Group:        ch.Group,
+					Tag:          ch.Tag,
+					UsedQuota:    ch.UsedQuota,
+					Balance:      ch.Balance,
+					CreatedTime:  ch.CreatedTime,
+					TestTime:     ch.TestTime,
+					ResponseTime: ch.ResponseTime,
+					Priority:     ch.Priority,
+					Weight:       ch.Weight,
+					AutoBan:      ch.AutoBan,
+					Remark:       ch.Remark,
+					OtherInfo:    ch.OtherInfo,
+					AzureMeta:    ch.AzureMeta,
+				}
 			}
 		}
 	}
@@ -2069,7 +2117,7 @@ func LookupDispatchChannelAndRemoteNames(channelIDs []int, remotePairs [][2]any)
 			}
 		}
 	}
-	return chNames, remoteNames
+	return chMeta, remoteNames
 }
 
 // CreateDispatchChannelSyncLogsBatch persists per-channel sync log entries in chunks.

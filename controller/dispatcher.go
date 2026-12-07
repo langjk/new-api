@@ -187,6 +187,8 @@ func GetDispatcherChannelSyncLogs(c *gin.Context) {
 		model.DispatchChannelEventSettled,
 		model.DispatchChannelEventFinalized,
 		model.DispatchChannelEventBanUpdated,
+		model.DispatchChannelEventBanRecheck,
+		model.DispatchChannelEventPostBanMonitor,
 		model.DispatchChannelEventFetchFailed:
 	default:
 		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid parameters"))
