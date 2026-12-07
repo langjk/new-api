@@ -35,6 +35,7 @@ type DataTableRowProps<TData> = {
   className?: string
   getColumnClassName?: DataTableColumnClassName
   cellRenderColumns?: TanstackTable<TData>['options']['columns']
+  enableColumnResizing?: boolean
 } & Omit<React.ComponentProps<typeof TableRow>, 'children'>
 
 type DataTableRowInnerProps<TData> = DataTableRowProps<TData> & {
@@ -53,6 +54,7 @@ function DataTableRowInner<TData>({
   className,
   getColumnClassName,
   cellRenderColumns,
+  enableColumnResizing,
   visibleColumnIds,
   ...rowProps
 }: DataTableRowInnerProps<TData>) {
@@ -77,7 +79,8 @@ function DataTableRowInner<TData>({
             data-column-id={cell.column.id}
             className={cn(
               'max-w-full min-w-0',
-              renderedCell.isPrimitive && 'overflow-hidden',
+              (enableColumnResizing || renderedCell.isPrimitive) &&
+                'overflow-hidden',
               getColumnClassName?.(cell.column.id, 'cell')
             )}
           >
@@ -105,7 +108,8 @@ const MemoizedDataTableRow = React.memo(DataTableRowInner, (prev, next) => {
     prev.isSelected === next.isSelected &&
     prev.visibleColumnIds === next.visibleColumnIds &&
     prev.getColumnClassName === next.getColumnClassName &&
-    prev.cellRenderColumns === next.cellRenderColumns
+    prev.cellRenderColumns === next.cellRenderColumns &&
+    prev.enableColumnResizing === next.enableColumnResizing
   )
 }) as typeof DataTableRowInner
 

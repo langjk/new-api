@@ -735,6 +735,7 @@ export function useChannelsColumns(
           return <TableId value={sensitiveVisible ? id : SENSITIVE_MASK} />
         },
         size: 80,
+        minSize: 64,
       },
       // Name column
       {
@@ -905,7 +906,8 @@ export function useChannelsColumns(
             />
           )
         },
-        size: 120,
+        size: 160,
+        minSize: 100,
       },
 
       // 中转状态列（dispatcher 写入，每个下游一枚徽章：状态+消耗）
@@ -922,7 +924,8 @@ export function useChannelsColumns(
             />
           )
         },
-        size: 320,
+        size: 360,
+        minSize: 180,
       },
 
       // Type column
@@ -1066,6 +1069,7 @@ export function useChannelsColumns(
           return value.includes(String(row.getValue(id)))
         },
         size: 260,
+        minSize: 140,
         enableSorting: false,
       },
 
@@ -1084,7 +1088,8 @@ export function useChannelsColumns(
             </span>
           ) : null
         },
-        size: 150,
+        size: 180,
+        minSize: 150,
         enableSorting: true,
       },
 
@@ -1325,7 +1330,8 @@ export function useChannelsColumns(
         header: t('Priority'),
         meta: { mobileHidden: true },
         cell: ({ row }) => <PriorityCell channel={row.original} />,
-        size: 100,
+        size: 110,
+        minSize: 100,
       },
 
       // Weight column
@@ -1334,7 +1340,8 @@ export function useChannelsColumns(
         header: t('Weight'),
         meta: { mobileHidden: true },
         cell: ({ row }) => <WeightCell channel={row.original} />,
-        size: 90,
+        size: 110,
+        minSize: 100,
         enableSorting: false,
       },
 
@@ -1429,8 +1436,11 @@ export function useChannelsColumns(
 
           return <DataTableRowActions row={row} />
         },
+        size: 150,
+        minSize: 150,
         enableSorting: false,
         enableHiding: false,
+        enableResizing: false,
         meta: { pinned: 'right' as const },
       },
     ],

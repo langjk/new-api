@@ -58,6 +58,13 @@ function ChannelNameAndVendor(props: { channel: Channel }) {
                 key={header.id}
                 data-column-id={header.column.id}
                 data-sortable={String(header.column.getCanSort())}
+                data-size={String(header.column.getSize())}
+                data-min-size={
+                  header.column.columnDef.minSize !== undefined
+                    ? String(header.column.columnDef.minSize)
+                    : undefined
+                }
+                data-resizable={String(header.column.getCanResize())}
               >
                 {flexRender(
                   header.column.columnDef.header,
@@ -148,6 +155,18 @@ test('vendor is rendered in its own column after name while duplicate numbers st
 
   const vendorHeader = screen.getByRole('columnheader', { name: 'Vendor' })
   expect(vendorHeader).toHaveAttribute('data-sortable', 'false')
+  expect(vendorHeader).toHaveAttribute('data-size', '160')
+  expect(vendorHeader).toHaveAttribute('data-min-size', '100')
+  expect(vendorHeader).toHaveAttribute('data-resizable', 'true')
+
+  const dispatchHeader = screen.getByRole('columnheader', { name: 'Dispatch' })
+  expect(dispatchHeader).toHaveAttribute('data-size', '360')
+  expect(dispatchHeader).toHaveAttribute('data-min-size', '180')
+  expect(dispatchHeader).toHaveAttribute('data-resizable', 'true')
+
+  const actionsHeader = screen.getByRole('columnheader', { name: 'Actions' })
+  expect(actionsHeader).toHaveAttribute('data-size', '150')
+  expect(actionsHeader).toHaveAttribute('data-resizable', 'false')
 
   const nameCell = screen.getByTestId('name-cell')
   expect(within(nameCell).getByText('New channel')).toBeVisible()

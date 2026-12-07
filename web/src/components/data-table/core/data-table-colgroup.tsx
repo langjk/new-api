@@ -25,9 +25,10 @@ export function DataTableColgroup<TData>({
 }: {
   table: TanstackTable<TData>
 }) {
+  const resizable = table.options.enableColumnResizing === true
   const columns = table.getVisibleLeafColumns()
   const sizedColumns = columns.filter(
-    (column) => !isContentSizedColumn(column.id)
+    (column) => resizable || !isContentSizedColumn(column.id)
   )
   const totalSize = sizedColumns.reduce((sum, col) => sum + col.getSize(), 0)
 
@@ -53,12 +54,12 @@ function getColumnWidth<TData>(
   columnSize: number,
   totalSize: number
 ) {
-  if (isContentSizedColumn(columnId)) {
-    return '1%'
-  }
-
   if (table.options.enableColumnResizing === true) {
     return `${columnSize}px`
+  }
+
+  if (isContentSizedColumn(columnId)) {
+    return '1%'
   }
 
   if (totalSize <= 0) {

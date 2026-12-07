@@ -47,6 +47,7 @@ export function DataTableHeader<TData>({
   getColumnClassName,
 }: DataTableHeaderProps<TData>) {
   const { t } = useTranslation()
+  const resizable = table.options.enableColumnResizing === true
 
   return (
     <TableHeader className={className}>
@@ -59,9 +60,10 @@ export function DataTableHeader<TData>({
               data-column-id={header.column.id}
               className={cn(
                 'relative',
+                resizable && 'overflow-hidden',
                 getColumnClassName?.(header.column.id, 'header')
               )}
-              style={getHeaderSizeStyle(header, applyHeaderSize)}
+              style={getHeaderSizeStyle(header, applyHeaderSize, resizable)}
             >
               {renderHeaderContent(header)}
               {shouldRenderColumnResizer(table, header) && (
@@ -69,6 +71,7 @@ export function DataTableHeader<TData>({
                   role='separator'
                   aria-orientation='vertical'
                   aria-label={t('Resize column')}
+                  title={t('Resize column')}
                   data-column-resizer
                   tabIndex={0}
                   onDoubleClick={(event) =>
@@ -80,9 +83,10 @@ export function DataTableHeader<TData>({
                     handleColumnResizeKeyDown(event, table, header)
                   }
                   className={cn(
-                    'absolute top-0 right-0 h-full w-2 cursor-col-resize touch-none select-none',
-                    'after:bg-border hover:after:bg-primary after:absolute after:top-2 after:right-0 after:h-[calc(100%-1rem)] after:w-px after:transition-colors',
-                    header.column.getIsResizing() && 'after:bg-primary'
+                    'absolute top-0 right-0 h-full w-2.5 cursor-col-resize touch-none select-none',
+                    'after:bg-border hover:after:bg-primary after:absolute after:top-2 after:right-0 after:h-[calc(100%-1rem)] after:w-px after:transition-colors hover:after:w-0.5',
+                    header.column.getIsResizing() &&
+                      'after:bg-primary after:w-0.5'
                   )}
                 />
               )}
@@ -219,6 +223,7 @@ function measureElementWidth(element: HTMLElement) {
   clone.style.minWidth = '0'
   clone.style.maxWidth = 'none'
   clone.style.height = 'auto'
+  clone.style.overflow = 'visible'
   clone.style.whiteSpace = 'nowrap'
 
   document.body.append(clone)
@@ -251,9 +256,13 @@ function shouldRenderColumnResizer<TData>(
 
 function getHeaderSizeStyle<TData>(
   header: Header<TData, unknown>,
-  applyHeaderSize: boolean | undefined
+  applyHeaderSize: boolean | undefined,
+  resizable: boolean
 ) {
-  if (!applyHeaderSize || isContentSizedColumn(header.column.id)) {
+  if (
+    !applyHeaderSize ||
+    (!resizable && isContentSizedColumn(header.column.id))
+  ) {
     return undefined
   }
 
