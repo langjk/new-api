@@ -2,7 +2,9 @@ package model
 
 import (
 	_ "embed"
+	"encoding/json"
 	"errors"
+	"maps"
 	"strconv"
 	"strings"
 
@@ -79,15 +81,9 @@ func RecordAzureTestMetadata(channel *Channel, testedModel string, headers map[s
 		if current.Type != constant.ChannelTypeAzure {
 			return nil
 		}
-		var entries []map[string]any
-		if current.AzureMeta != nil && strings.TrimSpace(*current.AzureMeta) != "" {
-			if err := common.UnmarshalJsonStr(*current.AzureMeta, &entries); err != nil {
-				var legacy map[string]any
-				if err := common.UnmarshalJsonStr(*current.AzureMeta, &legacy); err != nil {
-					return err
-				}
-				entries = []map[string]any{legacy}
-			}
+		entries, err := ParseAzureMetaEntries(current.AzureMeta)
+		if err != nil {
+			return err
 		}
 		merged := make([]map[string]any, 0, len(entries)+1)
 		for _, previous := range entries {
@@ -122,6 +118,148 @@ func RecordAzureTestMetadata(channel *Channel, testedModel string, headers map[s
 		}
 	}
 	return errors.New("Azure metadata changed concurrently; retry the manual test")
+}
+
+// ParseAzureMetaEntries decodes azure_meta JSON, supporting both the per-model
+// array format and the legacy single-object format.
+func ParseAzureMetaEntries(meta *string) ([]map[string]any, error) {
+	if meta == nil || strings.TrimSpace(*meta) == "" {
+		return nil, nil
+	}
+	var entries []map[string]any
+	if err := common.UnmarshalJsonStr(*meta, &entries); err == nil {
+		return entries, nil
+	}
+	var legacy map[string]any
+	if err := common.UnmarshalJsonStr(*meta, &legacy); err != nil {
+		return nil, err
+	}
+	return []map[string]any{legacy}, nil
+}
+
+func azureEntryInt64(v any) (int64, bool) {
+	switch x := v.(type) {
+	case int64:
+		return x, true
+	case int:
+		return int64(x), true
+	case float64:
+		return int64(x), true
+	case json.Number:
+		n, err := x.Int64()
+		return n, err == nil
+	default:
+		return 0, false
+	}
+}
+
+func azureEntryHasQuota(entry map[string]any) bool {
+	if offer, _ := entry["offer"].(string); strings.EqualFold(strings.TrimSpace(offer), "ptum") {
+		return true
+	}
+	tpm, ok := azureEntryInt64(entry["tpm"])
+	return ok && tpm > 0
+}
+
+// SaveAzureProbeMetadata atomically updates azure_meta from a full-model probe
+// batch while preserving newer concurrent manual test results and keeping prior
+// valid quota details if a refresh probe fails to retrieve usable quota.
+func SaveAzureProbeMetadata(channelID int, probedEntries []map[string]any) (bool, error) {
+	if len(probedEntries) == 0 {
+		return false, nil
+	}
+	for range 5 {
+		var current Channel
+		if err := silentDB().Select("id", "type", "azure_meta").First(&current, channelID).Error; err != nil {
+			return false, err
+		}
+		if current.Type != constant.ChannelTypeAzure {
+			return false, nil
+		}
+		existing, _ := ParseAzureMetaEntries(current.AzureMeta)
+		existingByModel := make(map[string]map[string]any, len(existing))
+		for _, prev := range existing {
+			name, _ := prev["model"].(string)
+			key := strings.ToLower(strings.TrimSpace(name))
+			if key == "" {
+				continue
+			}
+			prevAt, _ := azureEntryInt64(prev["probed_at"])
+			if old, exists := existingByModel[key]; exists {
+				oldAt, _ := azureEntryInt64(old["probed_at"])
+				if oldAt > prevAt {
+					continue
+				}
+			}
+			existingByModel[key] = prev
+		}
+
+		merged := make([]map[string]any, 0, len(probedEntries))
+		for _, fresh := range probedEntries {
+			if fresh == nil {
+				continue
+			}
+			modelName, _ := fresh["model"].(string)
+			key := strings.ToLower(strings.TrimSpace(modelName))
+			if key == "" {
+				continue
+			}
+			prev, hasPrev := existingByModel[key]
+			if hasPrev {
+				prevAt, _ := azureEntryInt64(prev["probed_at"])
+				freshAt, _ := azureEntryInt64(fresh["probed_at"])
+				if prevAt > freshAt {
+					merged = append(merged, prev)
+					continue
+				}
+				if !azureEntryHasQuota(fresh) && azureEntryHasQuota(prev) {
+					kept := maps.Clone(prev)
+					kept["model"] = modelName
+					kept["probed_at"] = fresh["probed_at"]
+					if status, ok := fresh["status"]; ok {
+						kept["status"] = status
+					} else {
+						delete(kept, "status")
+					}
+					if errMsg, ok := fresh["err"]; ok {
+						kept["err"] = errMsg
+					} else {
+						delete(kept, "err")
+					}
+					if region, _ := fresh["region"].(string); region != "" {
+						kept["region"] = region
+					}
+					merged = append(merged, kept)
+					continue
+				}
+			}
+			merged = append(merged, fresh)
+		}
+		if len(merged) == 0 {
+			return false, nil
+		}
+		encoded, err := common.Marshal(merged)
+		if err != nil {
+			return false, err
+		}
+		if current.AzureMeta != nil && *current.AzureMeta == string(encoded) {
+			return false, nil
+		}
+		query := silentDB().Model(&Channel{}).Where("id = ? AND type = ?", channelID, constant.ChannelTypeAzure)
+		if current.AzureMeta == nil {
+			query = query.Where("azure_meta IS NULL")
+		} else {
+			query = query.Where("azure_meta = ?", *current.AzureMeta)
+		}
+		result := query.Update("azure_meta", string(encoded))
+		if result.Error != nil {
+			return false, result.Error
+		}
+		if result.RowsAffected == 1 {
+			return true, nil
+		}
+	}
+	return false, errors.New("Azure metadata changed concurrently; retry probe")
 }
 
 type AzureTierRow struct {

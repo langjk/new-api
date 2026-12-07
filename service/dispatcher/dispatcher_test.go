@@ -9,11 +9,13 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/glebarez/sqlite"
@@ -1153,4 +1155,270 @@ func TestSupplierDeadSettlementFallbackAndNoReopen(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, m604.UsedQuota)
 	assert.Equal(t, int64(0), *m604.UsedQuota)
+}
+
+func TestAzureProbeDueSchedule(t *testing.T) {
+	const created = int64(1_700_000_000)
+	const day = int64(24 * 3600)
+	models := []string{"gpt-5", "gpt-5-mini"}
+
+	strPtr := func(s string) *string { return &s }
+
+	cases := []struct {
+		name string
+		ch   model.Channel
+		now  int64
+		want bool
+	}{
+		{
+			name: "new channel with nil azure_meta is due immediately",
+			ch:   model.Channel{CreatedTime: created},
+			now:  created + 10,
+			want: true,
+		},
+		{
+			name: "all models probed in current 24h window before boundary",
+			ch: model.Channel{
+				CreatedTime: created,
+				AzureMeta:   strPtr(fmt.Sprintf(`[{"model":"gpt-5","probed_at":%d},{"model":"gpt-5-mini","probed_at":%d}]`, created+30, created+31)),
+			},
+			now:  created + day - 1,
+			want: false,
+		},
+		{
+			name: "exact 24h boundary from created_time triggers refresh",
+			ch: model.Channel{
+				CreatedTime: created,
+				AzureMeta:   strPtr(fmt.Sprintf(`[{"model":"gpt-5","probed_at":%d},{"model":"gpt-5-mini","probed_at":%d}]`, created+3600, created+3600)),
+			},
+			now:  created + day,
+			want: true,
+		},
+		{
+			name: "anchored to created_time without drift on day 3",
+			ch: model.Channel{
+				CreatedTime: created,
+				AzureMeta:   strPtr(fmt.Sprintf(`[{"model":"gpt-5","probed_at":%d},{"model":"gpt-5-mini","probed_at":%d}]`, created+2*day+60, created+2*day+60)),
+			},
+			now:  created + 3*day - 1,
+			want: false,
+		},
+		{
+			name: "missing model in azure_meta triggers full probe",
+			ch: model.Channel{
+				CreatedTime: created,
+				AzureMeta:   strPtr(fmt.Sprintf(`[{"model":"gpt-5","probed_at":%d}]`, created+30)),
+			},
+			now:  created + 60,
+			want: true,
+		},
+		{
+			name: "legacy zero created_time skips within 24h of probe",
+			ch: model.Channel{
+				CreatedTime: 0,
+				AzureMeta:   strPtr(fmt.Sprintf(`[{"model":"gpt-5","probed_at":%d},{"model":"gpt-5-mini","probed_at":%d}]`, created, created)),
+			},
+			now:  created + day - 1,
+			want: false,
+		},
+		{
+			name: "legacy zero created_time refreshes at 24h since probe",
+			ch: model.Channel{
+				CreatedTime: 0,
+				AzureMeta:   strPtr(fmt.Sprintf(`[{"model":"gpt-5","probed_at":%d},{"model":"gpt-5-mini","probed_at":%d}]`, created, created)),
+			},
+			now:  created + day,
+			want: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, azureProbeDue(tc.ch, models, tc.now))
+		})
+	}
+}
+
+func TestAzureNewProbeAllModelsAnd24hRefresh(t *testing.T) {
+	setupDispatcherTestDB(t)
+
+	var mu sync.Mutex
+	probedPaths := make(map[string]int)
+	failModel := ""
+	tpmByModel := map[string]string{
+		"gpt-5":                  "2500000",  // Tier 3
+		"gpt-5-codex":            "7000000",  // Tier 4
+		"text-embedding-3-large": "2500000",  // Tier 2
+		"gpt-5-mini":             "10000000", // Tier 4
+	}
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		modelName := ""
+		switch {
+		case r.URL.Path == "/openai/v1/responses":
+			var req map[string]any
+			_ = common.Unmarshal(body, &req)
+			modelName, _ = req["model"].(string)
+		case strings.HasPrefix(r.URL.Path, "/openai/deployments/"):
+			rest := strings.TrimPrefix(r.URL.Path, "/openai/deployments/")
+			modelName, _, _ = strings.Cut(rest, "/")
+		}
+		mu.Lock()
+		probedPaths[r.URL.Path+":"+modelName]++
+		shouldFail := failModel != "" && failModel == modelName
+		tpm := tpmByModel[modelName]
+		mu.Unlock()
+
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("x-ms-region", "East US 2")
+		if shouldFail {
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"error":{"message":"transient upstream failure"}}`))
+			return
+		}
+		if tpm != "" {
+			w.Header().Set("x-ratelimit-limit-tokens", tpm)
+			w.Header().Set("x-ratelimit-limit-requests", "100")
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = fmt.Fprintf(w, `{"model":"%s-2026"}`, modelName)
+	}))
+	defer upstream.Close()
+
+	now := time.Now().Unix()
+	baseURL := upstream.URL
+	mapping := `{"alias-gpt5":"gpt-5"}`
+
+	// 1) New enabled Azure channel with 4 distinct models (including responses, embeddings, and alias mapping).
+	newCh := model.Channel{
+		Type:         constant.ChannelTypeAzure,
+		Status:       common.ChannelStatusEnabled,
+		Name:         "azure-new-multi",
+		BaseURL:      &baseURL,
+		Key:          "sk-test-new",
+		Models:       "gpt-5, gpt-5-codex, text-embedding-3-large, alias-gpt5, gpt-5",
+		ModelMapping: &mapping,
+		CreatedTime:  now - 30,
+	}
+	require.NoError(t, model.DB.Create(&newCh).Error)
+
+	// 2) Disabled Azure channel must not be probed.
+	disabledCh := model.Channel{
+		Type:        constant.ChannelTypeAzure,
+		Status:      common.ChannelStatusManuallyDisabled,
+		Name:        "azure-disabled",
+		BaseURL:     &baseURL,
+		Key:         "sk-test-disabled",
+		Models:      "gpt-5",
+		CreatedTime: now - 30,
+	}
+	require.NoError(t, model.DB.Create(&disabledCh).Error)
+
+	// 3) Existing enabled Azure channel that entered a new 24h window from created_time.
+	//    Probed 23h ago (in previous window), so it must refresh all models now.
+	oldProbedAt := now - 23*3600
+	staleMeta := fmt.Sprintf(
+		`[{"model":"gpt-5","tier":1,"tpm":250000,"region":"eastus","status":200,"probed_at":%d},{"model":"gpt-5-mini","tier":2,"tpm":1000000,"region":"eastus","status":200,"probed_at":%d}]`,
+		oldProbedAt, oldProbedAt,
+	)
+	refreshCh := model.Channel{
+		Type:        constant.ChannelTypeAzure,
+		Status:      common.ChannelStatusEnabled,
+		Name:        "azure-refresh-24h",
+		BaseURL:     &baseURL,
+		Key:         "sk-test-refresh",
+		Models:      "gpt-5,gpt-5-mini",
+		CreatedTime: now - 24*3600 - 15,
+		AzureMeta:   &staleMeta,
+	}
+	require.NoError(t, model.DB.Create(&refreshCh).Error)
+
+	// Simulate transient 500 on gpt-5-mini during refreshCh's 24h update.
+	failModel = "gpt-5-mini"
+
+	runner := NewRunner()
+	defer runner.closeClients()
+	cfg := model.DefaultDispatchConfig()
+
+	require.NoError(t, runner.AzureNewProbe(context.Background(), cfg))
+
+	// Verify all 4 unique models on newCh were probed via their proper endpoints.
+	mu.Lock()
+	assert.Equal(t, 3, probedPaths["/openai/deployments/gpt-5/chat/completions:gpt-5"]) // newCh gpt-5 + alias-gpt5 + refreshCh gpt-5
+	assert.Equal(t, 1, probedPaths["/openai/v1/responses:gpt-5-codex"])
+	assert.Equal(t, 1, probedPaths["/openai/deployments/text-embedding-3-large/embeddings:text-embedding-3-large"])
+	assert.Equal(t, 1, probedPaths["/openai/deployments/gpt-5-mini/chat/completions:gpt-5-mini"])
+	mu.Unlock()
+
+	var savedNew model.Channel
+	require.NoError(t, model.DB.First(&savedNew, newCh.Id).Error)
+	newEntries, err := model.ParseAzureMetaEntries(savedNew.AzureMeta)
+	require.NoError(t, err)
+	require.Len(t, newEntries, 4)
+	assert.Equal(t, "gpt-5", newEntries[0]["model"])
+	assert.EqualValues(t, 3, newEntries[0]["tier"])
+	assert.Equal(t, "gpt-5-codex", newEntries[1]["model"])
+	assert.EqualValues(t, 4, newEntries[1]["tier"])
+	assert.Equal(t, "text-embedding-3-large", newEntries[2]["model"])
+	assert.EqualValues(t, 2, newEntries[2]["tier"])
+	assert.Equal(t, "alias-gpt5", newEntries[3]["model"])
+	assert.EqualValues(t, 3, newEntries[3]["tier"])
+
+	// Disabled channel remains untouched.
+	var savedDisabled model.Channel
+	require.NoError(t, model.DB.First(&savedDisabled, disabledCh.Id).Error)
+	assert.Nil(t, savedDisabled.AzureMeta)
+
+	// Refresh channel: gpt-5 upgraded from Tier 1 to Tier 3; gpt-5-mini kept previous Tier 2 while recording status 500 & advancing probed_at.
+	var savedRefresh model.Channel
+	require.NoError(t, model.DB.First(&savedRefresh, refreshCh.Id).Error)
+	refreshEntries, err := model.ParseAzureMetaEntries(savedRefresh.AzureMeta)
+	require.NoError(t, err)
+	require.Len(t, refreshEntries, 2)
+	assert.Equal(t, "gpt-5", refreshEntries[0]["model"])
+	assert.EqualValues(t, 3, refreshEntries[0]["tier"])
+	assert.EqualValues(t, 2500000, refreshEntries[0]["tpm"])
+	assert.Equal(t, "gpt-5-mini", refreshEntries[1]["model"])
+	assert.EqualValues(t, 2, refreshEntries[1]["tier"])
+	assert.EqualValues(t, 1000000, refreshEntries[1]["tpm"])
+	assert.EqualValues(t, 500, refreshEntries[1]["status"])
+	assert.NotEmpty(t, refreshEntries[1]["err"])
+	assert.GreaterOrEqual(t, int64(refreshEntries[1]["probed_at"].(float64)), now-1)
+
+	// Immediate second run must skip both channels (no extra HTTP requests).
+	mu.Lock()
+	beforeTotal := 0
+	for _, n := range probedPaths {
+		beforeTotal += n
+	}
+	mu.Unlock()
+	require.NoError(t, runner.AzureNewProbe(context.Background(), cfg))
+	mu.Lock()
+	afterTotal := 0
+	for _, n := range probedPaths {
+		afterTotal += n
+	}
+	mu.Unlock()
+	assert.Equal(t, beforeTotal, afterTotal)
+
+	// Newer manual test metadata must not be overwritten by an older probe batch.
+	futureManualAt := now + 600
+	updated, err := model.SaveAzureProbeMetadata(refreshCh.Id, []map[string]any{
+		{"model": "gpt-5", "tier": 5, "tpm": int64(30000000), "probed_at": futureManualAt, "status": 200},
+		{"model": "gpt-5-mini", "tier": 2, "tpm": int64(1000000), "probed_at": now, "status": 200},
+	})
+	require.NoError(t, err)
+	require.True(t, updated)
+	_, err = model.SaveAzureProbeMetadata(refreshCh.Id, []map[string]any{
+		{"model": "gpt-5", "tier": 1, "tpm": int64(250000), "probed_at": now + 10, "status": 200},
+		{"model": "gpt-5-mini", "tier": 4, "tpm": int64(10000000), "probed_at": now + 10, "status": 200},
+	})
+	require.NoError(t, err)
+	require.NoError(t, model.DB.First(&savedRefresh, refreshCh.Id).Error)
+	mergedEntries, err := model.ParseAzureMetaEntries(savedRefresh.AzureMeta)
+	require.NoError(t, err)
+	require.Len(t, mergedEntries, 2)
+	assert.EqualValues(t, 5, mergedEntries[0]["tier"])
+	assert.EqualValues(t, 4, mergedEntries[1]["tier"])
 }

@@ -21,10 +21,12 @@ import (
 )
 
 const (
-	azureNewProbeInterval = 60 * time.Second
-	manUsageBatchInterval = 60 * time.Second
-	manUsageBatchSize     = 50
-	manUsageLiveQuota     = 40
+	azureNewProbeInterval  = 60 * time.Second
+	azureFullRefreshPeriod = int64(24 * 3600)
+	azureModelProbeWorkers = 4
+	manUsageBatchInterval  = 60 * time.Second
+	manUsageBatchSize      = 50
+	manUsageLiveQuota      = 40
 )
 
 type RuntimeStatus struct {
@@ -2292,13 +2294,61 @@ func (r *Runner) startAzureProbe(ctx context.Context, cfg model.DispatchConfig) 
 	})
 }
 
+// azureProbeDue reports whether an Azure channel needs a full-model probe:
+// either it has never been probed, is missing entries for configured models, or
+// has entered a new 24h window anchored to ch.CreatedTime without refreshing
+// every configured model.
+func azureProbeDue(ch model.Channel, models []string, now int64) bool {
+	if len(models) == 0 {
+		return false
+	}
+	entries, err := model.ParseAzureMetaEntries(ch.AzureMeta)
+	if err != nil || len(entries) == 0 {
+		return true
+	}
+	var dueAt int64
+	if ch.CreatedTime > 0 && now >= ch.CreatedTime {
+		dueAt = ch.CreatedTime + ((now-ch.CreatedTime)/azureFullRefreshPeriod)*azureFullRefreshPeriod
+	} else {
+		dueAt = now - azureFullRefreshPeriod + 1
+	}
+	probedAtByModel := make(map[string]int64, len(entries))
+	for _, entry := range entries {
+		name, _ := entry["model"].(string)
+		key := strings.ToLower(strings.TrimSpace(name))
+		if key == "" {
+			continue
+		}
+		var ts int64
+		switch v := entry["probed_at"].(type) {
+		case float64:
+			ts = int64(v)
+		case int64:
+			ts = v
+		case int:
+			ts = int64(v)
+		}
+		if prev, ok := probedAtByModel[key]; !ok || ts > prev {
+			probedAtByModel[key] = ts
+		}
+	}
+	for _, modelName := range models {
+		key := strings.ToLower(strings.TrimSpace(modelName))
+		ts, ok := probedAtByModel[key]
+		if !ok || ts < dueAt {
+			return true
+		}
+	}
+	return false
+}
+
 func (r *Runner) AzureNewProbe(ctx context.Context, cfg model.DispatchConfig) error {
 	table, err := model.GetAzureTierTable()
 	if err != nil {
 		return err
 	}
 	var channels []model.Channel
-	if err := model.DB.Where("type = ? AND (azure_meta IS NULL OR azure_meta = '')", constant.ChannelTypeAzure).
+	if err := model.DB.Where("type = ? AND status = ?", constant.ChannelTypeAzure, common.ChannelStatusEnabled).
 		Order("id DESC").Find(&channels).Error; err != nil {
 		return err
 	}
@@ -2306,61 +2356,97 @@ func (r *Runner) AzureNewProbe(ctx context.Context, cfg model.DispatchConfig) er
 		if ctx.Err() != nil {
 			break
 		}
-		if ch.AzureMeta != nil && strings.TrimSpace(*ch.AzureMeta) != "" {
-			continue
-		}
 		baseURL := strings.TrimSpace(ptrStringValue(ch.BaseURL))
 		if ch.Key == "" || baseURL == "" || strings.TrimSpace(ch.Models) == "" {
 			continue
 		}
-		firstModel := ""
+		models := make([]string, 0, 4)
+		seenModels := make(map[string]bool)
 		for m := range strings.SplitSeq(ch.Models, ",") {
-			if m = strings.TrimSpace(m); m != "" {
-				firstModel = m
-				break
+			m = strings.TrimSpace(m)
+			if m == "" {
+				continue
 			}
+			key := strings.ToLower(m)
+			if seenModels[key] {
+				continue
+			}
+			seenModels[key] = true
+			models = append(models, m)
 		}
-		if firstModel == "" {
+		if len(models) == 0 || !azureProbeDue(ch, models, time.Now().Unix()) {
 			continue
 		}
 		apiVersion := strings.TrimSpace(ch.Other)
 		if apiVersion == "" {
 			apiVersion = cfg.AzureDefaultAPIVersion
 		}
-		res := ProbeAzure(ctx, baseURL, ch.Key, firstModel, apiVersion, table, 10*time.Second)
-		entry := map[string]any{
-			"model":     firstModel,
-			"probed_at": time.Now().Unix(),
+		var modelMapping map[string]string
+		if ch.ModelMapping != nil && strings.TrimSpace(*ch.ModelMapping) != "" {
+			_ = common.UnmarshalJsonStr(*ch.ModelMapping, &modelMapping)
 		}
-		if res.Tier != nil {
-			entry["tier"] = *res.Tier
+
+		entries := make([]map[string]any, len(models))
+		sem := make(chan struct{}, min(azureModelProbeWorkers, len(models)))
+		var wg sync.WaitGroup
+	modelLoop:
+		for i, modelName := range models {
+			select {
+			case sem <- struct{}{}:
+			case <-ctx.Done():
+				break modelLoop
+			}
+			upstreamModel := modelName
+			if mapped := strings.TrimSpace(modelMapping[modelName]); mapped != "" {
+				upstreamModel = mapped
+			}
+			wg.Go(func() {
+				defer func() { <-sem }()
+				if ctx.Err() != nil {
+					return
+				}
+				res := ProbeAzure(ctx, baseURL, ch.Key, upstreamModel, apiVersion, table, 10*time.Second)
+				if ctx.Err() != nil {
+					return
+				}
+				entry := map[string]any{
+					"model":     modelName,
+					"probed_at": time.Now().Unix(),
+				}
+				if res.Tier != nil {
+					entry["tier"] = *res.Tier
+				}
+				if res.Region != "" {
+					entry["region"] = res.Region
+				}
+				if res.TPM != nil {
+					entry["tpm"] = *res.TPM
+				}
+				if res.RPM != nil {
+					entry["rpm"] = *res.RPM
+				}
+				if res.Offer != "" {
+					entry["offer"] = res.Offer
+				}
+				if res.Version != "" {
+					entry["version"] = res.Version
+				}
+				if res.Status != nil {
+					entry["status"] = *res.Status
+				}
+				if res.Error != "" {
+					entry["err"] = truncateString(res.Error, 120)
+				}
+				entries[i] = entry
+			})
 		}
-		if res.Region != "" {
-			entry["region"] = res.Region
+		wg.Wait()
+		if ctx.Err() != nil {
+			break
 		}
-		if res.TPM != nil {
-			entry["tpm"] = *res.TPM
+		if _, err := model.SaveAzureProbeMetadata(ch.Id, entries); err != nil {
+			common.SysError(fmt.Sprintf("Failed to save Azure probe metadata for channel %d: %v", ch.Id, err))
 		}
-		if res.RPM != nil {
-			entry["rpm"] = *res.RPM
-		}
-		if res.Offer != "" {
-			entry["offer"] = res.Offer
-		}
-		if res.Version != "" {
-			entry["version"] = res.Version
-		}
-		if res.Status != nil {
-			entry["status"] = *res.Status
-		}
-		if res.Error != "" {
-			entry["err"] = truncateString(res.Error, 120)
-		}
-		encoded, err := common.Marshal([]map[string]any{entry})
-		if err != nil {
-			continue
-		}
-		_, _ = model.SetChannelAzureMetaIfEmpty(ch.Id, string(encoded))
 	}
 	r.statusMu.Lock()
 	r.status.LastAzureProbeAt = time.Now().Unix()

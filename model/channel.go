@@ -65,8 +65,8 @@ type Channel struct {
 	// 外部 dispatcher 写入的中转/派发状态（形如 "下游·状态"，如 noahgrape·ok）。new-api 不写它，仅展示。
 	DispatchInfo string `json:"dispatch_info" gorm:"type:text"`
 
-	// AzureMeta stores per-model quota metadata from successful manual tests.
-	// Background checks and ordinary relay traffic do not refresh this array.
+	// AzureMeta stores per-model quota metadata from Azure probes (initial + 24h
+	// full-model refresh) and successful manual tests.
 	// Example: [{"model":"gpt-4o","tier":1,"tpm":250000,"rpm":250,"region":"eastus2","probed_at":1234567890}]
 	AzureMeta *string `json:"azure_meta" gorm:"type:text"`
 

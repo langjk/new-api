@@ -1018,9 +1018,12 @@ func (c *DownstreamClient) GetLogStatQuota(ctx context.Context, start int64, end
 func ProbeAzure(ctx context.Context, baseURL string, key string, modelName string, apiVersion string, table model.AzureTierTable, timeout time.Duration) AzureProbeResult {
 	var out AzureProbeResult
 	lowerModel := strings.ToLower(modelName)
-	useResponses := strings.HasPrefix(lowerModel, "gpt-6.1-sol") || strings.HasPrefix(lowerModel, "gpt-6-sol") || strings.Contains(lowerModel, "codex")
+	useEmbeddings := strings.Contains(lowerModel, "embedding")
+	useResponses := !useEmbeddings && (strings.HasPrefix(lowerModel, "gpt-6.1-sol") || strings.HasPrefix(lowerModel, "gpt-6-sol") || strings.Contains(lowerModel, "codex"))
 	targetURL := fmt.Sprintf("%s/openai/deployments/%s/chat/completions?api-version=%s", strings.TrimRight(baseURL, "/"), url.PathEscape(modelName), url.QueryEscape(apiVersion))
-	if useResponses {
+	if useEmbeddings {
+		targetURL = fmt.Sprintf("%s/openai/deployments/%s/embeddings?api-version=%s", strings.TrimRight(baseURL, "/"), url.PathEscape(modelName), url.QueryEscape(apiVersion))
+	} else if useResponses {
 		targetURL = strings.TrimRight(baseURL, "/") + "/openai/v1/responses"
 	}
 	client, err := buildHTTPClient("", timeout, true)
@@ -1032,7 +1035,11 @@ func ProbeAzure(ctx context.Context, baseURL string, key string, modelName strin
 
 	fire := func(tokenParam string) (*http.Response, []byte, error) {
 		var payload map[string]any
-		if useResponses {
+		if useEmbeddings {
+			payload = map[string]any{
+				"input": "hi",
+			}
+		} else if useResponses {
 			payload = map[string]any{
 				"model":             modelName,
 				"input":             []map[string]any{{"role": "user", "content": "hi"}},
@@ -1066,7 +1073,7 @@ func ProbeAzure(ctx context.Context, baseURL string, key string, modelName strin
 	}
 
 	resp, body, err := fire("max_completion_tokens")
-	if err == nil && !useResponses && resp.StatusCode == http.StatusBadRequest && strings.Contains(string(body), "max_completion_tokens") {
+	if err == nil && !useEmbeddings && !useResponses && resp.StatusCode == http.StatusBadRequest && strings.Contains(string(body), "max_completion_tokens") {
 		resp, body, err = fire("max_tokens")
 	}
 	if err != nil {

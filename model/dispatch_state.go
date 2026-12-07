@@ -1911,15 +1911,6 @@ func UpdateChannelDispatchInfoBatch(updates map[int]string) (int64, error) {
 	return changed, err
 }
 
-// SetChannelAzureMetaIfEmpty writes the first Azure probe result without overwriting
-// concurrent manual test metadata.
-func SetChannelAzureMetaIfEmpty(channelID int, meta string) (bool, error) {
-	res := silentDB().Model(&Channel{}).
-		Where("id = ? AND (azure_meta IS NULL OR azure_meta = '')", channelID).
-		Update("azure_meta", meta)
-	return res.RowsAffected > 0, res.Error
-}
-
 // AutoDisableMasterChannel transitions an enabled channel (status=1) to auto-disabled (status=3).
 func AutoDisableMasterChannel(channelID int) (bool, error) {
 	res := silentDB().Model(&Channel{}).
