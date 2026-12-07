@@ -145,6 +145,7 @@ func TestManualChannelTestAppliesDisablePolicy(t *testing.T) {
 					rec := httptest.NewRecorder()
 					ctx, _ := gin.CreateTestContext(rec)
 					ctx.Set("id", user.Id)
+					ctx.Set("role", common.RoleRootUser)
 					ctx.Params = gin.Params{{Key: "id", Value: fmt.Sprint(ch.Id)}}
 					ctx.Request = httptest.NewRequest(http.MethodGet, fmt.Sprintf("/api/channel/test/%d?model=gpt-4o-mini&endpoint_type=openai", ch.Id), nil).WithContext(requestCtx)
 					TestChannel(ctx)

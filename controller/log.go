@@ -40,15 +40,19 @@ func logFilterFromQuery(c *gin.Context, admin bool) model.LogFilter {
 // the longest log time range. A missing start reaches back the whole range, and
 // time after now does not count toward it.
 func limitLogTimeRange(startTimestamp int64, endTimestamp int64) (int64, error) {
+	if startTimestamp < 0 || endTimestamp < 0 {
+		return 0, common.NewMessage("Invalid parameters")
+	}
 	maxRange := operation_setting.GetLogSetting().MaxRangeSeconds()
 	end := common.GetTimestamp()
 	if endTimestamp != 0 {
 		end = min(end, endTimestamp)
 	}
+	minStart := end - maxRange
 	if startTimestamp == 0 {
-		return end - maxRange, nil
+		return minStart, nil
 	}
-	if end-startTimestamp > maxRange {
+	if startTimestamp < minStart {
 		return 0, common.NewMessage("The time range cannot exceed {{days}} days", map[string]any{"days": maxRange / (24 * 60 * 60)})
 	}
 	return startTimestamp, nil
@@ -236,7 +240,7 @@ func GetLogsStat(c *gin.Context) {
 }
 
 func GetLogsSelfStat(c *gin.Context) {
-	username := c.GetString("username")
+	userId := c.GetInt("id")
 	logType, _ := strconv.Atoi(c.Query("type"))
 	startTimestamp, _ := strconv.ParseInt(c.Query("start_timestamp"), 10, 64)
 	endTimestamp, _ := strconv.ParseInt(c.Query("end_timestamp"), 10, 64)
@@ -250,7 +254,7 @@ func GetLogsSelfStat(c *gin.Context) {
 	tokenName := c.Query("token_name")
 	modelName := c.Query("model_name")
 	group := c.Query("group")
-	quotaNum, err := model.SumUsedQuota(logType, startTimestamp, endTimestamp, modelName, username, tokenName, 0, group)
+	quotaNum, err := model.SumUserUsedQuota(userId, logType, startTimestamp, endTimestamp, modelName, tokenName, group)
 	if err != nil {
 		common.ApiError(c, err)
 		return

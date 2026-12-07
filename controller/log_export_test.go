@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -203,12 +204,44 @@ func TestLogExportRules(t *testing.T) {
 		assert.Equal(t, true, callLogHandler(t, ExportUserLogs, 3, common.RoleRootUser, recent)[0]["success"], "root exports own logs even when user export is disabled")
 	})
 
-	t.Run("self stat ignores channel filter", func(t *testing.T) {
+	t.Run("self stat ignores channel filter and scopes by user_id not wildcard username", func(t *testing.T) {
 		allStat := callLogHandler(t, GetLogsSelfStat, 1, common.RoleCommonUser, recent)[0]
 		require.Equal(t, true, allStat["success"])
 		filteredStat := callLogHandler(t, GetLogsSelfStat, 1, common.RoleCommonUser, recent+"&channel=99999")[0]
 		require.Equal(t, true, filteredStat["success"])
 		assert.Equal(t, allStat["data"], filteredStat["data"], "channel query param must not probe backend channel ids")
+
+		// H5: A wildcard username in context must never aggregate other users' stats.
+		rec := httptest.NewRecorder()
+		ctx, _ := gin.CreateTestContext(rec)
+		ctx.Set("id", 999)
+		ctx.Set("role", common.RoleCommonUser)
+		ctx.Set("username", "us%")
+		ctx.Request = httptest.NewRequest(http.MethodGet, "/api/log/self/stat?"+recent, nil)
+		GetLogsSelfStat(ctx)
+		var resp struct {
+			Success bool `json:"success"`
+			Data    struct {
+				Quota int `json:"quota"`
+			} `json:"data"`
+		}
+		require.NoError(t, common.Unmarshal(rec.Body.Bytes(), &resp))
+		require.True(t, resp.Success)
+		assert.Equal(t, 0, resp.Data.Quota)
+
+		// M3: Negative/overflow start_timestamp must be rejected by limitLogTimeRange.
+		_, err := limitLogTimeRange(math.MinInt64, 0)
+		assert.Error(t, err)
+		_, err = limitLogTimeRange(-1, 0)
+		assert.Error(t, err)
+
+		// H6: Negative page_size and p must be normalized safely by GetPageQuery.
+		pCtx, _ := gin.CreateTestContext(httptest.NewRecorder())
+		pCtx.Request = httptest.NewRequest(http.MethodGet, "/api/log/self?p=-5&page_size=-1", nil)
+		pageInfo := common.GetPageQuery(pCtx)
+		assert.Equal(t, 1, pageInfo.GetPage())
+		assert.Greater(t, pageInfo.GetPageSize(), 0)
+		assert.LessOrEqual(t, pageInfo.GetPageSize(), 100)
 	})
 
 	t.Run("one export per user", func(t *testing.T) {

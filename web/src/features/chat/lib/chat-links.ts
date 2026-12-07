@@ -129,6 +129,9 @@ export function parseChatConfig(raw: RawChatConfig): ChatPreset[] {
       if (!url) {
         return null
       }
+      if (/^(?:javascript|data|vbscript|file):/i.test(url)) {
+        return null
+      }
 
       return {
         id: String(index),

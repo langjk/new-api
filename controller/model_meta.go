@@ -31,6 +31,16 @@ func listModelsMeta(c *gin.Context, keyword, vendor string) {
 		return
 	}
 
+	if squareState != "" {
+		for _, key := range []string{"p", "page_size", "ps", "size"} {
+			if raw := c.Query(key); raw != "" {
+				if val, err := strconv.Atoi(raw); err == nil && val < 1 {
+					c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": "Invalid pagination"})
+					return
+				}
+			}
+		}
+	}
 	pageInfo := common.GetPageQuery(c)
 	if squareState != "" && (pageInfo.GetPage() < 1 || pageInfo.GetPageSize() < 1) {
 		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": "Invalid pagination"})

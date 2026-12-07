@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"context"
 	"fmt"
 	"net"
 	"net/url"
@@ -12,9 +13,43 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/service/authz"
 	"github.com/QuantumNous/new-api/setting/system_setting"
 	"github.com/gin-gonic/gin"
 )
+
+// callerHasAccessTokenScope reports whether the request may exercise scope.
+// Browser sessions and legacy full-access tokens pass; scoped personal access
+// tokens must explicitly carry scope.
+func callerHasAccessTokenScope(c *gin.Context, scope string) bool {
+	if !c.GetBool("use_access_token") || c.GetBool("access_token_legacy") {
+		return true
+	}
+	return service.AccessTokenScopeGranted(c.GetStringSlice("access_token_scopes"), scope)
+}
+
+// callerCan verifies both the caller's live Casbin/role permission and, when
+// authenticated with a scoped personal access token, the corresponding PAT scope.
+func callerCan(c *gin.Context, permission authz.Permission) bool {
+	if !authz.Can(c.GetInt("id"), c.GetInt("role"), permission) {
+		return false
+	}
+	return callerHasAccessTokenScope(c, service.AccessTokenScopeOf(permission))
+}
+
+// outboundRequestContext returns the request context, attaching dial-time SSRF
+// enforcement whenever the caller is a non-root administrator.
+func outboundRequestContext(c *gin.Context) context.Context {
+	ctx := context.Background()
+	if c != nil && c.Request != nil {
+		ctx = c.Request.Context()
+	}
+	if c != nil && c.GetInt("role") < common.RoleRootUser {
+		return service.WithEnforceSSRFOnDial(ctx)
+	}
+	return ctx
+}
 
 // callerOwnsChannels enforces channel ownership: root may act on every
 // channel, other admins only on channels whose creator_id is their own id.
@@ -245,7 +280,9 @@ func validateAdminChannelURLs(c *gin.Context, channel *model.Channel, checkBaseU
 		}
 	}
 	if proxyURL := strings.TrimSpace(channel.GetSetting().Proxy); proxyURL != "" {
-		if err := validateChannelProxyURLForAdmin(protection, proxyURL, checkDNS); err != nil {
+		// Always resolve proxy hostnames for non-root admins so domains
+		// pointing to loopback/private/metadata IPs are rejected even on create.
+		if err := validateChannelProxyURLForAdmin(protection, proxyURL, true); err != nil {
 			return err
 		}
 	}

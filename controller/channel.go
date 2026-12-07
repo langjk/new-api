@@ -21,6 +21,7 @@ import (
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	relaychannel "github.com/QuantumNous/new-api/relay/channel"
 	"github.com/QuantumNous/new-api/relay/channel/ollama"
+	"github.com/QuantumNous/new-api/relay/channel/vertex"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/service"
@@ -476,9 +477,10 @@ func SearchChannels(c *gin.Context) {
 	enableTagMode, _ := strconv.ParseBool(c.Query("tag_mode"))
 	callerRole := c.GetInt("role")
 	callerId := c.GetInt("id")
+	isRoot := callerRole >= common.RoleRootUser
 	channelData := make([]*model.Channel, 0)
 	if enableTagMode {
-		tags, err := model.SearchTags(keyword, group, modelKeyword, idSort)
+		tags, err := model.SearchTagsWithOwner(keyword, group, modelKeyword, idSort, callerId, isRoot)
 		if err != nil {
 			common.ApiError(c, err)
 			return
@@ -497,23 +499,12 @@ func SearchChannels(c *gin.Context) {
 			}
 		}
 	} else {
-		channels, err := model.SearchChannels(keyword, group, modelKeyword, idSort, sortOptions)
+		channels, err := model.SearchChannelsWithOwner(keyword, group, modelKeyword, idSort, callerId, isRoot, sortOptions)
 		if err != nil {
 			common.ApiError(c, err)
 			return
 		}
-		// apply owner filter in-memory for the non-root case
-		if callerRole < common.RoleRootUser {
-			filtered := make([]*model.Channel, 0, len(channels))
-			for _, ch := range channels {
-				if ch.CreatorId == callerId {
-					filtered = append(filtered, ch)
-				}
-			}
-			channelData = filtered
-		} else {
-			channelData = channels
-		}
+		channelData = channels
 	}
 
 	// Preserve available regions before applying Azure filters so another
@@ -584,10 +575,15 @@ func SearchChannels(c *gin.Context) {
 	}
 	if pageSize <= 0 {
 		pageSize = 20
+	} else if pageSize > 100 {
+		pageSize = 100
 	}
 
 	total := len(channelData)
-	startIdx := min((page-1)*pageSize, total)
+	startIdx := total
+	if page-1 <= total/pageSize {
+		startIdx = min((page-1)*pageSize, total)
+	}
 	endIdx := min(startIdx+pageSize, total)
 
 	pagedData := channelData[startIdx:endIdx]
@@ -875,6 +871,12 @@ func validateChannel(channel *model.Channel, isAdd bool) error {
 		if regionMap["default"] == nil {
 			return common.NewMessage("Deployment region must include a default field")
 		}
+		for _, rawRegion := range regionMap {
+			regionStr, ok := rawRegion.(string)
+			if !ok || vertex.ValidateRegion(regionStr) != nil {
+				return common.NewMessage("Deployment region must be valid JSON, for example {{example}}", map[string]any{"example": `{"default": "us-central1", "region2": "us-east1"}`})
+			}
+		}
 
 		switch channel.GetOtherSettings().VertexAPIVersion {
 		case "", "v1", "v1beta1":
@@ -913,7 +915,17 @@ func RefreshCodexChannelCredential(c *gin.Context) {
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(c.Request.Context(), 10*time.Second)
+	channel, err := model.GetChannelById(channelId, true)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	if err := validateAdminChannelURLs(c, channel, true, true); err != nil {
+		common.ApiError(c, err)
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(outboundRequestContext(c), 10*time.Second)
 	defer cancel()
 
 	oauthKey, ch, err := service.RefreshCodexChannelCredential(ctx, channelId, service.CodexCredentialRefreshOptions{ResetCaches: true})
@@ -996,7 +1008,7 @@ func AddChannel(c *gin.Context) {
 		if (addChannelRequest.Channel.Type == constant.ChannelTypeTaskPlugin ||
 			len(setting.TaskPluginBindings()) > 0 ||
 			len(setting.RequestPlugins) > 0) &&
-			!authz.Can(c.GetInt("id"), c.GetInt("role"), authz.TaskPluginBind) {
+			!callerCan(c, authz.TaskPluginBind) {
 			const msg = "task plugin channels require the task_plugin.bind permission"
 			recordChannelCreateRejectedAudit(c, &addChannelRequest, msg, nil)
 			c.JSON(http.StatusOK, gin.H{
@@ -1308,7 +1320,7 @@ func EditTagChannels(c *gin.Context) {
 		return
 	}
 	if (channelTag.ParamOverride != nil || channelTag.HeaderOverride != nil) &&
-		!authz.Can(c.GetInt("id"), c.GetInt("role"), authz.ChannelSensitiveWrite) {
+		!callerCan(c, authz.ChannelSensitiveWrite) {
 		common.ApiErrorT(c, "Unauthorized, insufficient privileges")
 		return
 	}
@@ -1434,7 +1446,7 @@ func UpdateChannel(c *gin.Context) {
 	clearChannelReadOnlyFields(&channel)
 
 	if channel.Type == constant.ChannelTypeTaskPlugin &&
-		!authz.Can(c.GetInt("id"), c.GetInt("role"), authz.TaskPluginBind) {
+		!callerCan(c, authz.TaskPluginBind) {
 		c.JSON(http.StatusOK, gin.H{
 			"success": false,
 			"message": "task plugin channels require the task_plugin.bind permission",
@@ -1509,7 +1521,7 @@ func UpdateChannel(c *gin.Context) {
 	if settingProvided &&
 		(!slices.Equal(channel.GetSetting().TaskPluginBindings(), originChannel.GetSetting().TaskPluginBindings()) ||
 			!slices.Equal(channel.GetSetting().RequestPlugins, originChannel.GetSetting().RequestPlugins)) &&
-		!authz.Can(c.GetInt("id"), c.GetInt("role"), authz.TaskPluginBind) {
+		!callerCan(c, authz.TaskPluginBind) {
 		c.JSON(http.StatusOK, gin.H{
 			"success": false,
 			"message": "task plugin channels require the task_plugin.bind permission",
@@ -1541,7 +1553,7 @@ func UpdateChannel(c *gin.Context) {
 	channel.ChannelInfo = originChannel.ChannelInfo
 
 	if channelHasSensitiveChanges(&channel, originChannel, requestData) &&
-		!authz.Can(c.GetInt("id"), c.GetInt("role"), authz.ChannelSensitiveWrite) {
+		!callerCan(c, authz.ChannelSensitiveWrite) {
 		common.ApiErrorT(c, "Unauthorized, insufficient privileges")
 		return
 	}
@@ -2025,7 +2037,7 @@ func FetchModels(c *gin.Context) {
 			BaseURL: &baseURL,
 		}
 		if req.Type == constant.ChannelTypeTaskPlugin {
-			if !authz.Can(c.GetInt("id"), c.GetInt("role"), authz.TaskPluginBind) {
+			if !callerCan(c, authz.TaskPluginBind) {
 				c.JSON(http.StatusOK, gin.H{
 					"success": false,
 					"message": "task plugin channels require the task_plugin.bind permission",
@@ -2170,7 +2182,7 @@ func CopyChannel(c *gin.Context) {
 	if (origin.Type == constant.ChannelTypeTaskPlugin ||
 		len(originSetting.TaskPluginBindings()) > 0 ||
 		len(originSetting.RequestPlugins) > 0) &&
-		!authz.Can(c.GetInt("id"), c.GetInt("role"), authz.TaskPluginBind) {
+		!callerCan(c, authz.TaskPluginBind) {
 		c.JSON(http.StatusOK, gin.H{"success": false, "message": "task plugin channels require the task_plugin.bind permission"})
 		return
 	}
@@ -2288,7 +2300,7 @@ func ManageMultiKeys(c *gin.Context) {
 		return
 	}
 	if multiKeyActionRequiresSensitiveWrite(request.Action) &&
-		!authz.Can(c.GetInt("id"), c.GetInt("role"), authz.ChannelSensitiveWrite) {
+		!callerCan(c, authz.ChannelSensitiveWrite) {
 		common.ApiErrorT(c, "Unauthorized, insufficient privileges")
 		return
 	}
@@ -2315,6 +2327,8 @@ func ManageMultiKeys(c *gin.Context) {
 		}
 		if pageSize <= 0 {
 			pageSize = 50 // Default page size
+		} else if pageSize > 100 {
+			pageSize = 100
 		}
 
 		// Statistics for all keys (unchanged by filtering)
@@ -2756,6 +2770,10 @@ func OllamaPullModel(c *gin.Context) {
 		})
 		return
 	}
+	if err := validateAdminChannelURLs(c, channel, true, true); err != nil {
+		common.ApiError(c, err)
+		return
+	}
 
 	baseURL := constant.GetChannelBaseURL(channel.Type)
 	if channel.GetBaseURL() != "" {
@@ -2820,6 +2838,10 @@ func OllamaPullModelStream(c *gin.Context) {
 			"success": false,
 			"message": "This operation is only supported for Ollama channels",
 		})
+		return
+	}
+	if err := validateAdminChannelURLs(c, channel, true, true); err != nil {
+		common.ApiError(c, err)
 		return
 	}
 
@@ -2907,6 +2929,10 @@ func OllamaDeleteModel(c *gin.Context) {
 		})
 		return
 	}
+	if err := validateAdminChannelURLs(c, channel, true, true); err != nil {
+		common.ApiError(c, err)
+		return
+	}
 
 	baseURL := constant.GetChannelBaseURL(channel.Type)
 	if channel.GetBaseURL() != "" {
@@ -2954,6 +2980,10 @@ func OllamaVersion(c *gin.Context) {
 			"success": false,
 			"message": "This operation is only supported for Ollama channels",
 		})
+		return
+	}
+	if err := validateAdminChannelURLs(c, channel, true, true); err != nil {
+		common.ApiError(c, err)
 		return
 	}
 

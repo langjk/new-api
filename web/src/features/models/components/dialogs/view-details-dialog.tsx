@@ -283,7 +283,23 @@ export function ViewDetailsDialog({
                           <Button
                             variant='outline'
                             size='sm'
-                            onClick={() => window.open(url, '_blank')}
+                            onClick={() => {
+                              try {
+                                const parsed = new URL(url, window.location.origin)
+                                if (
+                                  parsed.protocol === 'http:' ||
+                                  parsed.protocol === 'https:'
+                                ) {
+                                  window.open(
+                                    parsed.toString(),
+                                    '_blank',
+                                    'noopener,noreferrer'
+                                  )
+                                }
+                              } catch {
+                                // Ignore invalid URLs
+                              }
+                            }}
                           >
                             <ExternalLink className='mr-2 h-4 w-4' />
                             {t('Open')}

@@ -201,6 +201,9 @@ func compileEntryFromCacheByHash(exprStr, hash string) (*cachedEntry, error) {
 	if err != nil {
 		return nil, fmt.Errorf("expr compile error: %w", err)
 	}
+	if err := validateBillingExprSafety(tree.Node); err != nil {
+		return nil, fmt.Errorf("expr compile error: %w", err)
+	}
 	fixedPricing := ast.Find(tree.Node, func(node ast.Node) bool {
 		identifier, ok := node.(*ast.IdentifierNode)
 		return ok && identifier.Value == "fixed"
@@ -367,4 +370,55 @@ func InvalidateCache() {
 	cacheMu.Lock()
 	cache = make(map[string]*cachedEntry, 64)
 	cacheMu.Unlock()
+}
+
+var disallowedBillingBuiltins = map[string]struct{}{
+	"reduce":        {},
+	"map":           {},
+	"filter":        {},
+	"all":           {},
+	"any":           {},
+	"one":           {},
+	"none":          {},
+	"find":          {},
+	"findIndex":     {},
+	"findLast":      {},
+	"findLastIndex": {},
+	"groupBy":       {},
+	"count":         {},
+	"sortBy":        {},
+	"flatMap":       {},
+	"repeat":        {},
+}
+
+// validateBillingExprSafety rejects range operators and iterative collection
+// builtins that can cause unbounded CPU execution inside expr.Run.
+func validateBillingExprSafety(root ast.Node) error {
+	var violation error
+	ast.Find(root, func(node ast.Node) bool {
+		switch n := node.(type) {
+		case *ast.BinaryNode:
+			if n.Operator == ".." {
+				violation = fmt.Errorf("range operator '..' is not allowed in billing expressions")
+				return true
+			}
+		case *ast.PredicateNode:
+			violation = fmt.Errorf("predicate iteration is not allowed in billing expressions")
+			return true
+		case *ast.BuiltinNode:
+			if _, blocked := disallowedBillingBuiltins[n.Name]; blocked {
+				violation = fmt.Errorf("builtin %q is not allowed in billing expressions", n.Name)
+				return true
+			}
+		case *ast.CallNode:
+			if id, ok := n.Callee.(*ast.IdentifierNode); ok {
+				if _, blocked := disallowedBillingBuiltins[id.Value]; blocked {
+					violation = fmt.Errorf("builtin %q is not allowed in billing expressions", id.Value)
+					return true
+				}
+			}
+		}
+		return false
+	})
+	return violation
 }

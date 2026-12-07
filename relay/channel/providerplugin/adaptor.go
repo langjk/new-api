@@ -88,8 +88,24 @@ func (a *Adaptor) Init(info *relaycommon.RelayInfo) {
 
 func (a *Adaptor) GetRequestURL(info *relaycommon.RelayInfo) (string, error) {
 	requestURL, err := a.Adaptor.GetRequestURL(info)
-	if err != nil || a.credential == nil || len(a.credential.Query) == 0 {
-		return requestURL, err
+	if err != nil {
+		return "", err
+	}
+	if a.plugin != nil {
+		allowed := slices.Clone(a.plugin.Meta.AllowedHosts)
+		allowed = append(allowed, a.plugin.ChannelConfigURLHosts(info.ChannelOtherSettings.PluginConfig)...)
+		for _, route := range a.plugin.Meta.Relay {
+			if parsed, parseErr := url.Parse(strings.TrimSpace(route.UpstreamPath)); parseErr == nil &&
+				(parsed.Scheme == "http" || parsed.Scheme == "https") && parsed.Host != "" {
+				allowed = append(allowed, parsed.Host)
+			}
+		}
+		if err := jsplugin.ValidateRequestURL(requestURL, info.ChannelBaseUrl, allowed); err != nil {
+			return "", err
+		}
+	}
+	if a.credential == nil || len(a.credential.Query) == 0 {
+		return requestURL, nil
 	}
 	parsed, err := url.Parse(requestURL)
 	if err != nil {

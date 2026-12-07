@@ -1,7 +1,9 @@
 package model
 
 import (
+	"fmt"
 	"maps"
+	"math"
 	"strconv"
 	"strings"
 	"time"
@@ -290,6 +292,46 @@ func validateOptionValue(key string, value string) error {
 	}
 	if err := system_setting.ValidateChannelCreatePolicyOption(key, value); err != nil {
 		return err
+	}
+	switch key {
+	case "QuotaPerUnit", "USDExchangeRate":
+		v, err := strconv.ParseFloat(strings.TrimSpace(value), 64)
+		if err != nil || math.IsNaN(v) || math.IsInf(v, 0) || v <= 0 {
+			return fmt.Errorf("%s must be a finite positive number", key)
+		}
+	case "Price", "StripeUnitPrice", "WaffoUnitPrice", "WaffoPancakeUnitPrice", "ChannelDisableThreshold":
+		v, err := strconv.ParseFloat(strings.TrimSpace(value), 64)
+		if err != nil || math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
+			return fmt.Errorf("%s must be a finite non-negative number", key)
+		}
+	case "GroupRatio", "group_ratio_setting.group_ratio":
+		return ratio_setting.CheckGroupRatio(value)
+	case "GroupGroupRatio", "group_ratio_setting.group_group_ratio":
+		if strings.TrimSpace(value) != "" {
+			var parsed map[string]map[string]float64
+			if err := common.UnmarshalJsonStr(value, &parsed); err != nil {
+				return fmt.Errorf("invalid %s JSON: %w", key, err)
+			}
+			for _, inner := range parsed {
+				for _, ratio := range inner {
+					if math.IsNaN(ratio) || math.IsInf(ratio, 0) || ratio < 0 {
+						return fmt.Errorf("%s ratios must be finite non-negative numbers", key)
+					}
+				}
+			}
+		}
+	case "TopupGroupRatio":
+		if strings.TrimSpace(value) != "" {
+			var parsed map[string]float64
+			if err := common.UnmarshalJsonStr(value, &parsed); err != nil {
+				return fmt.Errorf("invalid %s JSON: %w", key, err)
+			}
+			for _, ratio := range parsed {
+				if math.IsNaN(ratio) || math.IsInf(ratio, 0) || ratio < 0 {
+					return fmt.Errorf("%s ratios must be finite non-negative numbers", key)
+				}
+			}
+		}
 	}
 	return nil
 }

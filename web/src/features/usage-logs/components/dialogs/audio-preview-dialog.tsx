@@ -102,7 +102,16 @@ function AudioClipCard({ clip }: { clip: AudioClip }) {
               variant='outline'
               size='sm'
               className='h-7 gap-1 text-xs'
-              onClick={() => window.open(audioUrl, '_blank')}
+              onClick={() => {
+                try {
+                  const parsed = new URL(audioUrl, window.location.origin)
+                  if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+                    window.open(parsed.toString(), '_blank', 'noopener,noreferrer')
+                  }
+                } catch {
+                  // Ignore invalid audio URLs
+                }
+              }}
             >
               <ExternalLink className='h-3 w-3' />
               {t('Open in new tab')}

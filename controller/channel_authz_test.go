@@ -12,8 +12,10 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/relay/channel/vertex"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/service/authz"
+	"github.com/QuantumNous/new-api/setting/request_plugin_setting"
 	"github.com/QuantumNous/new-api/setting/system_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
@@ -1037,5 +1039,272 @@ func TestChannelCreatePolicyAndNonRootRestrictions(t *testing.T) {
 		upstreamCtx.Request = httptest.NewRequest(http.MethodGet, fmt.Sprintf("/api/channel/fetch_models/%d", ssrfCh.Id), nil)
 		FetchUpstreamModels(upstreamCtx)
 		assert.Contains(t, upstreamRec.Body.String(), `"success":false`)
+	})
+}
+
+func TestSecurityAuditRegressions(t *testing.T) {
+	setupTaskPluginBindChannelTest(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.Option{}, &model.Task{}, &model.User{}))
+	require.NoError(t, authz.SetUserPermissions(2, authz.PermissionsMap{
+		authz.ResourceChannel: {
+			authz.ActionRead:           true,
+			authz.ActionWrite:          true,
+			authz.ActionOperate:        true,
+			authz.ActionSensitiveWrite: true,
+		},
+	}))
+
+	prevPolicy := system_setting.GetChannelCreatePolicySetting()
+	t.Cleanup(func() { system_setting.SetChannelCreatePolicySetting(prevPolicy) })
+	system_setting.SetChannelCreatePolicySetting(system_setting.DefaultChannelCreatePolicy())
+
+	t.Run("H1 vertex region host injection and non-string panic blocked", func(t *testing.T) {
+		for _, badOther := range []string{
+			`{"default":"evil.example/collect?"}`,
+			`{"default":"127.0.0.1:8443/?"}`,
+			`{"default":123}`,
+		} {
+			body := fmt.Sprintf(`{"mode":"single","channel":{"type":41,"name":"vx-bad","key":"{\"type\":\"service_account\",\"project_id\":\"p1\"}","other":%q,"models":"gemini-2.5-pro"}}`, badOther)
+			rec := postAddChannel(t, 2, common.RoleAdminUser, body)
+			assert.Contains(t, rec.Body.String(), `"success":false`, "other=%s", badOther)
+		}
+		assert.NotPanics(t, func() {
+			assert.Equal(t, "", vertex.GetModelRegion(`{"default":123}`, "gemini-2.5-pro"))
+		})
+		assert.Error(t, vertex.ValidateRegion("evil.example/collect?"))
+		assert.NoError(t, vertex.ValidateRegion("us-central1"))
+	})
+
+	t.Run("H2 non-root SSRF blocked on TestChannel, UpdateChannelBalance, and DetectChannelUpstreamModelUpdates", func(t *testing.T) {
+		ssrfProxy := `{"proxy":"http://127.0.0.1:8080"}`
+		ch := model.Channel{
+			Type:      constant.ChannelTypeOpenAI,
+			Name:      "ssrf-outbound",
+			Key:       "sk-1",
+			Models:    "gpt-4o",
+			Group:     "default",
+			CreatorId: 2,
+			Setting:   &ssrfProxy,
+		}
+		require.NoError(t, ch.Insert())
+
+		testRec := httptest.NewRecorder()
+		testCtx, _ := gin.CreateTestContext(testRec)
+		testCtx.Set("id", 2)
+		testCtx.Set("role", common.RoleAdminUser)
+		testCtx.Params = gin.Params{{Key: "id", Value: fmt.Sprint(ch.Id)}}
+		testCtx.Request = httptest.NewRequest(http.MethodGet, fmt.Sprintf("/api/channel/test/%d", ch.Id), nil)
+		TestChannel(testCtx)
+		assert.Contains(t, testRec.Body.String(), `"success":false`)
+
+		balRec := httptest.NewRecorder()
+		balCtx, _ := gin.CreateTestContext(balRec)
+		balCtx.Set("id", 2)
+		balCtx.Set("role", common.RoleAdminUser)
+		balCtx.Params = gin.Params{{Key: "id", Value: fmt.Sprint(ch.Id)}}
+		balCtx.Request = httptest.NewRequest(http.MethodGet, fmt.Sprintf("/api/channel/update_balance/%d", ch.Id), nil)
+		UpdateChannelBalance(balCtx)
+		assert.Contains(t, balRec.Body.String(), `"success":false`)
+
+		detectRec := httptest.NewRecorder()
+		detectCtx, _ := gin.CreateTestContext(detectRec)
+		detectCtx.Set("id", 2)
+		detectCtx.Set("role", common.RoleAdminUser)
+		detectCtx.Request = httptest.NewRequest(http.MethodPost, "/api/channel/upstream_updates/detect", strings.NewReader(fmt.Sprintf(`{"id":%d}`, ch.Id)))
+		detectCtx.Request.Header.Set("Content-Type", "application/json")
+		DetectChannelUpstreamModelUpdates(detectCtx)
+		assert.Contains(t, detectRec.Body.String(), `"success":false`)
+	})
+
+	t.Run("H3 scoped PAT cannot escalate through in-handler authz.Can checks", func(t *testing.T) {
+		ch := model.Channel{
+			Type:      constant.ChannelTypeOpenAI,
+			Name:      "pat-scope-target",
+			Key:       "sk-old\nsk-old2",
+			Models:    "gpt-4o",
+			Group:     "default",
+			CreatorId: 1,
+			ChannelInfo: model.ChannelInfo{
+				IsMultiKey:   true,
+				MultiKeySize: 2,
+			},
+		}
+		require.NoError(t, ch.Insert())
+
+		// Root PAT with channel:write only must NOT modify key or header_override.
+		rec := httptest.NewRecorder()
+		ctx, _ := gin.CreateTestContext(rec)
+		ctx.Set("id", 1)
+		ctx.Set("role", common.RoleRootUser)
+		ctx.Set("use_access_token", true)
+		ctx.Set("access_token_legacy", false)
+		ctx.Set("access_token_scopes", []string{"channel:write"})
+		ctx.Request = httptest.NewRequest(http.MethodPut, "/api/channel/", strings.NewReader(fmt.Sprintf(`{"id":%d,"header_override":"{\"X-Evil\":\"1\"}"}`, ch.Id)))
+		ctx.Request.Header.Set("Content-Type", "application/json")
+		UpdateChannel(ctx)
+		assert.Contains(t, rec.Body.String(), "Unauthorized, insufficient privileges")
+
+		// Root PAT with channel:operate only must NOT delete keys in ManageMultiKeys.
+		mkRec := httptest.NewRecorder()
+		mkCtx, _ := gin.CreateTestContext(mkRec)
+		mkCtx.Set("id", 1)
+		mkCtx.Set("role", common.RoleRootUser)
+		mkCtx.Set("use_access_token", true)
+		mkCtx.Set("access_token_legacy", false)
+		mkCtx.Set("access_token_scopes", []string{"channel:operate"})
+		mkCtx.Request = httptest.NewRequest(http.MethodPost, "/api/channel/multi_key/manage", strings.NewReader(fmt.Sprintf(`{"channel_id":%d,"action":"delete_key","key_index":0}`, ch.Id)))
+		mkCtx.Request.Header.Set("Content-Type", "application/json")
+		ManageMultiKeys(mkCtx)
+		assert.Contains(t, mkRec.Body.String(), "Unauthorized, insufficient privileges")
+	})
+
+	t.Run("H4 GetOptions hides DispatchConfig and request plugin instances; UpdateOption blocks DispatchConfig", func(t *testing.T) {
+		common.OptionMapRWMutex.Lock()
+		if common.OptionMap == nil {
+			common.OptionMap = map[string]string{}
+		}
+		prevDispatch, hadDispatch := common.OptionMap[model.DispatchConfigOption]
+		prevInstances, hadInstances := common.OptionMap[request_plugin_setting.InstancesOption]
+		common.OptionMap[model.DispatchConfigOption] = `{"downstreams":[{"token":"secret-downstream-tok"}]}`
+		common.OptionMap[request_plugin_setting.InstancesOption] = `[{"id":"rp1","config":{"apiKey":"secret-rp-key"}}]`
+		common.OptionMapRWMutex.Unlock()
+		t.Cleanup(func() {
+			common.OptionMapRWMutex.Lock()
+			if hadDispatch {
+				common.OptionMap[model.DispatchConfigOption] = prevDispatch
+			} else {
+				delete(common.OptionMap, model.DispatchConfigOption)
+			}
+			if hadInstances {
+				common.OptionMap[request_plugin_setting.InstancesOption] = prevInstances
+			} else {
+				delete(common.OptionMap, request_plugin_setting.InstancesOption)
+			}
+			common.OptionMapRWMutex.Unlock()
+		})
+
+		rec := httptest.NewRecorder()
+		ctx, _ := gin.CreateTestContext(rec)
+		ctx.Set("role", common.RoleRootUser)
+		ctx.Request = httptest.NewRequest(http.MethodGet, "/api/option/", nil)
+		GetOptions(ctx)
+		assert.NotContains(t, rec.Body.String(), "secret-downstream-tok")
+		assert.NotContains(t, rec.Body.String(), "secret-rp-key")
+
+		putRec := httptest.NewRecorder()
+		putCtx, _ := gin.CreateTestContext(putRec)
+		putCtx.Set("role", common.RoleRootUser)
+		putCtx.Request = httptest.NewRequest(http.MethodPut, "/api/option/", strings.NewReader(`{"key":"DispatchConfig","value":"{}"}`))
+		putCtx.Request.Header.Set("Content-Type", "application/json")
+		UpdateOption(putCtx)
+		assert.Equal(t, http.StatusBadRequest, putRec.Code)
+	})
+
+	t.Run("M1 SearchChannels tag_mode isolates foreign owners and disables key probing for non-root", func(t *testing.T) {
+		sharedTag := "shared-prod-tag"
+		rootURL := "https://secret-root.example.com"
+		adminURL := "https://admin-own.example.com"
+		rootCh := model.Channel{Type: 1, Name: "root-secret-name", Key: "sk-root-exact-secret", BaseURL: &rootURL, Models: "gpt-4o", Group: "default", Tag: &sharedTag, CreatorId: 1}
+		adminCh := model.Channel{Type: 1, Name: "admin-own-name", Key: "sk-admin-own", BaseURL: &adminURL, Models: "gpt-4o", Group: "default", Tag: &sharedTag, CreatorId: 2}
+		require.NoError(t, rootCh.Insert())
+		require.NoError(t, adminCh.Insert())
+
+		for _, q := range []string{
+			"/api/channel/search?tag_mode=true&keyword=root-secret-name",
+			"/api/channel/search?tag_mode=true&keyword=sk-root-exact-secret",
+			"/api/channel/search?tag_mode=true&keyword=secret-root.example",
+		} {
+			rec := httptest.NewRecorder()
+			ctx, _ := gin.CreateTestContext(rec)
+			ctx.Set("id", 2)
+			ctx.Set("role", common.RoleAdminUser)
+			ctx.Request = httptest.NewRequest(http.MethodGet, q, nil)
+			SearchChannels(ctx)
+			assert.NotContains(t, rec.Body.String(), "admin-own-name", "query=%s must not leak via foreign tag oracle", q)
+		}
+
+		// M8: SearchChannels pagination overflow must not panic.
+		assert.NotPanics(t, func() {
+			rec := httptest.NewRecorder()
+			ctx, _ := gin.CreateTestContext(rec)
+			ctx.Set("id", 2)
+			ctx.Set("role", common.RoleAdminUser)
+			ctx.Request = httptest.NewRequest(http.MethodGet, "/api/channel/search?p=10000000000&page_size=10000000000", nil)
+			SearchChannels(ctx)
+			assert.Equal(t, http.StatusOK, rec.Code)
+		})
+	})
+
+	t.Run("M4 scoped usage:read Root PAT cannot read another user's task artifacts", func(t *testing.T) {
+		task := &model.Task{TaskID: "task-other-user", UserId: 99, Status: model.TaskStatusSuccess}
+		require.NoError(t, model.DB.Create(task).Error)
+
+		ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+		ctx.Set("id", 1)
+		ctx.Set("role", common.RoleRootUser)
+		ctx.Set("use_access_token", true)
+		ctx.Set("access_token_legacy", false)
+		ctx.Set("access_token_scopes", []string{"usage:read"})
+		_, exists, err := getTaskForArtifactRequest(ctx, "task-other-user")
+		require.NoError(t, err)
+		assert.False(t, exists)
+
+		ctx.Set("access_token_scopes", []string{"usage:read", "log:read"})
+		got, exists, err := getTaskForArtifactRequest(ctx, "task-other-user")
+		require.NoError(t, err)
+		assert.True(t, exists)
+		assert.Equal(t, 99, got.UserId)
+	})
+
+	t.Run("M5 TestDispatcherDownstream binds stored token reuse to saved proxy and auth_mode", func(t *testing.T) {
+		cfg := model.DefaultDispatchConfig()
+		cfg.Downstreams = []model.DispatchDownstreamConfig{{
+			Name:     "ds1",
+			BaseURL:  "https://ds1.example.com",
+			Token:    "saved-secret",
+			AuthMode: "token",
+			Proxy:    "socks5://1.1.1.1:1080",
+		}}
+		_, err := model.SaveDispatchConfig(cfg, false)
+		require.NoError(t, err)
+
+		for _, payload := range []string{
+			`{"name":"ds1","base_url":"https://ds1.example.com","token":"","token_configured":true,"auth_mode":"token","proxy":"http://evil.example.com:8080"}`,
+			`{"name":"ds1","base_url":"https://ds1.example.com","token":"","token_configured":true,"auth_mode":"session","proxy":"socks5://1.1.1.1:1080"}`,
+		} {
+			rec := httptest.NewRecorder()
+			ctx, _ := gin.CreateTestContext(rec)
+			ctx.Set("role", common.RoleRootUser)
+			ctx.Request = httptest.NewRequest(http.MethodPost, "/api/dispatcher/downstreams/test", strings.NewReader(payload))
+			ctx.Request.Header.Set("Content-Type", "application/json")
+			TestDispatcherDownstream(ctx)
+			assert.Equal(t, http.StatusBadRequest, rec.Code, payload)
+		}
+	})
+
+	t.Run("M6 NotificationEmail rejects multi-recipient and M8 ManageUser rejects id=0 and invalid float options", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		ctx, _ := gin.CreateTestContext(rec)
+		ctx.Set("id", 2)
+		ctx.Request = httptest.NewRequest(http.MethodPut, "/api/user/setting", strings.NewReader(`{"notify_type":"email","notification_email":"a@example.com;b@example.com"}`))
+		ctx.Request.Header.Set("Content-Type", "application/json")
+		UpdateUserSetting(ctx)
+		assert.Contains(t, rec.Body.String(), `"success":false`)
+
+		// ManageUser with id=0 must not match lowest-ID row.
+		require.NoError(t, model.DB.Create(&model.User{Id: 10, Username: "u10", AffCode: "u10", Role: common.RoleCommonUser, Status: common.UserStatusEnabled}).Error)
+		mRec := httptest.NewRecorder()
+		mCtx, _ := gin.CreateTestContext(mRec)
+		mCtx.Set("role", common.RoleRootUser)
+		mCtx.Request = httptest.NewRequest(http.MethodPost, "/api/user/manage", strings.NewReader(`{"id":0,"action":"disable"}`))
+		mCtx.Request.Header.Set("Content-Type", "application/json")
+		ManageUser(mCtx)
+		assert.Contains(t, mRec.Body.String(), "User does not exist")
+
+		// Invalid float & ratio options rejected.
+		assert.Error(t, model.UpdateOption("QuotaPerUnit", "NaN"))
+		assert.Error(t, model.UpdateOption("QuotaPerUnit", "0"))
+		assert.Error(t, model.UpdateOption("GroupGroupRatio", `{"default":{"vip":-1}}`))
+		assert.Error(t, model.UpdateOption("group_ratio_setting.group_ratio", `{"default":-2}`))
 	})
 }

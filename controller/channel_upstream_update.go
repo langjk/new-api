@@ -1035,6 +1035,10 @@ func DetectChannelUpstreamModelUpdates(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
+	if err := validateAdminChannelURLs(c, channel, true, true); err != nil {
+		common.ApiError(c, err)
+		return
+	}
 
 	settings := channel.GetOtherSettings()
 	modelsChanged, autoAdded, err := checkAndPersistChannelUpstreamModelUpdates(channel, &settings, true, false)

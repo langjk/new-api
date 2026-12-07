@@ -53,6 +53,7 @@ func TestChannelDeleteRoutesUseSensitiveWritePermission(t *testing.T) {
 	assertChannelRoutePermission(t, http.MethodPost, "/copy/:id", authz.ChannelSensitiveWrite, controller.CopyChannel)
 	assert.Equal(t, "channel-fetch-models", channelRateLimitedRoutes[http.MethodPost+" /fetch_models"])
 	assert.Equal(t, "channel-fetch-models", channelRateLimitedRoutes[http.MethodGet+" /fetch_models/:id"])
+	assert.Equal(t, "channel-fetch-models", channelRateLimitedRoutes[http.MethodPost+" /upstream_updates/detect"])
 	assert.Equal(t, "channel-copy", channelRateLimitedRoutes[http.MethodPost+" /copy/:id"])
 	assertChannelRoutePermission(t, http.MethodPut, "/", authz.ChannelWrite, controller.UpdateChannel)
 	assertChannelRoutePermission(t, http.MethodPut, "/tag", authz.ChannelWrite, controller.EditTagChannels)

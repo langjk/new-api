@@ -969,6 +969,10 @@ func TestChannel(c *gin.Context) {
 			return
 		}
 	}
+	if err := validateAdminChannelURLs(c, channel, true, true); err != nil {
+		common.ApiError(c, err)
+		return
+	}
 	//defer func() {
 	//	if channel.ChannelInfo.IsMultiKey {
 	//		go func() { _ = channel.SaveChannelInfo() }()
@@ -983,10 +987,7 @@ func TestChannel(c *gin.Context) {
 		return
 	}
 	tik := time.Now()
-	requestCtx := context.Background()
-	if c.Request != nil {
-		requestCtx = c.Request.Context()
-	}
+	requestCtx := outboundRequestContext(c)
 	result := testChannel(requestCtx, channel, testUserID, testModel, endpointType, isStream)
 	milliseconds := time.Since(tik).Milliseconds()
 	// Use this test's result for the same live policy as scheduled checks.

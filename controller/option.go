@@ -86,7 +86,7 @@ func GetOptions(c *gin.Context) {
 	optionValues := make(map[string]string)
 	common.OptionMapRWMutex.Lock()
 	for k, v := range common.OptionMap {
-		if k == model.DispatchProxyPoolOption || k == "theme.frontend" || k == "billing_setting.billing_mode" || k == "billing_setting.billing_expr" || k == "ResendKeyConfigured" ||
+		if k == model.DispatchProxyPoolOption || k == model.DispatchConfigOption || k == request_plugin_setting.InstancesOption || k == "theme.frontend" || k == "billing_setting.billing_mode" || k == "billing_setting.billing_expr" || k == "ResendKeyConfigured" ||
 			k == system_setting.SecurityAlertSecretConfiguredKey || k == system_setting.SecurityAlertEnvWebhookKey || k == system_setting.SecurityAlertEnvJSONLogForcedKey {
 			continue
 		}
@@ -205,6 +205,10 @@ func UpdateOption(c *gin.Context) {
 	}
 	if option.Key == model.DispatchProxyPoolOption {
 		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Use the proxy pool page to change dispatch proxies"))
+		return
+	}
+	if option.Key == model.DispatchConfigOption {
+		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid parameters"))
 		return
 	}
 	if option.Key == model.DispatchAzureTiersOption {

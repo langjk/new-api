@@ -77,6 +77,10 @@ func fetchCodexChannelWhamData(
 		c.JSON(http.StatusOK, gin.H{"success": false, "message": "channel type is not Codex"})
 		return
 	}
+	if err := validateAdminChannelURLs(c, ch, true, true); err != nil {
+		common.ApiError(c, err)
+		return
+	}
 	if ch.ChannelInfo.IsMultiKey {
 		c.JSON(http.StatusOK, gin.H{"success": false, "message": "multi-key channel is not supported"})
 		return
@@ -106,7 +110,7 @@ func fetchCodexChannelWhamData(
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(c.Request.Context(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(outboundRequestContext(c), 15*time.Second)
 	defer cancel()
 
 	statusCode, body, err := fetch(ctx, client, ch.GetBaseURL(), accessToken, accountID)
@@ -117,7 +121,7 @@ func fetchCodexChannelWhamData(
 	}
 
 	if (statusCode == http.StatusUnauthorized || statusCode == http.StatusForbidden) && strings.TrimSpace(oauthKey.RefreshToken) != "" {
-		refreshCtx, refreshCancel := context.WithTimeout(c.Request.Context(), 10*time.Second)
+		refreshCtx, refreshCancel := context.WithTimeout(outboundRequestContext(c), 10*time.Second)
 		defer refreshCancel()
 
 		res, refreshErr := service.RefreshCodexOAuthTokenWithProxy(refreshCtx, oauthKey.RefreshToken, setting.Proxy)
@@ -138,7 +142,7 @@ func fetchCodexChannelWhamData(
 				model.InitChannelCache()
 			}
 
-			ctx2, cancel2 := context.WithTimeout(c.Request.Context(), 15*time.Second)
+			ctx2, cancel2 := context.WithTimeout(outboundRequestContext(c), 15*time.Second)
 			defer cancel2()
 			statusCode, body, err = fetch(ctx2, client, ch.GetBaseURL(), oauthKey.AccessToken, accountID)
 			if err != nil {

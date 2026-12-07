@@ -14,6 +14,87 @@ import (
 	"github.com/QuantumNous/new-api/setting/system_setting"
 )
 
+type enforceSSRFOnDialKey struct{}
+
+// WithEnforceSSRFOnDial marks ctx so that relay/proxy HTTP transports enforce
+// dial-time private-IP and SSRF checks even when global EnableSSRFProtection
+// is disabled (used for non-root admin outbound channel requests).
+func WithEnforceSSRFOnDial(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, enforceSSRFOnDialKey{}, true)
+}
+
+// EnforceSSRFOnDial reports whether ctx requires dial-time SSRF enforcement.
+func EnforceSSRFOnDial(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(enforceSSRFOnDialKey{}).(bool)
+	return v
+}
+
+func currentStrictAdminProtection(allowAnyPort bool) (*common.SSRFProtection, error) {
+	fetchSetting := system_setting.GetFetchSetting()
+	var (
+		protection *common.SSRFProtection
+		err        error
+	)
+	if fetchSetting != nil && fetchSetting.EnableSSRFProtection {
+		protection, err = common.NewSSRFProtectionFromFetchSetting(
+			fetchSetting.AllowPrivateIp,
+			fetchSetting.DomainFilterMode,
+			fetchSetting.IpFilterMode,
+			fetchSetting.DomainList,
+			fetchSetting.IpList,
+			fetchSetting.AllowedPorts,
+			fetchSetting.ApplyIPFilterForDomain,
+		)
+	} else {
+		protection, err = common.NewSSRFProtectionFromFetchSetting(
+			false,
+			false,
+			false,
+			nil,
+			nil,
+			[]string{"80", "443", "8080", "8443"},
+			true,
+		)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if allowAnyPort {
+		protection.AllowedPorts = nil
+	}
+	return protection, nil
+}
+
+func wrapContextSSRFCheckDialer(base func(ctx context.Context, network, addr string) (net.Conn, error), isProxy bool) func(ctx context.Context, network, addr string) (net.Conn, error) {
+	if base == nil {
+		d := &net.Dialer{
+			Timeout:   30 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}
+		base = d.DialContext
+	}
+	protected := &protectedFetchDialer{
+		resolver:    net.DefaultResolver,
+		dialContext: base,
+		getProtection: func() (*common.SSRFProtection, bool, error) {
+			p, err := currentStrictAdminProtection(isProxy)
+			return p, true, err
+		},
+	}
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if EnforceSSRFOnDial(ctx) {
+			return protected.DialContext(ctx, network, addr)
+		}
+		return base(ctx, network, addr)
+	}
+}
+
 type ssrfResolver interface {
 	LookupIPAddr(ctx context.Context, host string) ([]net.IPAddr, error)
 }

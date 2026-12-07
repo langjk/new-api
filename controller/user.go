@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/mail"
 	"net/url"
 	"strconv"
 	"strings"
@@ -267,7 +268,7 @@ func Register(c *gin.Context) {
 	}
 	user.Username = strings.TrimSpace(user.Username)
 	user.Email = model.NormalizeEmail(user.Email)
-	if user.Username == "" {
+	if user.Username == "" || strings.Contains(user.Username, "%") {
 		common.ApiErrorT(c, "Invalid parameters")
 		return
 	}
@@ -915,6 +916,10 @@ func UpdateSelf(c *gin.Context) {
 		common.ApiErrorT(c, "Invalid input")
 		return
 	}
+	if strings.Contains(user.Username, "%") {
+		common.ApiErrorT(c, "Invalid input")
+		return
+	}
 
 	cleanUser := model.User{
 		Id:          c.GetInt("id"),
@@ -1158,13 +1163,18 @@ func ManageUser(c *gin.Context) {
 		manageUserQuota(c, req)
 		return
 	}
-	user := model.User{
-		Id: req.Id,
-	}
-	// Fill attributes
-	model.DB.Unscoped().Where(&user).First(&user)
-	if user.Id == 0 {
+	if req.Id <= 0 {
 		common.ApiErrorT(c, "User does not exist")
+		return
+	}
+	var user model.User
+	// Fill attributes
+	if err := model.DB.Unscoped().Where("id = ?", req.Id).First(&user).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			common.ApiErrorT(c, "User does not exist")
+			return
+		}
+		common.ApiError(c, err)
 		return
 	}
 	myRole := c.GetInt("role")
@@ -1422,13 +1432,18 @@ func UpdateUserSetting(c *gin.Context) {
 		}
 	}
 
-	// 如果是邮件类型，验证邮箱地址
+	// 如果是邮件类型，验证邮箱地址（仅允许单个合法邮箱地址，防止多收件人群发滥用）
 	if req.QuotaWarningType == dto.NotifyTypeEmail && req.NotificationEmail != "" {
-		// 验证邮箱格式
-		if !strings.Contains(req.NotificationEmail, "@") {
+		trimmedEmail := strings.TrimSpace(req.NotificationEmail)
+		parsedAddr, err := mail.ParseAddress(trimmedEmail)
+		if err != nil ||
+			len(trimmedEmail) > 254 ||
+			strings.ContainsAny(trimmedEmail, ";,\r\n\x00") ||
+			parsedAddr.Address != trimmedEmail {
 			common.ApiErrorT(c, "Invalid email address")
 			return
 		}
+		req.NotificationEmail = trimmedEmail
 	}
 
 	// 如果是Bark类型，验证Bark URL

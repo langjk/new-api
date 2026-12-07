@@ -11,6 +11,7 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/setting/system_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -52,6 +53,15 @@ func TestChannelBalanceDiagnosticsVisibleOnlyToRoot(t *testing.T) {
 		require.NoError(t, model.DB.Create(channel).Error)
 		advancedChannels[path] = channel
 	}
+	fetchSetting := system_setting.GetFetchSetting()
+	prevAllowPrivate := fetchSetting.AllowPrivateIp
+	prevAllowedPorts := fetchSetting.AllowedPorts
+	fetchSetting.AllowPrivateIp = true
+	fetchSetting.AllowedPorts = nil
+	t.Cleanup(func() {
+		fetchSetting.AllowPrivateIp = prevAllowPrivate
+		fetchSetting.AllowedPorts = prevAllowedPorts
+	})
 	for _, tc := range []struct {
 		name         string
 		channel      *model.Channel

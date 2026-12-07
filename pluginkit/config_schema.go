@@ -118,6 +118,19 @@ func (p *LoadedPlugin) ConfigURLHosts(config json.RawMessage) []string {
 	return p.Meta.ConfigSchema.root.urlHosts(value, nil)
 }
 
+// ChannelConfigURLHosts returns the host (and port when present) of every
+// non-empty url format value declared in meta.channelConfig.
+func (p *LoadedPlugin) ChannelConfigURLHosts(config json.RawMessage) []string {
+	if p.Meta.ChannelConfig == nil || len(config) == 0 {
+		return nil
+	}
+	var value any
+	if err := unmarshalJSON(config, &value); err != nil {
+		return nil
+	}
+	return p.Meta.ChannelConfig.root.urlHosts(value, nil)
+}
+
 func (f *configField) urlHosts(value any, hosts []string) []string {
 	switch f.Type {
 	case "string":

@@ -43,8 +43,10 @@ func registerChannelRoutes(apiRouter *gin.RouterGroup) {
 	channelRoute := apiRouter.Group("/channel")
 	channelRoute.Use(middleware.AdminAuth())
 
-	channelRoute.POST("/:id/key",
-		middleware.RootAuth(),
+	rootChannelRoute := apiRouter.Group("/channel")
+	rootChannelRoute.Use(middleware.RootAuth())
+
+	rootChannelRoute.POST("/:id/key",
 		middleware.CriticalRateLimit(),
 		middleware.DisableCache(),
 		controller.GetChannelKey,
@@ -52,16 +54,17 @@ func registerChannelRoutes(apiRouter *gin.RouterGroup) {
 
 	for _, route := range channelPermissionRoutes {
 		handlers := []gin.HandlerFunc{route.handler}
+		targetGroup := channelRoute
 		switch {
 		case slices.Contains(rootOnlyChannelRoutes, route.method+" "+route.path):
-			handlers = slices.Insert(handlers, 0, middleware.RootAuth())
+			targetGroup = rootChannelRoute
 		case strings.Contains(route.path, ":id"):
 			handlers = slices.Insert(handlers, 0, gin.HandlerFunc(controller.ChannelOwnerGuard))
 		}
 		if scope, limited := channelRateLimitedRoutes[route.method+" "+route.path]; limited {
 			handlers = slices.Insert(handlers, len(handlers)-1, middleware.UserCriticalRateLimit(scope))
 		}
-		handlePermissionRoute(channelRoute, route.method, route.path, route.permission, handlers...)
+		handlePermissionRoute(targetGroup, route.method, route.path, route.permission, handlers...)
 	}
 }
 
@@ -94,9 +97,10 @@ var rootOnlyChannelRoutes = []string{
 // proxy IP rotation) to routes that trigger outbound upstream requests or clone
 // stored credentials.
 var channelRateLimitedRoutes = map[string]string{
-	http.MethodPost + " /fetch_models":    "channel-fetch-models",
-	http.MethodGet + " /fetch_models/:id": "channel-fetch-models",
-	http.MethodPost + " /copy/:id":        "channel-copy",
+	http.MethodPost + " /fetch_models":            "channel-fetch-models",
+	http.MethodGet + " /fetch_models/:id":         "channel-fetch-models",
+	http.MethodPost + " /upstream_updates/detect": "channel-fetch-models",
+	http.MethodPost + " /copy/:id":                "channel-copy",
 }
 
 var channelPermissionRoutes = []permissionRoute{

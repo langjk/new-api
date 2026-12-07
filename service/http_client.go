@@ -43,7 +43,15 @@ type proxyURLConfig struct {
 
 func checkRedirect(req *http.Request, via []*http.Request) error {
 	urlStr := req.URL.String()
-	if err := validateURLWithCurrentFetchSetting(urlStr, true); err != nil {
+	if EnforceSSRFOnDial(req.Context()) {
+		protection, err := currentStrictAdminProtection(false)
+		if err != nil {
+			return fmt.Errorf("redirect to %s blocked: %v", urlStr, err)
+		}
+		if err := protection.ValidateURL(urlStr); err != nil {
+			return fmt.Errorf("redirect to %s blocked: %v", urlStr, err)
+		}
+	} else if err := validateURLWithCurrentFetchSetting(urlStr, true); err != nil {
 		return fmt.Errorf("redirect to %s blocked: %v", urlStr, err)
 	}
 	if len(via) >= 10 {
@@ -126,6 +134,7 @@ func newRelayHTTPTransport() *http.Transport {
 	if common.TLSInsecureSkipVerify {
 		transport.TLSClientConfig = common.InsecureTLSConfig.Clone()
 	}
+	transport.DialContext = wrapContextSSRFCheckDialer(transport.DialContext, false)
 	return transport
 }
 
@@ -235,6 +244,8 @@ func (cache *proxyHTTPClientCache) get(rawProxyURL string, policy HTTPTransportP
 	return client, ok
 }
 
+const maxProxyClientsCacheSize = 256
+
 func (cache *proxyHTTPClientCache) getOrCreate(
 	rawProxyURL string,
 	config *proxyURLConfig,
@@ -259,6 +270,21 @@ func (cache *proxyHTTPClientCache) getOrCreate(
 	client, err := factory()
 	if err != nil {
 		return nil, err
+	}
+	// Bound cached proxy transports to prevent unbounded memory/socket growth
+	// if many unique proxy URLs are submitted.
+	if proxyKey != "" && len(cache.clients) >= maxProxyClientsCacheSize {
+		for k, existing := range cache.clients {
+			if strings.HasPrefix(k, "\x00") {
+				continue // keep direct clients
+			}
+			existing.CloseIdleConnections()
+			delete(cache.clients, k)
+		}
+		clear(cache.aliases)
+		if config != nil {
+			cache.aliases[rawProxyURL] = proxyKey
+		}
 	}
 	cache.clients[fullKey] = client
 	return client, nil
@@ -293,16 +319,19 @@ func (cache *proxyHTTPClientCache) reset() map[string]*http.Client {
 }
 
 func configureProxyTransport(transport *http.Transport, proxyURL *url.URL) error {
+	baseDialer := &net.Dialer{
+		Timeout:   30 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}
+	proxyDialContext := wrapContextSSRFCheckDialer(baseDialer.DialContext, true)
 	switch proxyURL.Scheme {
 	case "http", "https":
 		transport.Proxy = http.ProxyURL(proxyURL)
+		transport.DialContext = proxyDialContext
 		return nil
 	case "socks5", "socks5h":
 		transport.Proxy = nil
-		forwardDialer := &net.Dialer{
-			Timeout:   30 * time.Second,
-			KeepAlive: 30 * time.Second,
-		}
+		forwardDialer := &contextDialerAdapter{dialContext: proxyDialContext}
 		dialer, err := proxy.FromURL(proxyURL, forwardDialer)
 		if err != nil {
 			return err
@@ -316,6 +345,18 @@ func configureProxyTransport(transport *http.Transport, proxyURL *url.URL) error
 	default:
 		return fmt.Errorf("unsupported proxy scheme")
 	}
+}
+
+type contextDialerAdapter struct {
+	dialContext func(ctx context.Context, network, addr string) (net.Conn, error)
+}
+
+func (d *contextDialerAdapter) Dial(network, addr string) (net.Conn, error) {
+	return d.dialContext(context.Background(), network, addr)
+}
+
+func (d *contextDialerAdapter) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	return d.dialContext(ctx, network, addr)
 }
 
 func newTransportFactory(proxyURL *url.URL, tlsConfig *tls.Config) (func() *http.Transport, error) {

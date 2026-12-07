@@ -1,6 +1,7 @@
 package common
 
 import (
+	"math"
 	"strconv"
 
 	"github.com/gin-gonic/gin"
@@ -15,11 +16,21 @@ type PageInfo struct {
 }
 
 func (p *PageInfo) GetStartIdx() int {
-	return (p.Page - 1) * p.PageSize
+	page := max(p.Page, 1)
+	pageSize := max(p.PageSize, 1)
+	if page-1 > math.MaxInt/pageSize {
+		return math.MaxInt
+	}
+	return (page - 1) * pageSize
 }
 
 func (p *PageInfo) GetEndIdx() int {
-	return p.Page * p.PageSize
+	page := max(p.Page, 1)
+	pageSize := max(p.PageSize, 1)
+	if page > math.MaxInt/pageSize {
+		return math.MaxInt
+	}
+	return page * pageSize
 }
 
 func (p *PageInfo) GetPageSize() int {
@@ -41,35 +52,26 @@ func (p *PageInfo) SetItems(items any) {
 func GetPageQuery(c *gin.Context) *PageInfo {
 	pageInfo := &PageInfo{}
 	// 手动获取并处理每个参数
-	if page, err := strconv.Atoi(c.Query("p")); err == nil {
+	if page, err := strconv.Atoi(c.Query("p")); err == nil && page >= 1 {
 		pageInfo.Page = page
+	} else {
+		pageInfo.Page = 1
 	}
-	if pageSize, err := strconv.Atoi(c.Query("page_size")); err == nil {
+	if pageSize, err := strconv.Atoi(c.Query("page_size")); err == nil && pageSize > 0 {
 		pageInfo.PageSize = pageSize
 	}
-	if pageInfo.Page < 1 {
-		// 兼容
-		page, _ := strconv.Atoi(c.Query("p"))
-		if page != 0 {
-			pageInfo.Page = page
-		} else {
-			pageInfo.Page = 1
-		}
-	}
 
-	if pageInfo.PageSize == 0 {
+	if pageInfo.PageSize <= 0 {
 		// 兼容
-		pageSize, _ := strconv.Atoi(c.Query("ps"))
-		if pageSize != 0 {
+		if pageSize, err := strconv.Atoi(c.Query("ps")); err == nil && pageSize > 0 {
 			pageInfo.PageSize = pageSize
 		}
-		if pageInfo.PageSize == 0 {
-			pageSize, _ = strconv.Atoi(c.Query("size")) // token page
-			if pageSize != 0 {
+		if pageInfo.PageSize <= 0 {
+			if pageSize, err := strconv.Atoi(c.Query("size")); err == nil && pageSize > 0 { // token page
 				pageInfo.PageSize = pageSize
 			}
 		}
-		if pageInfo.PageSize == 0 {
+		if pageInfo.PageSize <= 0 {
 			pageInfo.PageSize = ItemsPerPage
 		}
 	}

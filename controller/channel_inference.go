@@ -70,7 +70,11 @@ func getInferenceChannelStatus(c *gin.Context, channelType int) {
 		common.ApiError(c, errors.New("Channel type does not match the status endpoint"))
 		return
 	}
-	status, err := fetchInferenceStatus(c.Request.Context(), channel)
+	if err := validateAdminChannelURLs(c, channel, true, true); err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	status, err := fetchInferenceStatus(outboundRequestContext(c), channel)
 	if err != nil {
 		common.ApiError(c, err)
 		return

@@ -50,3 +50,19 @@ func TestComputeTieredQuota_NoClampInRange(t *testing.T) {
 	require.NoError(t, err)
 	assert.Nil(t, result.Clamp, "in-range settlement must not report a clamp")
 }
+
+func TestBillingExprRejectsLoopsAndNegativeSettlement(t *testing.T) {
+	_, err := billingexpr.CompileFromCache(`reduce(1..1000, # + #acc, 0)`)
+	assert.Error(t, err, "range operator and reduce builtin must be rejected")
+
+	negExpr := `tier("base", p * -1)`
+	snap := &billingexpr.BillingSnapshot{
+		BillingMode:  "tiered_expr",
+		ExprString:   negExpr,
+		ExprHash:     billingexpr.ExprHashString(negExpr),
+		GroupRatio:   1.0,
+		QuotaPerUnit: 500_000,
+	}
+	_, err = billingexpr.ComputeTieredQuota(snap, billingexpr.TokenParams{P: 100})
+	assert.Error(t, err, "negative evaluated cost must fail settlement")
+}

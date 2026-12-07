@@ -4,6 +4,8 @@ import (
 	"crypto/tls"
 	"encoding/base64"
 	"fmt"
+	"mime"
+	"net/mail"
 	"net/smtp"
 	"slices"
 	"strings"
@@ -100,17 +102,38 @@ func SendEmail(subject string, receiver string, content string) error {
 	if SMTPServer == "" && SMTPAccount == "" {
 		return NewMessage("SMTP server is not configured")
 	}
+	const maxSMTPRecipients = 50
+	if strings.ContainsAny(receiver, "\r\n\x00") || strings.ContainsAny(SMTPFrom, "\r\n\x00") || strings.ContainsAny(subject, "\r\n\x00") {
+		return NewMessage("Invalid email address")
+	}
+	rawRecipients := strings.Split(receiver, ";")
+	to := make([]string, 0, len(rawRecipients))
+	for _, r := range rawRecipients {
+		r = strings.TrimSpace(r)
+		if r == "" {
+			continue
+		}
+		addr, err := mail.ParseAddress(r)
+		if err != nil || addr.Address != r {
+			return NewMessage("Invalid email address")
+		}
+		to = append(to, addr.Address)
+	}
+	if len(to) == 0 || len(to) > maxSMTPRecipients {
+		return NewMessage("Invalid email address")
+	}
+	safeSystemName := strings.NewReplacer("\r", "", "\n", "", "\x00", "").Replace(SystemName)
+	encodedFromName := mime.QEncoding.Encode("utf-8", safeSystemName)
 	encodedSubject := fmt.Sprintf("=?UTF-8?B?%s?=", base64.StdEncoding.EncodeToString([]byte(subject)))
-	mail := []byte(fmt.Sprintf("To: %s\r\n"+
+	mailBody := []byte(fmt.Sprintf("To: %s\r\n"+
 		"From: %s <%s>\r\n"+
 		"Subject: %s\r\n"+
 		"Date: %s\r\n"+
 		"Message-ID: %s\r\n"+ // 添加 Message-ID 头
 		"Content-Type: text/html; charset=UTF-8\r\n\r\n%s\r\n",
-		receiver, SystemName, SMTPFrom, encodedSubject, time.Now().Format(time.RFC1123Z), id, content))
+		strings.Join(to, ", "), encodedFromName, SMTPFrom, encodedSubject, time.Now().Format(time.RFC1123Z), id, content))
 	auth := getSMTPAuth()
 	addr := fmt.Sprintf("%s:%d", SMTPServer, SMTPPort)
-	to := strings.Split(receiver, ";")
 	var err error
 	client, err := newSMTPClient(addr)
 	if err != nil {
@@ -125,8 +148,8 @@ func SendEmail(subject string, receiver string, content string) error {
 	if err = client.Mail(SMTPFrom); err != nil {
 		return err
 	}
-	for _, receiver := range to {
-		if err = client.Rcpt(receiver); err != nil {
+	for _, recipient := range to {
+		if err = client.Rcpt(recipient); err != nil {
 			return err
 		}
 	}
@@ -134,7 +157,7 @@ func SendEmail(subject string, receiver string, content string) error {
 	if err != nil {
 		return err
 	}
-	_, err = w.Write(mail)
+	_, err = w.Write(mailBody)
 	if err != nil {
 		return err
 	}
