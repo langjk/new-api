@@ -112,6 +112,114 @@ func FillSubAccountRelations(users []*User) error {
 	return nil
 }
 
+// UserParentSummary holds a user's username and, if it is a supplier
+// sub-account, its top-level supplier's id and username (including soft-deleted
+// records so historical logs and alerts still resolve).
+type UserParentSummary struct {
+	Username       string
+	ParentId       int
+	ParentUsername string
+}
+
+// ResolveUserParents resolves username and parent supplier info for userIDs in
+// at most two batched queries.
+func ResolveUserParents(userIDs []int) (map[int]UserParentSummary, error) {
+	result := make(map[int]UserParentSummary)
+	if DB == nil || len(userIDs) == 0 {
+		return result, nil
+	}
+	uniqueIDs := make([]int, 0, len(userIDs))
+	seen := make(map[int]bool, len(userIDs))
+	for _, id := range userIDs {
+		if id > 0 && !seen[id] {
+			seen[id] = true
+			uniqueIDs = append(uniqueIDs, id)
+		}
+	}
+	if len(uniqueIDs) == 0 {
+		return result, nil
+	}
+
+	var users []User
+	if err := DB.Unscoped().Select("id", "username", "parent_id").Where("id IN ?", uniqueIDs).Find(&users).Error; err != nil {
+		return nil, err
+	}
+	names := make(map[int]string, len(users))
+	missingParentIDs := make([]int, 0)
+	seenParents := make(map[int]bool)
+	for _, user := range users {
+		names[user.Id] = user.Username
+		if user.ParentId > 0 && !seen[user.ParentId] && !seenParents[user.ParentId] {
+			seenParents[user.ParentId] = true
+			missingParentIDs = append(missingParentIDs, user.ParentId)
+		}
+	}
+	if len(missingParentIDs) > 0 {
+		var parents []User
+		if err := DB.Unscoped().Select("id", "username").Where("id IN ?", missingParentIDs).Find(&parents).Error; err != nil {
+			return nil, err
+		}
+		for _, parent := range parents {
+			names[parent.Id] = parent.Username
+		}
+	}
+	for _, user := range users {
+		summary := UserParentSummary{
+			Username: user.Username,
+			ParentId: user.ParentId,
+		}
+		if user.ParentId > 0 {
+			summary.ParentUsername = names[user.ParentId]
+		}
+		result[user.Id] = summary
+	}
+	return result, nil
+}
+
+// ResolveChannelOwners resolves creator username and parent supplier username
+// for channelIDs in batched queries.
+func ResolveChannelOwners(channelIDs []int) (map[int]UserParentSummary, error) {
+	result := make(map[int]UserParentSummary)
+	if DB == nil || len(channelIDs) == 0 {
+		return result, nil
+	}
+	uniqueIDs := make([]int, 0, len(channelIDs))
+	seen := make(map[int]bool, len(channelIDs))
+	for _, id := range channelIDs {
+		if id > 0 && !seen[id] {
+			seen[id] = true
+			uniqueIDs = append(uniqueIDs, id)
+		}
+	}
+	if len(uniqueIDs) == 0 {
+		return result, nil
+	}
+
+	var rows []struct {
+		Id        int
+		CreatorId int
+	}
+	if err := DB.Model(&Channel{}).Select("id", "creator_id").Where("id IN ?", uniqueIDs).Find(&rows).Error; err != nil {
+		return nil, err
+	}
+	creatorIDs := make([]int, 0, len(rows))
+	for _, row := range rows {
+		if row.CreatorId > 0 {
+			creatorIDs = append(creatorIDs, row.CreatorId)
+		}
+	}
+	owners, err := ResolveUserParents(creatorIDs)
+	if err != nil {
+		return nil, err
+	}
+	for _, row := range rows {
+		if summary, ok := owners[row.CreatorId]; ok {
+			result[row.Id] = summary
+		}
+	}
+	return result, nil
+}
+
 // WhereChannelOwnedBy restricts a channel query to channels created by
 // userID and, when includeSubAccounts is set, to channels created by
 // userID's sub-accounts as well. A top-level supplier may read and

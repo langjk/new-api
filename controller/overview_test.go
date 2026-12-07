@@ -464,5 +464,38 @@ func TestHubOverviewSupplierIncludesSubAccounts(t *testing.T) {
 		assert.Equal(t, tc.quota, resp.Data.Consumption.TotalQuota)
 		assert.Contains(t, rec.Body.String(), "sub-channel")
 		assert.NotContains(t, rec.Body.String(), "stranger")
+		require.Len(t, resp.Data.ChannelAlerts, 1)
+		if tc.userID == 1 {
+			assert.Equal(t, "sub", resp.Data.ChannelAlerts[0].CreatorUsername)
+			assert.Equal(t, "parent", resp.Data.ChannelAlerts[0].CreatorParentUsername)
+		} else {
+			assert.Empty(t, resp.Data.ChannelAlerts[0].CreatorUsername)
+		}
 	}
+
+	// Root sees parent-child hierarchy on both channel alerts and audit alerts.
+	require.NoError(t, db.Create(&model.AuditLog{
+		EventId: "evt-sub-alert", UserId: 3, Username: "sub", ActorRole: common.RoleAdminUser,
+		CreatedAt: now - 10, Category: model.AuditCategorySecurity, Severity: model.AuditSeverityHigh,
+		Action: "sub_account.manage", Success: true,
+	}).Error)
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Set("id", 99)
+	c.Set("role", common.RoleRootUser)
+	c.Request = httptest.NewRequest(http.MethodGet, "/api/data/overview", nil)
+	GetHubOverview(c)
+	var rootResp struct {
+		Success bool               `json:"success"`
+		Data    hubOverviewPayload `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(rec.Body.Bytes(), &rootResp))
+	require.True(t, rootResp.Success, rec.Body.String())
+	require.Len(t, rootResp.Data.ChannelAlerts, 1)
+	assert.Equal(t, "sub", rootResp.Data.ChannelAlerts[0].CreatorUsername)
+	assert.Equal(t, "parent", rootResp.Data.ChannelAlerts[0].CreatorParentUsername)
+	require.NotNil(t, rootResp.Data.Incidents)
+	require.Len(t, rootResp.Data.Incidents.RecentAuditAlerts, 1)
+	assert.Equal(t, "sub", rootResp.Data.Incidents.RecentAuditAlerts[0].Username)
+	assert.Equal(t, "parent", rootResp.Data.Incidents.RecentAuditAlerts[0].ParentUsername)
 }

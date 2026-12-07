@@ -99,10 +99,14 @@ function ChannelAlertsList(props: {
             </div>
             <div className='text-muted-foreground mt-0.5 flex flex-wrap items-center gap-2 text-xs'>
               <span className='truncate'>{item.group || 'default'}</span>
-              {props.isSuperAdmin && item.creator_username && (
+              {item.creator_username && (
                 <>
                   <span>·</span>
-                  <span>{item.creator_username}</span>
+                  <span>
+                    {item.creator_parent_username
+                      ? `${item.creator_parent_username} / ${item.creator_username}`
+                      : item.creator_username}
+                  </span>
                 </>
               )}
               <span>·</span>
@@ -162,7 +166,11 @@ function AuditAlertsList(props: {
               </span>
             </div>
             <div className='text-muted-foreground mt-0.5 flex flex-wrap items-center gap-2 text-xs'>
-              <span>{item.username || t('System')}</span>
+              <span>
+                {item.parent_username && item.username
+                  ? `${item.parent_username} / ${item.username}`
+                  : item.username || t('System')}
+              </span>
               {item.route && (
                 <>
                   <span>·</span>

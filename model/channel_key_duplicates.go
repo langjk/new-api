@@ -110,15 +110,9 @@ func AnnotateChannelKeyDuplicates(channels []*Channel, isRoot bool) error {
 		matchedByChannel[i] = matchedOwners
 	}
 
-	creatorNames := make(map[int]string, len(creatorIDs))
-	if len(creatorIDs) > 0 {
-		var users []User
-		if err := DB.Select("id", "username").Where("id IN ?", creatorIDs).Find(&users).Error; err != nil {
-			return err
-		}
-		for _, user := range users {
-			creatorNames[user.Id] = user.Username
-		}
+	creatorOwners, err := ResolveUserParents(creatorIDs)
+	if err != nil {
+		return err
 	}
 
 	for i, channel := range channels {
@@ -132,9 +126,11 @@ func AnnotateChannelKeyDuplicates(channels []*Channel, isRoot bool) error {
 		slices.Sort(channel.KeyDuplicateIDs)
 		channel.KeyDuplicates = make([]ChannelKeyDuplicateRef, 0, len(channel.KeyDuplicateIDs))
 		for _, id := range channel.KeyDuplicateIDs {
+			owner := creatorOwners[matchedOwners[id]]
 			channel.KeyDuplicates = append(channel.KeyDuplicates, ChannelKeyDuplicateRef{
-				Id:              id,
-				CreatorUsername: creatorNames[matchedOwners[id]],
+				Id:                    id,
+				CreatorUsername:       owner.Username,
+				CreatorParentUsername: owner.ParentUsername,
 			})
 		}
 	}

@@ -799,14 +799,20 @@ export function useChannelsColumns(
               idsText =
                 duplicateRefs.length > 0
                   ? duplicateRefs
-                      .map(
-                        (item) =>
-                          `${item.id} (${item.creator_username || t('Unknown')})`
-                      )
+                      .map((item) => {
+                        const creator = item.creator_username || t('Unknown')
+                        const owner = item.creator_parent_username
+                          ? `${item.creator_parent_username} / ${creator}`
+                          : creator
+                        return `${item.id} (${owner})`
+                      })
                       .join(', ')
                   : duplicateIds.join(', ')
             }
-            duplicateLabel = t('Duplicate key: {{ids}}', { ids: idsText })
+            duplicateLabel = t('Duplicate key: {{ids}}', {
+              ids: idsText,
+              interpolation: { escapeValue: false },
+            })
           }
 
           return (

@@ -84,6 +84,15 @@ export function ProfileHeader({ profile, loading }: ProfileHeaderProps) {
   const avatarFallback = getUserAvatarFallback(avatarName)
   const avatarFallbackStyle = getUserAvatarStyle(avatarName)
   const roleLabel = getRoleLabel(profile.role)
+  let parentRelation = ''
+  if (profile.parent_id) {
+    parentRelation = profile.parent_username
+      ? t('Sub-account of {{username}} (ID: {{id}})', {
+          username: profile.parent_username,
+          id: profile.parent_id,
+        })
+      : t('Sub-account of ID {{id}}', { id: profile.parent_id })
+  }
   const stats: {
     label: string
     value: string
@@ -142,6 +151,13 @@ export function ProfileHeader({ profile, loading }: ProfileHeaderProps) {
                 variant='info'
                 copyText={String(profile.id)}
               />
+              {parentRelation && (
+                <StatusBadge
+                  label={parentRelation}
+                  variant='blue'
+                  copyable={false}
+                />
+              )}
             </div>
 
             <div className='text-muted-foreground flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs sm:gap-x-4 sm:text-sm'>

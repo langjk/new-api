@@ -38,6 +38,7 @@ import {
 import { getGroups, getUsers, searchUsers } from '../api'
 import {
   USER_STATUS,
+  getUserHierarchyOptions,
   getUserStatusOptions,
   getUserRoleOptions,
   isUserDeleted,
@@ -86,6 +87,7 @@ export function UsersTable() {
       { columnId: 'status', searchKey: 'status', type: 'array' },
       { columnId: 'role', searchKey: 'role', type: 'array' },
       { columnId: 'group', searchKey: 'group', type: 'array' },
+      { columnId: 'parent_id', searchKey: 'parent_id', type: 'array' },
     ],
   })
   const statusFilter =
@@ -98,6 +100,10 @@ export function UsersTable() {
       | undefined) ?? []
   const groupFilter =
     (columnFilters.find((filter) => filter.id === 'group')?.value as
+      | string[]
+      | undefined) ?? []
+  const parentFilter =
+    (columnFilters.find((filter) => filter.id === 'parent_id')?.value as
       | string[]
       | undefined) ?? []
 
@@ -139,6 +145,7 @@ export function UsersTable() {
       statusFilter,
       roleFilter,
       groupFilter,
+      parentFilter,
       sortParams,
       refreshTrigger,
     ],
@@ -147,7 +154,8 @@ export function UsersTable() {
       const hasColumnFilter =
         statusFilter.length > 0 ||
         roleFilter.length > 0 ||
-        groupFilter.length > 0
+        groupFilter.length > 0 ||
+        parentFilter.length > 0
       const params = {
         p: pagination.pageIndex + 1,
         page_size: pagination.pageSize,
@@ -162,6 +170,7 @@ export function UsersTable() {
               status: statusFilter[0] ?? '',
               role: roleFilter[0] ?? '',
               group: groupFilter[0] ?? '',
+              parent_id: parentFilter[0] ?? '',
             })
           : await getUsers(params)
 
@@ -185,6 +194,9 @@ export function UsersTable() {
   const { table } = useDataTable({
     data: users,
     columns,
+    initialColumnVisibility: {
+      parent_id: false,
+    },
     enableRowSelection: true,
     columnFilters,
     globalFilter,
@@ -196,6 +208,7 @@ export function UsersTable() {
         row.getValue('username'),
         row.original.display_name,
         row.original.email,
+        row.original.parent_username,
       ]
       return fields.some((field) =>
         String(field || '')
@@ -227,7 +240,9 @@ export function UsersTable() {
       skeletonKeyPrefix='users-skeleton'
       applyHeaderSize
       toolbarProps={{
-        searchPlaceholder: t('Filter by username, name or email...'),
+        searchPlaceholder: t(
+          'Filter by username, name, email or parent supplier...'
+        ),
         searchDebounceMs: 500,
         filters: [
           {
@@ -240,6 +255,12 @@ export function UsersTable() {
             columnId: 'role',
             title: t('Role'),
             options: getUserRoleOptions(t),
+            singleSelect: true,
+          },
+          {
+            columnId: 'parent_id',
+            title: t('Account Hierarchy'),
+            options: getUserHierarchyOptions(t),
             singleSelect: true,
           },
           {

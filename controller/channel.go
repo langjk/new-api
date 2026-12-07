@@ -575,7 +575,8 @@ func SearchChannels(c *gin.Context) {
 	if len(creatorFilter) > 0 {
 		filtered := make([]*model.Channel, 0, len(channelData))
 		for _, channel := range channelData {
-			if channel.CreatorUsername != "" && slices.Contains(creatorFilter, channel.CreatorUsername) {
+			if (channel.CreatorUsername != "" && slices.Contains(creatorFilter, channel.CreatorUsername)) ||
+				(channel.CreatorParentUsername != "" && slices.Contains(creatorFilter, channel.CreatorParentUsername)) {
 				filtered = append(filtered, channel)
 			}
 		}

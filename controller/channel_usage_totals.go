@@ -24,16 +24,17 @@ type channelUsageGroup struct {
 	UserID int `json:"user_id"`
 	// ParentID is set on owner rows of supplier sub-accounts: the id of the
 	// top-level supplier the sub-account's usage rolls up to.
-	ParentID      int                      `json:"parent_id,omitempty"`
-	Username      string                   `json:"username"`
-	DisplayName   string                   `json:"display_name"`
-	Source        string                   `json:"source"`
-	Quota         int64                    `json:"quota"`
-	RecentQuota   int64                    `json:"recent_quota"`
-	PeriodQuota   int64                    `json:"period_quota"`
-	ChannelCount  int64                    `json:"channel_count"`
-	RetainedCount int64                    `json:"retained_count"`
-	Downstreams   []channelUsageDownstream `json:"downstreams"`
+	ParentID       int                      `json:"parent_id,omitempty"`
+	ParentUsername string                   `json:"parent_username,omitempty"`
+	Username       string                   `json:"username"`
+	DisplayName    string                   `json:"display_name"`
+	Source         string                   `json:"source"`
+	Quota          int64                    `json:"quota"`
+	RecentQuota    int64                    `json:"recent_quota"`
+	PeriodQuota    int64                    `json:"period_quota"`
+	ChannelCount   int64                    `json:"channel_count"`
+	RetainedCount  int64                    `json:"retained_count"`
+	Downstreams    []channelUsageDownstream `json:"downstreams"`
 }
 
 type channelUsageUser struct {
@@ -317,9 +318,23 @@ func GetChannelUsageTotals(c *gin.Context) {
 			}
 		}
 	}
+	parentIDList := make([]int, 0)
+	for _, row := range owners {
+		if row.ParentID > 0 {
+			parentIDList = append(parentIDList, row.ParentID)
+		}
+	}
+	parentSummaries, err := model.ResolveUserParents(parentIDList)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
 	userRows := make([]channelUsageGroup, 0, len(owners))
 	sourceRows := make([]channelUsageGroup, 0, len(sources))
 	for _, row := range owners {
+		if row.ParentID > 0 {
+			row.ParentUsername = parentSummaries[row.ParentID].Username
+		}
 		userRows = append(userRows, *row)
 	}
 	for _, row := range sources {

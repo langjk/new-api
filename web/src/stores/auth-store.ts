@@ -40,6 +40,7 @@ export interface AuthUser {
   role: number
   /** Id of the supplier that opened this sub-account; 0 for a top-level account. */
   parent_id?: number
+  parent_username?: string
   status?: number
   group?: string
   quota?: number

@@ -118,6 +118,7 @@ export function UsersMutateDrawer({
   const currentUser = useAuthStore((s) => s.auth.user)
   const [isSubmitting, setIsSubmitting] = useState(false)
   const [quotaDialogOpen, setQuotaDialogOpen] = useState(false)
+  const [loadedUser, setLoadedUser] = useState<User | null>(null)
   // Matrix as loaded from the server; an unchanged matrix is not resubmitted so
   // routine edits of an administrator do not require step-up verification.
   const loadedPermissions = useRef<AdminPermissionMatrix | undefined>(undefined)
@@ -146,10 +147,12 @@ export function UsersMutateDrawer({
   // Load existing data when updating
   useEffect(() => {
     if (open && isUpdate && currentRow) {
+      setLoadedUser(currentRow)
       // For update, fetch fresh data
       getUser(currentRow.id)
         .then((result) => {
           if (result.success && result.data) {
+            setLoadedUser(result.data)
             loadedPermissions.current = result.data.admin_permissions
             form.reset(transformUserToFormDefaults(result.data))
           } else {
@@ -158,6 +161,7 @@ export function UsersMutateDrawer({
         })
         .catch((error) => handleServerError(error, t('Failed to load')))
     } else if (open && !isUpdate) {
+      setLoadedUser(null)
       // For create, reset to defaults
       form.reset(USER_FORM_DEFAULT_VALUES)
     }
@@ -171,6 +175,21 @@ export function UsersMutateDrawer({
   const selectedRole = form.watch('role')
   const canEditAdminPermissions = currentUser?.role === ROLE.SUPER_ADMIN
   const targetIsAdmin = (selectedRole ?? currentRow?.role ?? 0) >= ROLE.ADMIN
+  const effectiveUser = loadedUser ?? currentRow
+  const parentId = effectiveUser?.parent_id ?? 0
+  const parentUsername = effectiveUser?.parent_username ?? ''
+  const subAccountCount = effectiveUser?.sub_account_count ?? 0
+  let hierarchyLabel = ''
+  if (parentId > 0) {
+    hierarchyLabel = parentUsername
+      ? t('Sub-account of {{username}} (ID: {{id}})', {
+          username: parentUsername,
+          id: parentId,
+        })
+      : t('Sub-account of ID {{id}}', { id: parentId })
+  } else if (subAccountCount > 0) {
+    hierarchyLabel = t('Sub-accounts: {{count}}', { count: subAccountCount })
+  }
 
   const onSubmit = async (data: UserFormValues) => {
     if (!isUpdate || data.password) {
@@ -331,6 +350,15 @@ export function UsersMutateDrawer({
                     </FormItem>
                   )}
                 />
+
+                {isUpdate && hierarchyLabel && (
+                  <div className='bg-muted/40 flex items-center justify-between gap-2 rounded-lg border px-3 py-2 text-xs'>
+                    <span className='text-muted-foreground'>
+                      {t('Account Hierarchy')}
+                    </span>
+                    <span className='font-medium'>{hierarchyLabel}</span>
+                  </div>
+                )}
 
                 {!isUpdate && (
                   <FormField
@@ -558,6 +586,21 @@ export function UsersMutateDrawer({
                         )
                       }}
                     />
+                    {isUpdate && parentId > 0 && (
+                      <p className='text-muted-foreground text-xs'>
+                        {t(
+                          'This sub-account inherits channel creation permissions from its parent supplier and cannot exceed its parent permissions.'
+                        )}
+                      </p>
+                    )}
+                    {isUpdate && parentId === 0 && subAccountCount > 0 && (
+                      <p className='text-muted-foreground text-xs'>
+                        {t(
+                          'Permission changes here also cap or update inherited channel permissions for {{count}} sub-account(s).',
+                          { count: subAccountCount }
+                        )}
+                      </p>
+                    )}
                     {currentUser && (
                       <p className='text-muted-foreground text-xs'>
                         {hasPermission(

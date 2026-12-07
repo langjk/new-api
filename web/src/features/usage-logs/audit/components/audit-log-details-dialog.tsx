@@ -153,6 +153,12 @@ export function AuditLogDetailsDialog(props: { entry: AuditLog }) {
           {detail.actor && (
             <DetailRow label={t('Operator')} value={detail.actor} />
           )}
+          {props.entry.parent_username && (
+            <DetailRow
+              label={t('Parent supplier')}
+              value={props.entry.parent_username}
+            />
+          )}
           {detail.actorRole && (
             <DetailRow label={t('Role')} value={detail.actorRole} />
           )}

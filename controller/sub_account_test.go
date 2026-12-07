@@ -209,6 +209,19 @@ func TestSupplierSubAccountLifecycle(t *testing.T) {
 	allUsers = rootList(GetAllUsers, "p=1&page_size=50")
 	assert.Equal(t, "supplier-parent", allUsers[sub.Id].ParentUsername)
 	assert.Zero(t, allUsers[parent.Id].SubAccountCount)
+
+	// SearchUsers supports parent_id filtering and parent-username keyword matching.
+	subOnly := rootList(SearchUsers, "parent_id=-1&p=1&page_size=50")
+	assert.Contains(t, subOnly, sub.Id)
+	assert.NotContains(t, subOnly, parent.Id)
+	topOnly := rootList(SearchUsers, "parent_id=0&p=1&page_size=50")
+	assert.Contains(t, topOnly, parent.Id)
+	assert.NotContains(t, topOnly, sub.Id)
+	byParentKeyword := rootList(SearchUsers, "keyword=supplier-parent&p=1&page_size=50")
+	assert.Contains(t, byParentKeyword, parent.Id)
+	assert.Contains(t, byParentKeyword, sub.Id)
+	assert.Equal(t, "supplier-parent", buildSelfUserData(&sub)["parent_username"])
+
 	var critical int64
 	require.NoError(t, db.Model(&model.AuditLog{}).Where("action = ? AND severity = ?", "sub_account.manage", model.AuditSeverityCritical).Count(&critical).Error)
 	assert.EqualValues(t, 2, critical)

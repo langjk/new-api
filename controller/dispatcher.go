@@ -161,25 +161,27 @@ func GetDispatcherSyncLogs(c *gin.Context) {
 // until it is listed here. The ban reason is shown so owners can see why a
 // downstream disabled their channel.
 type channelOwnerSyncLog struct {
-	Id              int    `json:"id"`
-	SyncType        string `json:"sync_type"`
-	TriggerSource   string `json:"trigger_source"`
-	SyncedAt        int64  `json:"synced_at"`
-	ChannelId       int    `json:"channel_id"`
-	ChannelName     string `json:"channel_name"`
-	Downstream      string `json:"downstream"`
-	DownstreamGroup string `json:"downstream_group"`
-	RemoteChannelId int    `json:"remote_channel_id"`
-	SourceTable     string `json:"source_table"`
-	Status          string `json:"status"`
-	Event           string `json:"event"`
-	PrevUsedQuota   *int64 `json:"prev_used_quota"`
-	UsedQuota       *int64 `json:"used_quota"`
-	DeltaQuota      int64  `json:"delta_quota"`
-	RemoteStatus    *int   `json:"remote_status"`
-	BanReason       string `json:"ban_reason"`
-	BanTime         *int64 `json:"ban_time"`
-	ErrorMessage    string `json:"error_message"`
+	Id                    int    `json:"id"`
+	SyncType              string `json:"sync_type"`
+	TriggerSource         string `json:"trigger_source"`
+	SyncedAt              int64  `json:"synced_at"`
+	ChannelId             int    `json:"channel_id"`
+	ChannelName           string `json:"channel_name"`
+	CreatorUsername       string `json:"creator_username,omitempty"`
+	CreatorParentUsername string `json:"creator_parent_username,omitempty"`
+	Downstream            string `json:"downstream"`
+	DownstreamGroup       string `json:"downstream_group"`
+	RemoteChannelId       int    `json:"remote_channel_id"`
+	SourceTable           string `json:"source_table"`
+	Status                string `json:"status"`
+	Event                 string `json:"event"`
+	PrevUsedQuota         *int64 `json:"prev_used_quota"`
+	UsedQuota             *int64 `json:"used_quota"`
+	DeltaQuota            int64  `json:"delta_quota"`
+	RemoteStatus          *int   `json:"remote_status"`
+	BanReason             string `json:"ban_reason"`
+	BanTime               *int64 `json:"ban_time"`
+	ErrorMessage          string `json:"error_message"`
 }
 
 // GetDispatcherChannelSyncLogs lists per-channel sync logs. Root sees every
@@ -315,6 +317,17 @@ func GetDispatcherChannelSyncLogs(c *gin.Context) {
 		return
 	}
 
+	channelIDs := make([]int, 0, len(items))
+	for _, item := range items {
+		if item.ChannelId > 0 {
+			channelIDs = append(channelIDs, item.ChannelId)
+		}
+	}
+	channelOwners := map[int]model.UserParentSummary{}
+	if resolved, resolveErr := model.ResolveChannelOwners(channelIDs); resolveErr == nil {
+		channelOwners = resolved
+	}
+
 	if !isRoot {
 		// Configured downstreams the owner has no logs on stay hidden.
 		downstreams, err := model.DispatchChannelSyncLogDownstreams(filter.OwnerId)
@@ -328,26 +341,29 @@ func GetDispatcherChannelSyncLogs(c *gin.Context) {
 			if item.Status == model.DispatchSyncStatusFailed {
 				errorMessage = "Failed to fetch downstream channel stats"
 			}
+			owner := channelOwners[item.ChannelId]
 			ownerItems = append(ownerItems, channelOwnerSyncLog{
-				Id:              item.Id,
-				SyncType:        item.SyncType,
-				TriggerSource:   item.TriggerSource,
-				SyncedAt:        item.SyncedAt,
-				ChannelId:       item.ChannelId,
-				ChannelName:     item.ChannelName,
-				Downstream:      item.Downstream,
-				DownstreamGroup: item.DownstreamGroup,
-				RemoteChannelId: item.RemoteChannelId,
-				SourceTable:     item.SourceTable,
-				Status:          item.Status,
-				Event:           item.Event,
-				PrevUsedQuota:   item.PrevUsedQuota,
-				UsedQuota:       item.UsedQuota,
-				DeltaQuota:      item.DeltaQuota,
-				RemoteStatus:    item.RemoteStatus,
-				BanReason:       item.BanReason,
-				BanTime:         item.BanTime,
-				ErrorMessage:    errorMessage,
+				Id:                    item.Id,
+				SyncType:              item.SyncType,
+				TriggerSource:         item.TriggerSource,
+				SyncedAt:              item.SyncedAt,
+				ChannelId:             item.ChannelId,
+				ChannelName:           item.ChannelName,
+				CreatorUsername:       owner.Username,
+				CreatorParentUsername: owner.ParentUsername,
+				Downstream:            item.Downstream,
+				DownstreamGroup:       item.DownstreamGroup,
+				RemoteChannelId:       item.RemoteChannelId,
+				SourceTable:           item.SourceTable,
+				Status:                item.Status,
+				Event:                 item.Event,
+				PrevUsedQuota:         item.PrevUsedQuota,
+				UsedQuota:             item.UsedQuota,
+				DeltaQuota:            item.DeltaQuota,
+				RemoteStatus:          item.RemoteStatus,
+				BanReason:             item.BanReason,
+				BanTime:               item.BanTime,
+				ErrorMessage:          errorMessage,
 			})
 		}
 		common.ApiSuccess(c, gin.H{
@@ -359,6 +375,12 @@ func GetDispatcherChannelSyncLogs(c *gin.Context) {
 			"downstreams": downstreams,
 		})
 		return
+	}
+
+	for i := range items {
+		owner := channelOwners[items[i].ChannelId]
+		items[i].CreatorUsername = owner.Username
+		items[i].CreatorParentUsername = owner.ParentUsername
 	}
 
 	downstreams := make([]string, 0)
@@ -484,6 +506,19 @@ func GetDispatcherPushLogs(c *gin.Context) {
 	if err != nil {
 		common.ApiErrorStatus(c, http.StatusInternalServerError, common.NewMessage("Failed to load push logs"))
 		return
+	}
+	pushChannelIDs := make([]int, 0, len(items))
+	for _, item := range items {
+		if item.ChannelId > 0 {
+			pushChannelIDs = append(pushChannelIDs, item.ChannelId)
+		}
+	}
+	if owners, resolveErr := model.ResolveChannelOwners(pushChannelIDs); resolveErr == nil {
+		for i := range items {
+			owner := owners[items[i].ChannelId]
+			items[i].CreatorUsername = owner.Username
+			items[i].CreatorParentUsername = owner.ParentUsername
+		}
 	}
 
 	downstreams := make([]string, 0)

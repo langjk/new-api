@@ -212,28 +212,30 @@ type DispatchSyncLogFilter struct {
 
 // DispatchChannelSyncLog records per-downstream-channel usage/status sync details for Root inspection.
 type DispatchChannelSyncLog struct {
-	Id                int      `json:"id" gorm:"primaryKey;autoIncrement"`
-	SyncLogId         int      `json:"sync_log_id" gorm:"not null;default:0;index"`
-	SyncType          string   `json:"sync_type" gorm:"type:varchar(32);not null"`
-	TriggerSource     string   `json:"trigger_source" gorm:"type:varchar(16);not null;default:'scheduled'"`
-	SyncedAt          int64    `json:"synced_at" gorm:"type:bigint;not null;index:idx_dcs_synced_at;index:idx_dcs_ds_time,priority:2;index:idx_dcs_channel_time,priority:2"`
-	ChannelId         int      `json:"channel_id" gorm:"not null;index:idx_dcs_channel_time,priority:1"`
-	ChannelName       string   `json:"channel_name" gorm:"type:varchar(191);not null;default:''"`
-	Downstream        string   `json:"downstream" gorm:"type:varchar(64);not null;index:idx_dcs_ds_time,priority:1"`
-	DownstreamGroup   string   `json:"downstream_group" gorm:"type:varchar(191);not null;default:''"`
-	RemoteChannelId   int      `json:"remote_channel_id" gorm:"not null;index"`
-	RemoteChannelName string   `json:"remote_channel_name" gorm:"type:varchar(191);not null;default:''"`
-	SourceTable       string   `json:"source_table" gorm:"type:varchar(24);not null;default:'dispatch'"`
-	Status            string   `json:"status" gorm:"type:varchar(16);not null;index"`
-	Event             string   `json:"event" gorm:"type:varchar(32);not null;index"`
-	PrevUsedQuota     *int64   `json:"prev_used_quota" gorm:"type:bigint"`
-	UsedQuota         *int64   `json:"used_quota" gorm:"type:bigint"`
-	DeltaQuota        int64    `json:"delta_quota" gorm:"type:bigint;not null;default:0"`
-	RemoteStatus      *int     `json:"remote_status"`
-	BanReason         string   `json:"ban_reason" gorm:"type:text"`
-	BanTime           *int64   `json:"ban_time" gorm:"type:bigint"`
-	ErrorMessage      string   `json:"error_message" gorm:"type:text"`
-	Details           LongText `json:"details,omitempty"`
+	Id                    int      `json:"id" gorm:"primaryKey;autoIncrement"`
+	SyncLogId             int      `json:"sync_log_id" gorm:"not null;default:0;index"`
+	SyncType              string   `json:"sync_type" gorm:"type:varchar(32);not null"`
+	TriggerSource         string   `json:"trigger_source" gorm:"type:varchar(16);not null;default:'scheduled'"`
+	SyncedAt              int64    `json:"synced_at" gorm:"type:bigint;not null;index:idx_dcs_synced_at;index:idx_dcs_ds_time,priority:2;index:idx_dcs_channel_time,priority:2"`
+	ChannelId             int      `json:"channel_id" gorm:"not null;index:idx_dcs_channel_time,priority:1"`
+	ChannelName           string   `json:"channel_name" gorm:"type:varchar(191);not null;default:''"`
+	CreatorUsername       string   `json:"creator_username,omitempty" gorm:"-"`
+	CreatorParentUsername string   `json:"creator_parent_username,omitempty" gorm:"-"`
+	Downstream            string   `json:"downstream" gorm:"type:varchar(64);not null;index:idx_dcs_ds_time,priority:1"`
+	DownstreamGroup       string   `json:"downstream_group" gorm:"type:varchar(191);not null;default:''"`
+	RemoteChannelId       int      `json:"remote_channel_id" gorm:"not null;index"`
+	RemoteChannelName     string   `json:"remote_channel_name" gorm:"type:varchar(191);not null;default:''"`
+	SourceTable           string   `json:"source_table" gorm:"type:varchar(24);not null;default:'dispatch'"`
+	Status                string   `json:"status" gorm:"type:varchar(16);not null;index"`
+	Event                 string   `json:"event" gorm:"type:varchar(32);not null;index"`
+	PrevUsedQuota         *int64   `json:"prev_used_quota" gorm:"type:bigint"`
+	UsedQuota             *int64   `json:"used_quota" gorm:"type:bigint"`
+	DeltaQuota            int64    `json:"delta_quota" gorm:"type:bigint;not null;default:0"`
+	RemoteStatus          *int     `json:"remote_status"`
+	BanReason             string   `json:"ban_reason" gorm:"type:text"`
+	BanTime               *int64   `json:"ban_time" gorm:"type:bigint"`
+	ErrorMessage          string   `json:"error_message" gorm:"type:text"`
+	Details               LongText `json:"details,omitempty"`
 }
 
 // DispatchMasterChannelMeta holds non-secret master channel metadata captured alongside sync logs.
@@ -289,25 +291,27 @@ type DispatchChannelSyncLogSummary struct {
 
 // DispatchPushLog records per-channel downstream delivery, group-update, repush, and bind attempts for Root inspection.
 type DispatchPushLog struct {
-	Id                int      `json:"id" gorm:"primaryKey;autoIncrement"`
-	PushedAt          int64    `json:"pushed_at" gorm:"type:bigint;not null;index:idx_dpl_pushed_at;index:idx_dpl_ds_time,priority:2;index:idx_dpl_channel_time,priority:2"`
-	TriggerSource     string   `json:"trigger_source" gorm:"type:varchar(16);not null;default:'scheduled'"`
-	Action            string   `json:"action" gorm:"type:varchar(24);not null;index"`
-	Event             string   `json:"event" gorm:"type:varchar(32);not null;index"`
-	Status            string   `json:"status" gorm:"type:varchar(16);not null;index"`
-	Stage             string   `json:"stage" gorm:"type:varchar(64);not null;default:''"`
-	ChannelId         int      `json:"channel_id" gorm:"not null;index:idx_dpl_channel_time,priority:1"`
-	ChannelName       string   `json:"channel_name" gorm:"type:varchar(191);not null;default:''"`
-	Downstream        string   `json:"downstream" gorm:"type:varchar(64);not null;index:idx_dpl_ds_time,priority:1"`
-	DownstreamGroup   string   `json:"downstream_group" gorm:"type:varchar(191);not null;default:''"`
-	RemoteChannelId   int      `json:"remote_channel_id" gorm:"not null;default:0;index"`
-	RemoteChannelName string   `json:"remote_channel_name" gorm:"type:varchar(191);not null;default:''"`
-	Attempt           int      `json:"attempt" gorm:"not null;default:1"`
-	HTTPStatus        int      `json:"http_status" gorm:"not null;default:0"`
-	DurationMs        int64    `json:"duration_ms" gorm:"type:bigint;not null;default:0"`
-	NodeName          string   `json:"node_name" gorm:"type:varchar(64);not null;default:''"`
-	ErrorMessage      string   `json:"error_message" gorm:"type:text"`
-	Details           LongText `json:"details,omitempty"`
+	Id                    int      `json:"id" gorm:"primaryKey;autoIncrement"`
+	PushedAt              int64    `json:"pushed_at" gorm:"type:bigint;not null;index:idx_dpl_pushed_at;index:idx_dpl_ds_time,priority:2;index:idx_dpl_channel_time,priority:2"`
+	TriggerSource         string   `json:"trigger_source" gorm:"type:varchar(16);not null;default:'scheduled'"`
+	Action                string   `json:"action" gorm:"type:varchar(24);not null;index"`
+	Event                 string   `json:"event" gorm:"type:varchar(32);not null;index"`
+	Status                string   `json:"status" gorm:"type:varchar(16);not null;index"`
+	Stage                 string   `json:"stage" gorm:"type:varchar(64);not null;default:''"`
+	ChannelId             int      `json:"channel_id" gorm:"not null;index:idx_dpl_channel_time,priority:1"`
+	ChannelName           string   `json:"channel_name" gorm:"type:varchar(191);not null;default:''"`
+	CreatorUsername       string   `json:"creator_username,omitempty" gorm:"-"`
+	CreatorParentUsername string   `json:"creator_parent_username,omitempty" gorm:"-"`
+	Downstream            string   `json:"downstream" gorm:"type:varchar(64);not null;index:idx_dpl_ds_time,priority:1"`
+	DownstreamGroup       string   `json:"downstream_group" gorm:"type:varchar(191);not null;default:''"`
+	RemoteChannelId       int      `json:"remote_channel_id" gorm:"not null;default:0;index"`
+	RemoteChannelName     string   `json:"remote_channel_name" gorm:"type:varchar(191);not null;default:''"`
+	Attempt               int      `json:"attempt" gorm:"not null;default:1"`
+	HTTPStatus            int      `json:"http_status" gorm:"not null;default:0"`
+	DurationMs            int64    `json:"duration_ms" gorm:"type:bigint;not null;default:0"`
+	NodeName              string   `json:"node_name" gorm:"type:varchar(64);not null;default:''"`
+	ErrorMessage          string   `json:"error_message" gorm:"type:text"`
+	Details               LongText `json:"details,omitempty"`
 }
 
 // DispatchPushLogFilter specifies query filters for listing per-channel push logs.

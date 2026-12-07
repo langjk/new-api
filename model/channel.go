@@ -26,8 +26,9 @@ import (
 )
 
 type ChannelKeyDuplicateRef struct {
-	Id              int    `json:"id"`
-	CreatorUsername string `json:"creator_username,omitempty"`
+	Id                    int    `json:"id"`
+	CreatorUsername       string `json:"creator_username,omitempty"`
+	CreatorParentUsername string `json:"creator_parent_username,omitempty"`
 }
 
 type Channel struct {

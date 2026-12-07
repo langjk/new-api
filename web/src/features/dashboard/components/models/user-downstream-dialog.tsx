@@ -52,6 +52,16 @@ export function UserDownstreamDialog(props: {
       ? props.money(props.user?.period_quota ?? 0)
       : '—'
   }
+  let parentSuffix = ''
+  if (props.user?.parent_id) {
+    const relation = props.user.parent_username
+      ? t('Sub-account of {{username}} (ID: {{id}})', {
+          username: props.user.parent_username,
+          id: props.user.parent_id,
+        })
+      : t('Sub-account of ID {{id}}', { id: props.user.parent_id })
+    parentSuffix = ` · ${relation}`
+  }
   return (
     <Dialog
       open={Boolean(props.user)}
@@ -59,7 +69,7 @@ export function UserDownstreamDialog(props: {
         if (!open) props.onClose()
       }}
       title={t('Downstream consumption')}
-      description={`${props.user?.display_name || props.user?.username || ''} · ID ${props.user?.user_id ?? ''}`}
+      description={`${props.user?.display_name || props.user?.username || ''} · ID ${props.user?.user_id ?? ''}${parentSuffix}`}
       contentClassName='sm:max-w-3xl'
       bodyClassName='space-y-4'
     >

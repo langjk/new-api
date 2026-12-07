@@ -166,32 +166,41 @@ function UsageTable(props: {
         {
           id: 'name',
           header: t(props.users ? 'User' : 'Channel source'),
-          cell: (row) => (
-            <div className='max-w-xs break-all'>
-              <p className='font-medium'>
-                {props.users ? (
-                  <Button
-                    variant='link'
-                    className='h-auto max-w-full justify-start p-0 text-left whitespace-normal'
-                    onClick={() => props.onUserClick?.(row.user_id)}
-                    aria-label={`${t('View downstream consumption')}: ${row.display_name || row.username || row.user_id}`}
-                  >
-                    {row.display_name || row.username || t('Unknown')}
-                  </Button>
-                ) : (
-                  row.source
-                )}
-              </p>
-              {props.users && (
-                <p className='text-muted-foreground text-xs'>
-                  {row.username} · ID {row.user_id}
-                  {row.parent_id
-                    ? ` · ${t('Sub-account of ID {{id}}', { id: row.parent_id })}`
-                    : null}
+          cell: (row) => {
+            let parentRelation = ''
+            if (row.parent_id) {
+              parentRelation = row.parent_username
+                ? t('Sub-account of {{username}} (ID: {{id}})', {
+                    username: row.parent_username,
+                    id: row.parent_id,
+                  })
+                : t('Sub-account of ID {{id}}', { id: row.parent_id })
+            }
+            return (
+              <div className='max-w-xs break-all'>
+                <p className='font-medium'>
+                  {props.users ? (
+                    <Button
+                      variant='link'
+                      className='h-auto max-w-full justify-start p-0 text-left whitespace-normal'
+                      onClick={() => props.onUserClick?.(row.user_id)}
+                      aria-label={`${t('View downstream consumption')}: ${row.display_name || row.username || row.user_id}`}
+                    >
+                      {row.display_name || row.username || t('Unknown')}
+                    </Button>
+                  ) : (
+                    row.source
+                  )}
                 </p>
-              )}
-            </div>
-          ),
+                {props.users && (
+                  <p className='text-muted-foreground text-xs'>
+                    {row.username} · ID {row.user_id}
+                    {parentRelation ? ` · ${parentRelation}` : null}
+                  </p>
+                )}
+              </div>
+            )
+          },
         },
         ...(props.period
           ? [
@@ -341,7 +350,7 @@ export function ChannelTotalsDashboard() {
   const filtered = (rows: ChannelUsageGroup[]) =>
     rows
       .filter((row) =>
-        `${row.source} ${row.username} ${row.display_name} ${row.user_id}`
+        `${row.source} ${row.username} ${row.display_name} ${row.user_id} ${row.parent_username ?? ''}`
           .toLowerCase()
           .includes(search.trim().toLowerCase())
       )

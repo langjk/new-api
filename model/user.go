@@ -445,7 +445,7 @@ func GetAllUsers(pageInfo *common.PageInfo, sortOptions ...UserSortOptions) (use
 	return users, total, nil
 }
 
-func SearchUsers(keyword string, group string, role *int, status *int, startIdx int, num int, sortOptions ...UserSortOptions) ([]*User, int64, error) {
+func SearchUsers(keyword string, group string, role *int, status *int, parentId *int, startIdx int, num int, sortOptions ...UserSortOptions) ([]*User, int64, error) {
 	var users []*User
 	var total int64
 	var err error
@@ -465,18 +465,32 @@ func SearchUsers(keyword string, group string, role *int, status *int, startIdx 
 	query := tx.Unscoped().Model(&User{})
 
 	// 构建搜索条件
-	likeCondition := "username LIKE ? OR email LIKE ? OR display_name LIKE ?"
-	likeArgs := []any{"%" + keyword + "%", "%" + keyword + "%", "%" + keyword + "%"}
+	if keyword != "" {
+		likePattern := "%" + keyword + "%"
+		likeCondition := "username LIKE ? OR email LIKE ? OR display_name LIKE ?"
+		likeArgs := []any{likePattern, likePattern, likePattern}
 
-	// 尝试将关键字转换为整数ID
-	keywordInt, err := strconv.Atoi(keyword)
-	if err == nil {
-		// 如果是数字，同时搜索ID和其他字段
-		likeCondition = "id = ? OR " + likeCondition
-		likeArgs = append([]any{keywordInt}, likeArgs...)
+		// 尝试将关键字转换为整数ID
+		if keywordInt, parseErr := strconv.Atoi(keyword); parseErr == nil {
+			likeCondition = "id = ? OR parent_id = ? OR " + likeCondition
+			likeArgs = append([]any{keywordInt, keywordInt}, likeArgs...)
+		}
+
+		// Also match sub-accounts whose parent supplier matches the keyword.
+		var matchingParentIDs []int
+		if err := tx.Unscoped().Model(&User{}).
+			Where("username LIKE ? OR display_name LIKE ?", likePattern, likePattern).
+			Pluck("id", &matchingParentIDs).Error; err != nil {
+			tx.Rollback()
+			return nil, 0, err
+		}
+		if len(matchingParentIDs) > 0 {
+			likeCondition += " OR parent_id IN ?"
+			likeArgs = append(likeArgs, matchingParentIDs)
+		}
+
+		query = query.Where("("+likeCondition+")", likeArgs...)
 	}
-
-	query = query.Where("("+likeCondition+")", likeArgs...)
 	if group != "" {
 		query = query.Where(commonGroupCol+" = ?", group)
 	}
@@ -488,6 +502,16 @@ func SearchUsers(keyword string, group string, role *int, status *int, startIdx 
 			query = query.Where("deleted_at IS NOT NULL")
 		} else {
 			query = query.Where("deleted_at IS NULL").Where("status = ?", *status)
+		}
+	}
+	if parentId != nil {
+		switch {
+		case *parentId > 0:
+			query = query.Where("parent_id = ?", *parentId)
+		case *parentId == 0:
+			query = query.Where("parent_id = 0")
+		case *parentId < 0:
+			query = query.Where("parent_id > 0")
 		}
 	}
 

@@ -96,6 +96,11 @@ export const getUserRoleOptions = (t: (key: string) => string) => [
   { label: t('Root'), value: String(USER_ROLE.ROOT), icon: Shield },
 ]
 
+export const getUserHierarchyOptions = (t: (key: string) => string) => [
+  { label: t('Top-level accounts'), value: '0' },
+  { label: t('Sub-accounts'), value: '-1' },
+]
+
 // ============================================================================
 // Default Values
 // ============================================================================

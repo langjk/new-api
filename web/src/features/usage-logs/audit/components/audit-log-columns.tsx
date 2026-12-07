@@ -17,6 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import type { ColumnDef } from '@tanstack/react-table'
+import { CornerDownRight } from 'lucide-react'
 import { useMemo } from 'react'
 import { useTranslation } from 'react-i18next'
 
@@ -95,7 +96,36 @@ export function useAuditLogColumns(
         {
           accessorKey: 'username',
           header: t('Username'),
-          size: 100,
+          size: 140,
+          cell: ({ row }) => {
+            const username = row.original.username
+            const parentUsername = row.original.parent_username?.trim()
+            if (!parentUsername) {
+              return (
+                <TruncatedCell className='max-w-36'>
+                  {username || '—'}
+                </TruncatedCell>
+              )
+            }
+            const childLabel = username || t('Unknown')
+            return (
+              <div
+                className='flex max-w-36 min-w-0 flex-col gap-0.5'
+                title={`${parentUsername} / ${childLabel}`}
+              >
+                <span className='truncate text-xs font-medium'>
+                  {parentUsername}
+                </span>
+                <div className='text-muted-foreground flex min-w-0 items-center gap-1 text-xs'>
+                  <CornerDownRight
+                    className='size-3 shrink-0'
+                    aria-hidden='true'
+                  />
+                  <span className='min-w-0 truncate'>{childLabel}</span>
+                </div>
+              </div>
+            )
+          },
           meta: { label: t('Username') },
         },
         {

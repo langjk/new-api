@@ -53,6 +53,7 @@ export interface ChannelUsageGroup {
   display_name: string
   /** On owner rows, the supplier that opened this sub-account. */
   parent_id?: number
+  parent_username?: string
   source: string
   quota: number
   recent_quota: number
@@ -306,6 +307,7 @@ export interface HubOverviewChannelAlert {
   test_time: number
   created_time: number
   creator_username?: string
+  creator_parent_username?: string
 }
 
 export interface HubOverviewConsumption {
@@ -354,6 +356,7 @@ export interface HubOverviewAuditItem {
   category: string
   action: string
   username: string
+  parent_username?: string
   route: string
   status: number
   success: boolean

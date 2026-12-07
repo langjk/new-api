@@ -45,6 +45,10 @@ export interface UserProfile {
   display_name: string
   /** User role (1=普通用户, 10=管理员, 100=超级管理员) */
   role: number
+  /** Parent supplier ID for a supplier sub-account */
+  parent_id?: number
+  /** Parent supplier username for a supplier sub-account */
+  parent_username?: string
   /** Email address */
   email?: string
   /** User group */

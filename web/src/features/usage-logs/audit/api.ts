@@ -28,6 +28,7 @@ export interface AuditLog {
   event_id: string
   user_id: number
   username: string
+  parent_username?: string
   actor_role: number
   created_at: number
   category: string

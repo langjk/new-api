@@ -66,6 +66,7 @@ export type ChannelBalanceDetail = z.infer<typeof channelBalanceDetailSchema>
 export const channelKeyDuplicateRefSchema = z.object({
   id: z.number().int().positive(),
   creator_username: z.string().nullish(),
+  creator_parent_username: z.string().nullish(),
 })
 
 export type ChannelKeyDuplicateRef = z.infer<

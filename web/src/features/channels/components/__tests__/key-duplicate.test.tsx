@@ -247,14 +247,18 @@ test('missing uploader is shown as unknown in the vendor column instead of infer
 test('duplicate key badge shows owner usernames alongside matching channel IDs and masks them when hidden', async () => {
   renderChannelRow(true, [39842, 39843], 'uploader_alice', {
     key_duplicates: [
-      { id: 39842, creator_username: 'uploader_bob' },
+      {
+        id: 39842,
+        creator_username: 'sub_bob',
+        creator_parent_username: 'uploader_bob',
+      },
       { id: 39843, creator_username: '' },
     ],
   })
   const nameCell = screen.getByTestId('name-cell')
   expect(
     within(nameCell).getByText(
-      'Duplicate key: 39842 (uploader_bob), 39843 (Unknown)'
+      'Duplicate key: 39842 (uploader_bob / sub_bob), 39843 (Unknown)'
     )
   ).toBeVisible()
 

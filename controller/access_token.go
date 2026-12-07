@@ -416,6 +416,21 @@ func GetAuditLogs(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
+	if model.DB != nil && len(logs) > 0 {
+		userIDs := make([]int, 0, len(logs))
+		for _, entry := range logs {
+			if entry != nil && entry.UserId > 0 {
+				userIDs = append(userIDs, entry.UserId)
+			}
+		}
+		if owners, resolveErr := model.ResolveUserParents(userIDs); resolveErr == nil {
+			for _, entry := range logs {
+				if entry != nil && entry.UserId > 0 {
+					entry.ParentUsername = owners[entry.UserId].ParentUsername
+				}
+			}
+		}
+	}
 	page.SetItems(logs)
 	page.SetTotal(int(total))
 	common.ApiSuccess(c, page)

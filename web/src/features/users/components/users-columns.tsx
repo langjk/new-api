@@ -317,6 +317,14 @@ export function useUsersColumns(): ColumnDef<User>[] {
         minSize: 240,
         meta: { mobileHidden: true },
       },
+      // Hidden server-side filter column reuses the shared faceted toolbar.
+      {
+        id: 'parent_id',
+        accessorFn: (user) => user.parent_id ?? 0,
+        enableHiding: false,
+        enableSorting: false,
+        meta: { mobileHidden: true },
+      },
       {
         id: 'actions',
         header: () => t('Actions'),

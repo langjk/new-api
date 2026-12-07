@@ -176,6 +176,8 @@ export type DispatcherChannelSyncLog = {
   synced_at: number
   channel_id: number
   channel_name: string
+  creator_username?: string
+  creator_parent_username?: string
   downstream: string
   downstream_group: string
   remote_channel_id: number
@@ -254,6 +256,8 @@ export type DispatcherPushLog = {
   stage: string
   channel_id: number
   channel_name: string
+  creator_username?: string
+  creator_parent_username?: string
   downstream: string
   downstream_group: string
   remote_channel_id: number

@@ -435,9 +435,15 @@ func SearchUsers(c *gin.Context) {
 			status = &parsed
 		}
 	}
+	var parentId *int
+	if parentStr := c.Query("parent_id"); parentStr != "" {
+		if parsed, err := strconv.Atoi(parentStr); err == nil {
+			parentId = &parsed
+		}
+	}
 	pageInfo := common.GetPageQuery(c)
 	sortOptions := model.NewUserSortOptions(c.Query("sort_by"), c.Query("sort_order"))
-	users, total, err := model.SearchUsers(keyword, group, role, status, pageInfo.GetStartIdx(), pageInfo.GetPageSize(), sortOptions)
+	users, total, err := model.SearchUsers(keyword, group, role, status, parentId, pageInfo.GetStartIdx(), pageInfo.GetPageSize(), sortOptions)
 	if err == nil {
 		err = model.FillSubAccountRelations(users)
 	}
@@ -470,6 +476,10 @@ func GetUser(c *gin.Context) {
 	myRole := c.GetInt("role")
 	if !canManageTargetRole(myRole, user.Role) {
 		common.ApiErrorT(c, "No permission to access users of same or higher level")
+		return
+	}
+	if err := model.FillSubAccountRelations([]*model.User{user}); err != nil {
+		common.ApiError(c, err)
 		return
 	}
 	user.AdminPermissions = authz.Capabilities(user.Id, user.Role)
@@ -567,6 +577,12 @@ func buildSelfUserData(user *model.User) map[string]any {
 	userSetting := user.GetSetting()
 	permissions := calculateUserPermissions(user.Role)
 	permissions["admin_permissions"] = authz.Capabilities(user.Id, user.Role)
+	parentUsername := ""
+	if user.ParentId > 0 && model.DB != nil {
+		if resolved, err := model.ResolveUserParents([]int{user.Id}); err == nil {
+			parentUsername = resolved[user.Id].ParentUsername
+		}
+	}
 	return map[string]any{
 		"id":                   user.Id,
 		"username":             user.Username,
@@ -575,6 +591,7 @@ func buildSelfUserData(user *model.User) map[string]any {
 		"must_change_password": user.MustChangePassword,
 		"role":                 user.Role,
 		"parent_id":            user.ParentId,
+		"parent_username":      parentUsername,
 		"status":               user.Status,
 		"email":                user.Email,
 		"github_id":            user.GitHubId,

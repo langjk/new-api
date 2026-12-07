@@ -198,15 +198,26 @@ test('a supplier sees its sub-accounts marked and the scope notice names them', 
   useAuthStore.getState().auth.setUser({ id: 1, username: 'alice', role: 10 })
   const data = fixture({ all_users: false })
   data.users[1].parent_id = 1
+  data.users[1].parent_username = 'alice'
   const client = show(data)
   expect(
     await screen.findByText(
       'Channels owned by your account and your sub-accounts are included.'
     )
   ).toBeInTheDocument()
-  expect(screen.getByText(/Sub-account of ID 1/)).toHaveTextContent(
-    'zero · ID 2 · Sub-account of ID 1'
+  expect(screen.getByText(/Sub-account of alice \(ID: 1\)/)).toHaveTextContent(
+    'zero · ID 2 · Sub-account of alice (ID: 1)'
   )
+  await userEvent
+    .setup()
+    .click(
+      screen.getByRole('button', { name: 'View downstream consumption: zero' })
+    )
+  expect(
+    within(screen.getByRole('dialog')).getByText(
+      'zero · ID 2 · Sub-account of alice (ID: 1)'
+    )
+  ).toBeInTheDocument()
   client.clear()
   useAuthStore.setState(useAuthStore.getInitialState(), true)
 })

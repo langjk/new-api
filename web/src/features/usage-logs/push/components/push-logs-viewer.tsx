@@ -254,6 +254,9 @@ export function PushLogsViewer() {
         size: 190,
         cell: ({ row }) => {
           const item = row.original
+          const ownerLabel = item.creator_parent_username
+            ? `${item.creator_parent_username} / ${item.creator_username || t('Unknown')}`
+            : item.creator_username
           return (
             <div className='space-y-0.5'>
               <div className='font-mono text-xs font-medium'>
@@ -265,6 +268,14 @@ export function PushLogsViewer() {
               >
                 {item.channel_name || '-'}
               </div>
+              {ownerLabel && (
+                <div
+                  className='text-muted-foreground max-w-[180px] truncate text-[11px]'
+                  title={ownerLabel}
+                >
+                  {ownerLabel}
+                </div>
+              )}
             </div>
           )
         },
@@ -842,6 +853,18 @@ export function PushLogsViewer() {
                   {selected.channel_name ? ` (${selected.channel_name})` : ''}
                 </span>
               </div>
+              {selected.creator_username && (
+                <div>
+                  <span className='text-muted-foreground'>
+                    {t('Vendor')}:{' '}
+                  </span>
+                  <span className='font-mono'>
+                    {selected.creator_parent_username
+                      ? `${selected.creator_parent_username} / ${selected.creator_username}`
+                      : selected.creator_username}
+                  </span>
+                </div>
+              )}
               <div>
                 <span className='text-muted-foreground'>
                   {t('Downstream channel')}:{' '}

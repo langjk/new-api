@@ -33,14 +33,15 @@ type hubOverviewChannels struct {
 }
 
 type hubOverviewChannelAlert struct {
-	Id              int    `json:"id"`
-	Name            string `json:"name"`
-	Type            int    `json:"type"`
-	Status          int    `json:"status"`
-	Group           string `json:"group"`
-	TestTime        int64  `json:"test_time"`
-	CreatedTime     int64  `json:"created_time"`
-	CreatorUsername string `json:"creator_username,omitempty"`
+	Id                    int    `json:"id"`
+	Name                  string `json:"name"`
+	Type                  int    `json:"type"`
+	Status                int    `json:"status"`
+	Group                 string `json:"group"`
+	TestTime              int64  `json:"test_time"`
+	CreatedTime           int64  `json:"created_time"`
+	CreatorUsername       string `json:"creator_username,omitempty"`
+	CreatorParentUsername string `json:"creator_parent_username,omitempty"`
 }
 
 type hubOverviewConsumption struct {
@@ -83,15 +84,16 @@ type hubOverviewDownstream struct {
 }
 
 type hubOverviewAuditItem struct {
-	EventId   string `json:"event_id"`
-	CreatedAt int64  `json:"created_at"`
-	Severity  string `json:"severity"`
-	Category  string `json:"category"`
-	Action    string `json:"action"`
-	Username  string `json:"username"`
-	Route     string `json:"route"`
-	Status    int    `json:"status"`
-	Success   bool   `json:"success"`
+	EventId        string `json:"event_id"`
+	CreatedAt      int64  `json:"created_at"`
+	Severity       string `json:"severity"`
+	Category       string `json:"category"`
+	Action         string `json:"action"`
+	Username       string `json:"username"`
+	ParentUsername string `json:"parent_username,omitempty"`
+	Route          string `json:"route"`
+	Status         int    `json:"status"`
+	Success        bool   `json:"success"`
 }
 
 type hubOverviewPushItem struct {
@@ -295,22 +297,17 @@ func loadOverviewChannels(isRoot bool, userID int, deadGroup string) (hubOvervie
 		candidates = candidates[:overviewAlertLimit]
 	}
 
-	creatorNames := map[int]string{}
-	if isRoot && len(candidates) > 0 {
+	creatorOwners := map[int]model.UserParentSummary{}
+	if len(candidates) > 0 {
 		ids := make([]int, 0, len(candidates))
-		seen := make(map[int]bool, len(candidates))
 		for _, candidate := range candidates {
-			if candidate.row.CreatorId > 0 && !seen[candidate.row.CreatorId] {
-				seen[candidate.row.CreatorId] = true
+			if candidate.row.CreatorId > 0 && (isRoot || candidate.row.CreatorId != userID) {
 				ids = append(ids, candidate.row.CreatorId)
 			}
 		}
 		if len(ids) > 0 {
-			var users []model.User
-			if err := model.DB.Select("id", "username").Where("id IN ?", ids).Find(&users).Error; err == nil {
-				for _, u := range users {
-					creatorNames[u.Id] = u.Username
-				}
+			if resolved, err := model.ResolveUserParents(ids); err == nil {
+				creatorOwners = resolved
 			}
 		}
 	}
@@ -325,8 +322,10 @@ func loadOverviewChannels(isRoot bool, userID int, deadGroup string) (hubOvervie
 			TestTime:    candidate.row.TestTime,
 			CreatedTime: candidate.row.CreatedTime,
 		}
-		if isRoot {
-			item.CreatorUsername = creatorNames[candidate.row.CreatorId]
+		if isRoot || candidate.row.CreatorId != userID {
+			owner := creatorOwners[candidate.row.CreatorId]
+			item.CreatorUsername = owner.Username
+			item.CreatorParentUsername = owner.ParentUsername
 		}
 		alerts = append(alerts, item)
 	}
@@ -585,17 +584,28 @@ func loadOverviewIncidents(now int64) *hubOverviewIncidents {
 			} else {
 				incidents.AuditHigh24h = alertTotal
 			}
+			auditUserIDs := make([]int, 0, len(alertLogs))
+			for _, entry := range alertLogs {
+				if entry.UserId > 0 {
+					auditUserIDs = append(auditUserIDs, entry.UserId)
+				}
+			}
+			auditOwners := map[int]model.UserParentSummary{}
+			if resolved, resolveErr := model.ResolveUserParents(auditUserIDs); resolveErr == nil {
+				auditOwners = resolved
+			}
 			for _, entry := range alertLogs {
 				incidents.RecentAuditAlerts = append(incidents.RecentAuditAlerts, hubOverviewAuditItem{
-					EventId:   entry.EventId,
-					CreatedAt: entry.CreatedAt,
-					Severity:  entry.Severity,
-					Category:  entry.Category,
-					Action:    entry.Action,
-					Username:  entry.Username,
-					Route:     entry.Route,
-					Status:    entry.Status,
-					Success:   entry.Success,
+					EventId:        entry.EventId,
+					CreatedAt:      entry.CreatedAt,
+					Severity:       entry.Severity,
+					Category:       entry.Category,
+					Action:         entry.Action,
+					Username:       entry.Username,
+					ParentUsername: auditOwners[entry.UserId].ParentUsername,
+					Route:          entry.Route,
+					Status:         entry.Status,
+					Success:        entry.Success,
 				})
 			}
 		}
