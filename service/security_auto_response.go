@@ -25,11 +25,16 @@ const (
 // or a token owner performs them; on one's own account they are routine (the
 // forced first-login password change, issuing one's own access token, reading
 // one's own token keys), so they never count toward disabling a non-root user.
+// A supplier opening sub-accounts is routine too: the per-supplier limit caps
+// it and each creation needs its own second-factor verification. Counting it
+// would disable a supplier during onboarding and, with it, every sub-account.
+// Resetting, deleting, enabling or disabling sub-accounts still counts.
 var securityAutoDisableExemptActions = []string{
 	"user.password_change",
 	"access_token.generate",
 	"access_token.update",
 	"token.key_view_batch",
+	"sub_account.create",
 }
 
 var securityAutoResponseActions = []string{model.AuditActionAutoDisable, model.AuditActionRootCooldown}

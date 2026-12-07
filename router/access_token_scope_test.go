@@ -570,7 +570,11 @@ func TestP3OpsAndAuditRoutesRequireRoot(t *testing.T) {
 	adminID, adminToken := issueToken("p3-admin", common.RoleAdminUser, allScopes)
 	_, rootToken := issueToken("p3-root", common.RoleRootUser, allScopes)
 	// Even with a stale Casbin audit:read grant, non-Root Admin must be rejected by RootAuth and PAT catalog.
-	require.NoError(t, authz.SetUserPermissions(adminID, authz.PermissionsMap{authz.ResourceAudit: {authz.ActionRead: true}}))
+	// A supplier granted sub-account management still cannot hand it to a token.
+	require.NoError(t, authz.SetUserPermissions(adminID, authz.PermissionsMap{
+		authz.ResourceAudit:      {authz.ActionRead: true},
+		authz.ResourceSubAccount: {authz.ActionManage: true},
+	}))
 
 	for _, tc := range []struct {
 		method string
@@ -620,10 +624,11 @@ func TestP3OpsAndAuditRoutesRequireRoot(t *testing.T) {
 	assert.False(t, adminScopes["user:write"])
 	assert.False(t, adminScopes["group:write"])
 	assert.False(t, adminScopes[service.AccessTokenScopeOf(authz.AuditRead)])
+	assert.False(t, adminScopes[service.AccessTokenScopeOf(authz.SubAccountManage)])
 	assert.True(t, adminScopes["group:read"])
 
 	// Admin cannot mint PATs with Root-only scopes.
-	for _, scope := range []string{"user:read", "user:write", "group:write", service.AccessTokenScopeOf(authz.AuditRead)} {
+	for _, scope := range []string{"user:read", "user:write", "group:write", service.AccessTokenScopeOf(authz.AuditRead), service.AccessTokenScopeOf(authz.SubAccountManage)} {
 		_, err := service.NormalizeAccessTokenScopes(adminID, common.RoleAdminUser, []string{scope})
 		assert.ErrorIs(t, err, service.ErrAccessTokenScopeForbidden, "admin must not grant %s", scope)
 	}

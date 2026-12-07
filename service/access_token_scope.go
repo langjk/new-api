@@ -147,6 +147,12 @@ func AccessTokenCatalog(userID, role int) []AccessTokenCatalogGroup {
 			if definition.Resource == authz.ResourceAudit && role < common.RoleRootUser {
 				continue
 			}
+			// Opening and administering a supplier's sub-account logins is
+			// account administration done by a person, like user management,
+			// which tokens of non-root admins cannot reach either.
+			if definition.Resource == authz.ResourceSubAccount && role < common.RoleRootUser {
+				continue
+			}
 			resource := AccessTokenResource{Resource: definition.Resource, LabelKey: definition.LabelKey}
 			for _, action := range definition.Actions {
 				perm := authz.Permission{Resource: definition.Resource, Action: action.Action}

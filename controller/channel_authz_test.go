@@ -1656,6 +1656,13 @@ func TestChannelSyncLogsOwnerScopeAndRedaction(t *testing.T) {
 	foreign := model.Channel{Name: "foreign-azure", Key: "foreign-key", CreatorId: 3}
 	require.NoError(t, model.DB.Create(&own).Error)
 	require.NoError(t, model.DB.Create(&foreign).Error)
+	// A sub-account of owner 2 (an explicit id keeps it apart from the
+	// literal owner ids above): its parent reads its sync log, it does not
+	// read its parent's.
+	subAccount := model.User{Id: 1002, Username: "sync-log-sub", Role: common.RoleAdminUser, Status: common.UserStatusEnabled, ParentId: 2, AffCode: "sync-log-sub"}
+	require.NoError(t, model.DB.Create(&subAccount).Error)
+	subChannel := model.Channel{Name: "sub-azure", Key: "sub-key", CreatorId: subAccount.Id}
+	require.NoError(t, model.DB.Create(&subChannel).Error)
 	prevQ, nextQ := int64(1000), int64(5000)
 	banTime := int64(1700000250)
 	remoteSt := 3
@@ -1681,6 +1688,12 @@ func TestChannelSyncLogsOwnerScopeAndRedaction(t *testing.T) {
 			DeltaQuota: 7000,
 		},
 	}))
+	require.NoError(t, model.CreateDispatchChannelSyncLogsBatch([]model.DispatchChannelSyncLog{{
+		SyncLogId: 44, SyncType: model.DispatchSyncTypeUsage, SyncedAt: 1700000200,
+		ChannelId: subChannel.Id, ChannelName: "sub-azure", Downstream: "ds-sub", DownstreamGroup: "azure-gpt",
+		RemoteChannelId: 91, Status: model.DispatchSyncStatusSuccess, Event: model.DispatchChannelEventQuotaChanged,
+		DeltaQuota: 300,
+	}}))
 
 	type ownerPage struct {
 		Success bool `json:"success"`
@@ -1691,10 +1704,10 @@ func TestChannelSyncLogsOwnerScopeAndRedaction(t *testing.T) {
 			Downstreams []string                            `json:"downstreams"`
 		} `json:"data"`
 	}
-	request := func(query string) (string, ownerPage) {
+	requestAs := func(callerID int, query string) (string, ownerPage) {
 		rec := httptest.NewRecorder()
 		ctx, _ := gin.CreateTestContext(rec)
-		ctx.Set("id", 2)
+		ctx.Set("id", callerID)
 		ctx.Set("role", common.RoleAdminUser)
 		ctx.Request = httptest.NewRequest(http.MethodGet, "/api/channel/sync-logs"+query, nil)
 		GetDispatcherChannelSyncLogs(ctx)
@@ -1704,6 +1717,18 @@ func TestChannelSyncLogsOwnerScopeAndRedaction(t *testing.T) {
 		require.True(t, page.Success, rec.Body.String())
 		return rec.Body.String(), page
 	}
+	request := func(query string) (string, ownerPage) { return requestAs(2, query) }
+
+	// The parent also sees its sub-account's channel; the sub-account sees
+	// only its own.
+	_, withSub := request("")
+	assert.Equal(t, 3, withSub.Data.Total)
+	assert.Equal(t, int64(4300), withSub.Data.Summary.TotalDeltaQuota)
+	assert.Equal(t, []string{"ds-own", "ds-sub"}, withSub.Data.Downstreams)
+	subBody, subPage := requestAs(subAccount.Id, "")
+	assert.Equal(t, 1, subPage.Data.Total)
+	assert.NotContains(t, subBody, "own-azure")
+	require.NoError(t, model.DB.Where("channel_id = ?", subChannel.Id).Delete(&model.DispatchChannelSyncLog{}).Error)
 
 	body, page := request("")
 	assert.Equal(t, 2, page.Data.Total)

@@ -573,6 +573,24 @@ func TestSecurityAutoResponse(t *testing.T) {
 		assert.Equal(t, common.UserStatusEnabled, statusOf(t, supplier))
 	})
 
+	t.Run("opening sub-accounts does not count toward disabling, but resetting and deleting them does", func(t *testing.T) {
+		supplier := createUser(t, "sub-account-parent", common.RoleAdminUser)
+		subAccountEvent := func(action string, params map[string]any) {
+			model.RecordOperationAuditLog(supplier.Id, supplier.Role, "Sub-account change", "203.0.113.7", action,
+				params, &model.AuditAdminInfo{AdminID: supplier.Id}, nil)
+		}
+		for range 6 {
+			subAccountEvent("sub_account.create", map[string]any{"username": "sub", "id": 99})
+		}
+		for range 4 {
+			subAccountEvent("sub_account.manage", map[string]any{"action": "reset_password", "id": 99})
+		}
+		require.Equal(t, common.UserStatusEnabled, statusOf(t, supplier))
+
+		subAccountEvent("sub_account.manage", map[string]any{"action": "delete", "id": 99})
+		assert.Equal(t, common.UserStatusDisabled, statusOf(t, supplier))
+	})
+
 	t.Run("operations older than ten minutes do not count", func(t *testing.T) {
 		supplier := createUser(t, "stale-events-supplier", common.RoleAdminUser)
 		for range 4 {

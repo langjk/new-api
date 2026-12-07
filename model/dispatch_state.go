@@ -271,8 +271,9 @@ type DispatchChannelSyncLogFilter struct {
 	OnlyDelta       bool
 	StartTime       int64
 	EndTime         int64
-	// OwnerId > 0 limits rows to channels created by that user, and limits
-	// Keyword to the columns a channel owner is shown.
+	// OwnerId > 0 limits rows to channels created by that user or by its
+	// supplier sub-accounts, and limits Keyword to the columns a channel owner
+	// is shown.
 	OwnerId int
 }
 
@@ -2245,7 +2246,7 @@ func applyDispatchChannelSyncLogFilter(tx *gorm.DB, filter DispatchChannelSyncLo
 		tx = tx.Where("remote_channel_id = ?", filter.RemoteChannelId)
 	}
 	if filter.OwnerId > 0 {
-		tx = tx.Where("channel_id IN (?)", DB.Model(&Channel{}).Select("id").Where("creator_id = ?", filter.OwnerId))
+		tx = tx.Where("channel_id IN (?)", WhereChannelOwnedBy(DB.Model(&Channel{}).Select("id"), filter.OwnerId, true))
 	}
 	if filter.Keyword != "" {
 		like := "%" + filter.Keyword + "%"
