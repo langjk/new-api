@@ -1308,3 +1308,74 @@ func TestSecurityAuditRegressions(t *testing.T) {
 		assert.Error(t, model.UpdateOption("group_ratio_setting.group_ratio", `{"default":-2}`))
 	})
 }
+
+func TestGetDispatcherSyncLogsRootOnlyAndFiltering(t *testing.T) {
+	setupChannelCreateTest(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.DispatchSyncLog{}))
+	gin.SetMode(gin.TestMode)
+
+	require.NoError(t, model.CreateDispatchSyncLog(&model.DispatchSyncLog{
+		SyncType:      model.DispatchSyncTypeUsage,
+		TriggerSource: model.DispatchSyncTriggerScheduled,
+		Status:        model.DispatchSyncStatusSuccess,
+		StartedAt:     1700000100,
+		DurationMs:    120,
+		TargetCount:   4,
+		SuccessCount:  4,
+		UpdatedCount:  2,
+		Summary:       "targets=4 ok=4 failed=0 updated=2",
+	}))
+	require.NoError(t, model.CreateDispatchSyncLog(&model.DispatchSyncLog{
+		SyncType:      model.DispatchSyncTypeDashboard,
+		TriggerSource: model.DispatchSyncTriggerManual,
+		Status:        model.DispatchSyncStatusFailed,
+		StartedAt:     1700000200,
+		DurationMs:    340,
+		TargetCount:   1,
+		FailedCount:   1,
+		ErrorMessage:  "Downstream statistics sync failed",
+	}))
+
+	// Non-root users (common & admin) must be denied.
+	for _, role := range []int{common.RoleCommonUser, common.RoleAdminUser} {
+		rec := httptest.NewRecorder()
+		ctx, _ := gin.CreateTestContext(rec)
+		ctx.Set("role", role)
+		ctx.Request = httptest.NewRequest(http.MethodGet, "/api/dispatcher/sync-logs", nil)
+		GetDispatcherSyncLogs(ctx)
+		assert.Equal(t, http.StatusForbidden, rec.Code, "role=%d", role)
+	}
+
+	// Root user with invalid filter gets 400.
+	badRec := httptest.NewRecorder()
+	badCtx, _ := gin.CreateTestContext(badRec)
+	badCtx.Set("role", common.RoleRootUser)
+	badCtx.Request = httptest.NewRequest(http.MethodGet, "/api/dispatcher/sync-logs?sync_type=invalid", nil)
+	GetDispatcherSyncLogs(badCtx)
+	assert.Equal(t, http.StatusBadRequest, badRec.Code)
+
+	// Root user with valid filter gets matching paginated rows.
+	okRec := httptest.NewRecorder()
+	okCtx, _ := gin.CreateTestContext(okRec)
+	okCtx.Set("role", common.RoleRootUser)
+	okCtx.Request = httptest.NewRequest(http.MethodGet, "/api/dispatcher/sync-logs?sync_type=dashboard_sync&status=failed&p=1&page_size=10", nil)
+	GetDispatcherSyncLogs(okCtx)
+	require.Equal(t, http.StatusOK, okRec.Code)
+
+	var resp struct {
+		Success bool `json:"success"`
+		Data    struct {
+			Page     int                     `json:"page"`
+			PageSize int                     `json:"page_size"`
+			Total    int                     `json:"total"`
+			Items    []model.DispatchSyncLog `json:"items"`
+		} `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(okRec.Body.Bytes(), &resp))
+	assert.True(t, resp.Success)
+	assert.Equal(t, 1, resp.Data.Total)
+	require.Len(t, resp.Data.Items, 1)
+	assert.Equal(t, model.DispatchSyncTypeDashboard, resp.Data.Items[0].SyncType)
+	assert.Equal(t, model.DispatchSyncTriggerManual, resp.Data.Items[0].TriggerSource)
+	assert.Equal(t, model.DispatchSyncStatusFailed, resp.Data.Items[0].Status)
+}

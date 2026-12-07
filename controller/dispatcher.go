@@ -3,6 +3,7 @@ package controller
 import (
 	"errors"
 	"net/http"
+	"strconv"
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
@@ -84,6 +85,73 @@ func GetDispatcherStatus(c *gin.Context) {
 		Running: false,
 		Counts:  counts,
 	})
+}
+
+func GetDispatcherSyncLogs(c *gin.Context) {
+	if c.GetInt("role") < common.RoleRootUser {
+		common.ApiErrorStatus(c, http.StatusForbidden, common.NewMessage("Unauthorized, insufficient privileges"))
+		return
+	}
+	syncType := strings.TrimSpace(c.Query("sync_type"))
+	switch syncType {
+	case "", model.DispatchSyncTypeUsage, model.DispatchSyncTypeManUsage, model.DispatchSyncTypeDashboard:
+	default:
+		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid parameters"))
+		return
+	}
+	status := strings.TrimSpace(c.Query("status"))
+	switch status {
+	case "", model.DispatchSyncStatusSuccess, model.DispatchSyncStatusPartial, model.DispatchSyncStatusFailed:
+	default:
+		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid parameters"))
+		return
+	}
+	triggerSource := strings.TrimSpace(c.Query("trigger_source"))
+	switch triggerSource {
+	case "", model.DispatchSyncTriggerScheduled, model.DispatchSyncTriggerManual:
+	default:
+		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid parameters"))
+		return
+	}
+	var startTime, endTime int64
+	if raw := strings.TrimSpace(c.Query("start_timestamp")); raw != "" {
+		v, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || v < 0 {
+			common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid parameters"))
+			return
+		}
+		startTime = v
+	}
+	if raw := strings.TrimSpace(c.Query("end_timestamp")); raw != "" {
+		v, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || v < 0 {
+			common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid parameters"))
+			return
+		}
+		endTime = v
+	}
+	if startTime > 0 && endTime > 0 && startTime > endTime {
+		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid parameters"))
+		return
+	}
+
+	pageInfo := common.GetPageQuery(c)
+	pageSize := min(pageInfo.GetPageSize(), 100)
+	pageInfo.PageSize = pageSize
+	items, total, err := model.GetDispatchSyncLogs(model.DispatchSyncLogFilter{
+		SyncType:      syncType,
+		Status:        status,
+		TriggerSource: triggerSource,
+		StartTime:     startTime,
+		EndTime:       endTime,
+	}, pageInfo.GetStartIdx(), pageSize)
+	if err != nil {
+		common.ApiErrorStatus(c, http.StatusInternalServerError, common.NewMessage("Failed to load sync logs"))
+		return
+	}
+	pageInfo.SetTotal(int(total))
+	pageInfo.SetItems(items)
+	common.ApiSuccess(c, pageInfo)
 }
 
 func TriggerDispatcherAction(c *gin.Context) {

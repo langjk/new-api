@@ -106,6 +106,22 @@ type ChannelUsageInputRow struct {
 	DisplayName string
 }
 
+type DashboardSiteSyncStat struct {
+	Name  string `json:"name"`
+	Rows  int    `json:"rows"`
+	Error string `json:"error,omitempty"`
+}
+
+type DashboardSyncReport struct {
+	SiteTotal          int                     `json:"site_total"`
+	SiteSucceeded      int                     `json:"site_succeeded"`
+	SiteFailed         int                     `json:"site_failed"`
+	ChannelTotalsRows  int                     `json:"channel_totals_rows"`
+	ChannelTotalsError string                  `json:"channel_totals_error,omitempty"`
+	RecentError        string                  `json:"recent_error,omitempty"`
+	Sites              []DashboardSiteSyncStat `json:"sites,omitempty"`
+}
+
 func validateQuotaBound(v int64) (int64, error) {
 	if v < 0 || v > maxJSExactQuota {
 		return 0, fmt.Errorf("invalid quota %d", v)
@@ -587,6 +603,13 @@ func loadLocalUsageTotalsInputs() ([]ChannelUsageInputRow, []ChannelTotalsUser, 
 // RunDashboardSyncOnce refreshes channel_totals and enabled downstream hourly usage snapshots,
 // persisting them into dispatch_snapshots (and optionally mirroring DOWNSTREAM_USAGE_SNAPSHOT).
 func RunDashboardSyncOnce(ctx context.Context, cfg model.DispatchConfig) error {
+	_, err := RunDashboardSyncWithReport(ctx, cfg)
+	return err
+}
+
+// RunDashboardSyncWithReport runs dashboard snapshot synchronization and returns per-site metrics.
+func RunDashboardSyncWithReport(ctx context.Context, cfg model.DispatchConfig) (DashboardSyncReport, error) {
+	report := DashboardSyncReport{}
 	prevSites, prevTotals := loadPreviousDashboardSnapshots()
 	now := time.Now().Unix()
 
@@ -608,6 +631,11 @@ func RunDashboardSyncOnce(ctx context.Context, cfg model.DispatchConfig) error {
 		fallback.Error = "Channel usage snapshot unavailable"
 		fallback.RecentError = "sync_failed"
 		nextTotals = &fallback
+	}
+	if nextTotals != nil {
+		report.ChannelTotalsRows = len(nextTotals.Rows)
+		report.ChannelTotalsError = nextTotals.Error
+		report.RecentError = nextTotals.RecentError
 	}
 
 	enabled := make([]model.DispatchDownstreamConfig, 0, len(cfg.Downstreams))
@@ -633,19 +661,34 @@ func RunDashboardSyncOnce(ctx context.Context, cfg model.DispatchConfig) error {
 	}
 	wg.Wait()
 
+	report.SiteTotal = len(sites)
+	report.Sites = make([]DashboardSiteSyncStat, 0, len(sites))
+	for _, site := range sites {
+		if site.Error == "" {
+			report.SiteSucceeded++
+		} else {
+			report.SiteFailed++
+		}
+		report.Sites = append(report.Sites, DashboardSiteSyncStat{
+			Name:  site.Name,
+			Rows:  len(site.Data),
+			Error: site.Error,
+		})
+	}
+
 	sitesEncoded, err := common.Marshal(sites)
 	if err != nil {
-		return err
+		return report, err
 	}
 	totalsEncoded, err := common.Marshal(nextTotals)
 	if err != nil {
-		return err
+		return report, err
 	}
 	if err := model.SaveDispatchSnapshot(model.DispatchSnapshotSites, string(sitesEncoded), now); err != nil {
-		return err
+		return report, err
 	}
 	if err := model.SaveDispatchSnapshot(model.DispatchSnapshotChannelTotals, string(totalsEncoded), now); err != nil {
-		return err
+		return report, err
 	}
 
 	if mirrorPath := strings.TrimSpace(os.Getenv("DOWNSTREAM_USAGE_SNAPSHOT")); mirrorPath != "" {
@@ -663,5 +706,5 @@ func RunDashboardSyncOnce(ctx context.Context, cfg model.DispatchConfig) error {
 			}
 		}
 	}
-	return nil
+	return report, nil
 }

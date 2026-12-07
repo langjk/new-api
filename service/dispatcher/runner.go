@@ -45,13 +45,26 @@ type guardBlockedEntry struct {
 	Reason     string
 }
 
+type DownstreamUsageSyncStat struct {
+	Total  int `json:"total"`
+	OK     int `json:"ok"`
+	Failed int `json:"failed"`
+}
+
 type UsageSyncReport struct {
-	DeadRequested      int `json:"dead_requested"`
-	DeadRefreshed      int `json:"dead_refreshed"`
-	DeadFailed         int `json:"dead_failed"`
-	Settled            int `json:"settled"`
-	DisabledDownstream int `json:"disabled_downstream"`
-	Reactivated        int `json:"reactivated"`
+	TargetCount        int                                `json:"target_count"`
+	SuccessCount       int                                `json:"success_count"`
+	FailedCount        int                                `json:"failed_count"`
+	ChannelsUpdated    int                                `json:"channels_updated"`
+	AutoDisabled       int                                `json:"auto_disabled"`
+	OverflowCount      int                                `json:"overflow_count"`
+	DeadRequested      int                                `json:"dead_requested"`
+	DeadRefreshed      int                                `json:"dead_refreshed"`
+	DeadFailed         int                                `json:"dead_failed"`
+	Settled            int                                `json:"settled"`
+	DisabledDownstream int                                `json:"disabled_downstream"`
+	Reactivated        int                                `json:"reactivated"`
+	Downstreams        map[string]DownstreamUsageSyncStat `json:"downstreams,omitempty"`
 }
 
 type proxyPoolCache struct {
@@ -138,6 +151,7 @@ type Runner struct {
 	lastGroupSync     time.Time
 	lastAzureNew      time.Time
 	lastDashboardSync time.Time
+	lastSyncLogPrune  time.Time
 
 	statusMu sync.RWMutex
 	status   RuntimeStatus
@@ -431,10 +445,20 @@ func (r *Runner) Trigger(ctx context.Context, action string) error {
 	case "tick":
 		return r.Tick(ctx, cfg)
 	case "usage_sync":
-		_, err := r.UsageSync(ctx, cfg, false, nil)
+		started := time.Now()
+		report, err := r.UsageSync(ctx, cfg, false, nil)
+		r.recordUsageSyncLog(model.DispatchSyncTypeUsage, model.DispatchSyncTriggerManual, started, report, err)
+		if err == nil {
+			r.statusMu.Lock()
+			r.status.LastUsageSyncAt = time.Now().Unix()
+			r.statusMu.Unlock()
+		}
 		return err
 	case "dashboard_sync":
-		if err := RunDashboardSyncOnce(ctx, cfg); err != nil {
+		started := time.Now()
+		report, err := RunDashboardSyncWithReport(ctx, cfg)
+		r.recordDashboardSyncLog(model.DispatchSyncTriggerManual, started, report, err)
+		if err != nil {
 			return err
 		}
 		r.statusMu.Lock()
@@ -1352,9 +1376,12 @@ func (r *Runner) scheduleUsageSync(ctx context.Context, cfg model.DispatchConfig
 			r.lastUsageSync = time.Now()
 			r.mu.Unlock()
 		}()
+		started := time.Now()
 		targets := r.collectUsageTargets(cfg, false)
 		snapshot := r.fetchUsageBatch(ctx, cfg, targets, 4)
-		if _, err := r.UsageSync(ctx, cfg, false, snapshot); err != nil {
+		report, err := r.UsageSync(ctx, cfg, false, snapshot)
+		r.recordUsageSyncLog(model.DispatchSyncTypeUsage, model.DispatchSyncTriggerScheduled, started, report, err)
+		if err != nil {
 			common.SysError(common.LogText("dispatcher usage sync error: %s", err.Error()))
 			return
 		}
@@ -1417,8 +1444,11 @@ func (r *Runner) scheduleManUsageSync(ctx context.Context, cfg model.DispatchCon
 		}
 		r.mu.Unlock()
 
+		started := time.Now()
 		snapshot := r.fetchUsageBatch(ctx, cfg, allMan, 1)
-		if _, err := r.UsageSync(ctx, cfg, false, snapshot); err != nil {
+		report, err := r.UsageSync(ctx, cfg, false, snapshot)
+		r.recordUsageSyncLog(model.DispatchSyncTypeManUsage, model.DispatchSyncTriggerScheduled, started, report, err)
+		if err != nil {
 			common.SysError(common.LogText("dispatcher man usage sync error: %s", err.Error()))
 			return
 		}
@@ -1695,11 +1725,19 @@ func (r *Runner) UsageSync(ctx context.Context, cfg model.DispatchConfig, force 
 	nowMs := time.Now().UnixMilli()
 	healthObs := make([]model.DispatchHealthObservation, 0, len(observations))
 	observedKeys := make(map[[2]string]bool, len(observations))
+	if len(observations) > 0 {
+		report.Downstreams = make(map[string]DownstreamUsageSyncStat)
+	}
 	for key, stats := range observations {
+		report.TargetCount++
+		dsStat := report.Downstreams[key.downstream]
+		dsStat.Total++
 		observedKeys[[2]string{key.downstream, strconv.Itoa(key.remoteID)}] = true
 		var st *int
 		checkedMs := nowMs
 		if stats != nil {
+			report.SuccessCount++
+			dsStat.OK++
 			if stats.FetchedAtMs > 0 {
 				checkedMs = stats.FetchedAtMs
 			}
@@ -1707,7 +1745,11 @@ func (r *Runner) UsageSync(ctx context.Context, cfg model.DispatchConfig, force 
 				v := *stats.Status
 				st = &v
 			}
+		} else {
+			report.FailedCount++
+			dsStat.Failed++
 		}
+		report.Downstreams[key.downstream] = dsStat
 		healthObs = append(healthObs, model.DispatchHealthObservation{
 			Downstream:      key.downstream,
 			RemoteChannelId: key.remoteID,
@@ -1723,7 +1765,9 @@ func (r *Runner) UsageSync(ctx context.Context, cfg model.DispatchConfig, force 
 		candidates, err := model.DispatchAutoDisableCandidates(observedKeys, enabledDS, time.Now().UnixMilli())
 		if err == nil {
 			for _, masterID := range candidates {
-				_, _ = model.AutoDisableMasterChannel(masterID)
+				if disabled, dErr := model.AutoDisableMasterChannel(masterID); dErr == nil && disabled {
+					report.AutoDisabled++
+				}
 			}
 		}
 	}
@@ -1741,13 +1785,16 @@ func (r *Runner) UsageSync(ctx context.Context, cfg model.DispatchConfig, force 
 		}
 		quotaUpdates[cid] = total
 	}
+	report.OverflowCount = overflowCount
 	if overflowCount > 0 {
 		common.SysError(common.LogText("dispatcher quota sum exceeded int64 range for %d channels", overflowCount))
 	}
 	if len(quotaUpdates) > 0 {
-		if _, err := model.UpdateChannelUsedQuotaBatch(quotaUpdates); err != nil {
+		changed, err := model.UpdateChannelUsedQuotaBatch(quotaUpdates)
+		if err != nil {
 			return report, err
 		}
+		report.ChannelsUpdated = int(changed)
 	}
 	return report, nil
 }
@@ -1917,12 +1964,139 @@ func (r *Runner) startDashboardSync(ctx context.Context, cfg model.DispatchConfi
 			r.dashRunning = false
 			r.mu.Unlock()
 		}()
-		if err := RunDashboardSyncOnce(ctx, cfg); err != nil {
+		started := time.Now()
+		report, err := RunDashboardSyncWithReport(ctx, cfg)
+		r.recordDashboardSyncLog(model.DispatchSyncTriggerScheduled, started, report, err)
+		if err != nil {
 			common.SysError(common.LogText("dispatcher dashboard sync error: %s", err.Error()))
 			return
 		}
 		r.statusMu.Lock()
 		r.status.LastDashboardSyncAt = time.Now().Unix()
 		r.statusMu.Unlock()
+	})
+}
+
+func (r *Runner) maybePruneSyncLogs(now time.Time) {
+	r.mu.Lock()
+	shouldPrune := r.lastSyncLogPrune.IsZero() || now.Sub(r.lastSyncLogPrune) >= time.Hour
+	if shouldPrune {
+		r.lastSyncLogPrune = now
+	}
+	r.mu.Unlock()
+	if !shouldPrune {
+		return
+	}
+	if err := model.PruneDispatchSyncLogs(model.DispatchSyncLogRetentionSeconds, model.DispatchSyncLogMaxRows); err != nil {
+		common.SysError(common.LogText("dispatcher sync log prune error: %s", err.Error()))
+	}
+}
+
+func (r *Runner) persistSyncLog(entry *model.DispatchSyncLog) {
+	if err := model.CreateDispatchSyncLog(entry); err != nil {
+		common.SysError(common.LogText("failed to record dispatcher sync log: %s", err.Error()))
+		return
+	}
+	r.maybePruneSyncLogs(time.Now())
+}
+
+func (r *Runner) recordUsageSyncLog(syncType string, triggerSource string, started time.Time, report UsageSyncReport, syncErr error) {
+	status := model.DispatchSyncStatusSuccess
+	errMsg := ""
+	switch {
+	case syncErr != nil:
+		status = model.DispatchSyncStatusFailed
+		errMsg = SafeFailure(syncErr)
+	case report.TargetCount > 0 && report.SuccessCount == 0 && report.FailedCount > 0:
+		status = model.DispatchSyncStatusFailed
+		errMsg = fmt.Sprintf("all %d downstream usage fetches failed", report.FailedCount)
+	case report.FailedCount > 0 || report.OverflowCount > 0:
+		status = model.DispatchSyncStatusPartial
+		parts := make([]string, 0, 2)
+		if report.FailedCount > 0 {
+			parts = append(parts, fmt.Sprintf("%d downstream usage fetches failed", report.FailedCount))
+		}
+		if report.OverflowCount > 0 {
+			parts = append(parts, fmt.Sprintf("%d channels exceeded int64 quota range", report.OverflowCount))
+		}
+		errMsg = strings.Join(parts, "; ")
+	}
+
+	details := ""
+	if encoded, err := common.Marshal(report); err == nil {
+		details = string(encoded)
+	}
+	summary := fmt.Sprintf(
+		"targets=%d ok=%d failed=%d updated=%d settled=%d reactivated=%d auto_disabled=%d",
+		report.TargetCount,
+		report.SuccessCount,
+		report.FailedCount,
+		report.ChannelsUpdated,
+		report.Settled,
+		report.Reactivated,
+		report.AutoDisabled,
+	)
+	r.persistSyncLog(&model.DispatchSyncLog{
+		SyncType:      syncType,
+		TriggerSource: triggerSource,
+		Status:        status,
+		StartedAt:     started.Unix(),
+		DurationMs:    max(0, time.Since(started).Milliseconds()),
+		TargetCount:   report.TargetCount,
+		SuccessCount:  report.SuccessCount,
+		FailedCount:   report.FailedCount,
+		UpdatedCount:  report.ChannelsUpdated,
+		Summary:       summary,
+		ErrorMessage:  errMsg,
+		Details:       details,
+	})
+}
+
+func (r *Runner) recordDashboardSyncLog(triggerSource string, started time.Time, report DashboardSyncReport, syncErr error) {
+	status := model.DispatchSyncStatusSuccess
+	errMsg := ""
+	switch {
+	case syncErr != nil:
+		status = model.DispatchSyncStatusFailed
+		errMsg = SafeFailure(syncErr)
+	case report.ChannelTotalsError != "" && report.SiteTotal > 0 && report.SiteSucceeded == 0:
+		status = model.DispatchSyncStatusFailed
+		errMsg = report.ChannelTotalsError
+	case report.SiteFailed > 0 || report.ChannelTotalsError != "":
+		status = model.DispatchSyncStatusPartial
+		parts := make([]string, 0, 2)
+		if report.ChannelTotalsError != "" {
+			parts = append(parts, report.ChannelTotalsError)
+		}
+		if report.SiteFailed > 0 {
+			parts = append(parts, fmt.Sprintf("%d downstream site snapshots failed", report.SiteFailed))
+		}
+		errMsg = strings.Join(parts, "; ")
+	}
+
+	details := ""
+	if encoded, err := common.Marshal(report); err == nil {
+		details = string(encoded)
+	}
+	summary := fmt.Sprintf(
+		"sites=%d ok=%d failed=%d channel_groups=%d",
+		report.SiteTotal,
+		report.SiteSucceeded,
+		report.SiteFailed,
+		report.ChannelTotalsRows,
+	)
+	r.persistSyncLog(&model.DispatchSyncLog{
+		SyncType:      model.DispatchSyncTypeDashboard,
+		TriggerSource: triggerSource,
+		Status:        status,
+		StartedAt:     started.Unix(),
+		DurationMs:    max(0, time.Since(started).Milliseconds()),
+		TargetCount:   report.SiteTotal,
+		SuccessCount:  report.SiteSucceeded,
+		FailedCount:   report.SiteFailed,
+		UpdatedCount:  report.ChannelTotalsRows,
+		Summary:       summary,
+		ErrorMessage:  errMsg,
+		Details:       details,
 	})
 }

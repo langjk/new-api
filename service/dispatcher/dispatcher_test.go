@@ -72,6 +72,7 @@ func setupDispatcherTestDB(t *testing.T) {
 			&model.DispatchDownstreamHealth{},
 			&model.DispatchMeta{},
 			&model.DispatchSnapshot{},
+			&model.DispatchSyncLog{},
 		), "AutoMigrate pass %d", pass+1)
 	}
 }
@@ -464,4 +465,135 @@ transform:
 	assert.Equal(t, "awaiting_baseline", totals.RecentError)
 	require.Len(t, totals.Rows, 1)
 	assert.Equal(t, int64(6000), totals.Rows[0].Quota)
+}
+
+func TestDispatchSyncLogPersistenceAndPruning(t *testing.T) {
+	setupDispatcherTestDB(t)
+
+	// Downstream returns channel stats for ID 101 and fails for ID 102.
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/channel/101":
+			body, _ := common.Marshal(map[string]any{
+				"success": true,
+				"data": map[string]any{
+					"id":         101,
+					"status":     1,
+					"used_quota": 250000,
+				},
+			})
+			_, _ = w.Write(body)
+		case "/api/channel/102":
+			w.WriteHeader(http.StatusInternalServerError)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+
+	cfg := model.DefaultDispatchConfig()
+	cfg.Enabled = true
+	cfg.Downstreams = []model.DispatchDownstreamConfig{
+		{
+			Name:           "ds-sync",
+			BaseURL:        "http://mock-sync.local",
+			AuthMode:       "token",
+			Token:          "secret-token-should-not-leak",
+			UserID:         "1",
+			SendUserHeader: true,
+			Enabled:        true,
+			StatisticsMode: "data",
+		},
+	}
+	cfg.RoutePrefixes = map[string]string{"ds-sync": "ds-sync"}
+	savedCfg, err := model.SaveDispatchConfig(cfg, false)
+	require.NoError(t, err)
+
+	require.NoError(t, model.DB.Create(&model.Channel{Id: 11, Name: "ch-11", Type: 1, Group: "ds-sync-g1", Status: 1, Key: "k11"}).Error)
+	require.NoError(t, model.DB.Create(&model.Channel{Id: 12, Name: "ch-12", Type: 1, Group: "ds-sync-g1", Status: 1, Key: "k12"}).Error)
+	rid1, rid2 := 101, 102
+	now := time.Now().Unix()
+	require.NoError(t, model.DB.Create(&model.DispatchMapping{
+		ChannelId: 11, Downstream: "ds-sync", DownstreamGroup: "g1",
+		Status: "ok", RemoteChannelId: &rid1, CreatedAt: now, UpdatedAt: now,
+	}).Error)
+	require.NoError(t, model.DB.Create(&model.DispatchMapping{
+		ChannelId: 12, Downstream: "ds-sync", DownstreamGroup: "g1",
+		Status: "ok", RemoteChannelId: &rid2, CreatedAt: now, UpdatedAt: now,
+	}).Error)
+
+	runner := NewRunner()
+	defer runner.closeClients()
+	mockClient := &DownstreamClient{
+		baseURL:        "http://mock-sync.local",
+		authMode:       "token",
+		token:          "secret-token-should-not-leak",
+		userID:         "1",
+		sendUserHeader: true,
+		httpClient: &http.Client{
+			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				rec := httptest.NewRecorder()
+				handler.ServeHTTP(rec, req)
+				resp := rec.Result()
+				if resp.Body == nil {
+					resp.Body = io.NopCloser(bytes.NewReader(nil))
+				}
+				return resp, nil
+			}),
+		},
+	}
+	runner.cfg = savedCfg
+	runner.clients["ds-sync"] = mockClient
+	runner.usageClient["ds-sync"] = mockClient
+
+	require.NoError(t, runner.Trigger(context.Background(), "usage_sync"))
+
+	// Run dashboard_sync with no enabled downstreams to verify clean local snapshot sync logging.
+	dashCfg := savedCfg
+	dashCfg.Downstreams[0].Enabled = false
+	_, err = model.SaveDispatchConfig(dashCfg, false)
+	require.NoError(t, err)
+	require.NoError(t, runner.Trigger(context.Background(), "dashboard_sync"))
+
+	allLogs, total, err := model.GetDispatchSyncLogs(model.DispatchSyncLogFilter{}, 0, 20)
+	require.NoError(t, err)
+	assert.Equal(t, int64(2), total)
+	require.Len(t, allLogs, 2)
+
+	usageLogs, usageTotal, err := model.GetDispatchSyncLogs(model.DispatchSyncLogFilter{
+		SyncType:      model.DispatchSyncTypeUsage,
+		TriggerSource: model.DispatchSyncTriggerManual,
+	}, 0, 10)
+	require.NoError(t, err)
+	assert.Equal(t, int64(1), usageTotal)
+	require.Len(t, usageLogs, 1)
+	assert.Equal(t, model.DispatchSyncStatusPartial, usageLogs[0].Status)
+	assert.Equal(t, 2, usageLogs[0].TargetCount)
+	assert.Equal(t, 1, usageLogs[0].SuccessCount)
+	assert.Equal(t, 1, usageLogs[0].FailedCount)
+	assert.Equal(t, 1, usageLogs[0].UpdatedCount)
+	assert.NotContains(t, usageLogs[0].ErrorMessage, "secret-token-should-not-leak")
+	assert.NotContains(t, usageLogs[0].Details, "secret-token-should-not-leak")
+
+	dashLogs, dashTotal, err := model.GetDispatchSyncLogs(model.DispatchSyncLogFilter{
+		SyncType: model.DispatchSyncTypeDashboard,
+		Status:   model.DispatchSyncStatusSuccess,
+	}, 0, 10)
+	require.NoError(t, err)
+	assert.Equal(t, int64(1), dashTotal)
+	require.Len(t, dashLogs, 1)
+	assert.Equal(t, 0, dashLogs[0].TargetCount)
+	assert.Equal(t, 0, dashLogs[0].FailedCount)
+
+	// Insert an expired row and verify retention + max-rows pruning.
+	require.NoError(t, model.CreateDispatchSyncLog(&model.DispatchSyncLog{
+		SyncType:      model.DispatchSyncTypeManUsage,
+		TriggerSource: model.DispatchSyncTriggerScheduled,
+		Status:        model.DispatchSyncStatusSuccess,
+		StartedAt:     now - 40*86400,
+	}))
+	require.NoError(t, model.PruneDispatchSyncLogs(30*86400, 1))
+	remaining, remTotal, err := model.GetDispatchSyncLogs(model.DispatchSyncLogFilter{}, 0, 10)
+	require.NoError(t, err)
+	assert.Equal(t, int64(1), remTotal)
+	require.Len(t, remaining, 1)
 }

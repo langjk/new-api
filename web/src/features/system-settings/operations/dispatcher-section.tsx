@@ -37,6 +37,7 @@ import { formatNumber } from '@/lib/format'
 
 import { SettingsSection } from '../components/settings-section'
 import {
+  DISPATCHER_SYNC_LOGS_QUERY_KEY,
   getDispatcherConfig,
   importDispatcherConfigYAML,
   saveDispatcherConfig,
@@ -47,6 +48,7 @@ import {
   type DispatcherDownstreamConfig,
 } from './dispatcher-api'
 import { DispatcherDownstreamCard } from './dispatcher-downstream-card'
+import { DispatcherSyncLogsCard } from './dispatcher-sync-logs-card'
 
 const queryKey = ['system-settings', 'dispatcher-config']
 
@@ -181,6 +183,11 @@ function DispatcherEditor(props: { initial: DispatcherConfigPayload }) {
         prev ? { ...prev, status: nextStatus } : prev
       )
       toast.success(t('Dispatcher task completed'))
+    },
+    onSettled: () => {
+      void queryClient.invalidateQueries({
+        queryKey: DISPATCHER_SYNC_LOGS_QUERY_KEY,
+      })
     },
   })
 
@@ -330,6 +337,8 @@ function DispatcherEditor(props: { initial: DispatcherConfigPayload }) {
           <p className='text-destructive text-xs'>{status.last_error}</p>
         )}
       </div>
+
+      <DispatcherSyncLogsCard />
 
       <div className='flex flex-wrap gap-2'>
         <Button

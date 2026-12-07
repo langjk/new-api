@@ -109,6 +109,47 @@ export type DownstreamTestResult = {
   message: string
 }
 
+export type DispatcherSyncType =
+  | 'usage_sync'
+  | 'man_usage_sync'
+  | 'dashboard_sync'
+
+export type DispatcherSyncStatus = 'success' | 'partial' | 'failed'
+
+export type DispatcherSyncTriggerSource = 'scheduled' | 'manual'
+
+export type DispatcherSyncLog = {
+  id: number
+  sync_type: DispatcherSyncType | string
+  trigger_source: DispatcherSyncTriggerSource | string
+  status: DispatcherSyncStatus | string
+  started_at: number
+  duration_ms: number
+  target_count: number
+  success_count: number
+  failed_count: number
+  updated_count: number
+  node_name: string
+  summary: string
+  error_message: string
+  details: string
+}
+
+export type DispatcherSyncLogPage = {
+  page: number
+  page_size: number
+  total: number
+  items: DispatcherSyncLog[]
+}
+
+export type DispatcherSyncLogsParams = {
+  page?: number
+  pageSize?: number
+  syncType?: string
+  status?: string
+  triggerSource?: string
+}
+
 type ServerResponse<T> = {
   success: boolean
   message: string
@@ -164,4 +205,32 @@ export async function importDispatcherConfigYAML(payload: {
     payload
   )
   return requireServerSuccess(response.data).data.config
+}
+
+export const DISPATCHER_SYNC_LOGS_QUERY_KEY = [
+  'system-settings',
+  'dispatcher-sync-logs',
+] as const
+
+export async function getDispatcherSyncLogs(
+  params: DispatcherSyncLogsParams = {}
+): Promise<DispatcherSyncLogPage> {
+  const query: Record<string, string | number> = {
+    p: params.page ?? 1,
+    page_size: params.pageSize ?? 10,
+  }
+  if (params.syncType) query.sync_type = params.syncType
+  if (params.status) query.status = params.status
+  if (params.triggerSource) query.trigger_source = params.triggerSource
+  const response = await api.get<ServerResponse<DispatcherSyncLogPage>>(
+    '/api/dispatcher/sync-logs',
+    { params: query }
+  )
+  const data = requireServerSuccess(response.data).data
+  return {
+    page: data?.page ?? 1,
+    page_size: data?.page_size ?? params.pageSize ?? 10,
+    total: data?.total ?? 0,
+    items: Array.isArray(data?.items) ? data.items : [],
+  }
 }

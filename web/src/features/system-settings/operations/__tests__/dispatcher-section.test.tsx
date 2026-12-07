@@ -21,7 +21,10 @@ import { cleanup, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
-import type { DispatcherConfigPayload } from '../dispatcher-api'
+import type {
+  DispatcherConfigPayload,
+  DispatcherSyncLogPage,
+} from '../dispatcher-api'
 import { DispatcherSection } from '../dispatcher-section'
 
 const { get, post, put } = vi.hoisted(() => ({
@@ -118,11 +121,42 @@ function renderSection() {
   )
 }
 
+const sampleSyncLogPage: DispatcherSyncLogPage = {
+  page: 1,
+  page_size: 10,
+  total: 1,
+  items: [
+    {
+      id: 101,
+      sync_type: 'usage_sync',
+      trigger_source: 'scheduled',
+      status: 'partial',
+      started_at: 1700000100,
+      duration_ms: 420,
+      target_count: 5,
+      success_count: 4,
+      failed_count: 1,
+      updated_count: 2,
+      node_name: 'master-1',
+      summary: 'targets=5 ok=4 failed=1 updated=2',
+      error_message: '1 downstream usage fetches failed',
+      details: '{"target_count":5,"success_count":4,"failed_count":1}',
+    },
+  ],
+}
+
 describe('DispatcherSection', () => {
   beforeEach(() => {
     vi.clearAllMocks()
-    get.mockResolvedValue({
-      data: { success: true, message: '', data: samplePayload },
+    get.mockImplementation((url: string) => {
+      if (url === '/api/dispatcher/sync-logs') {
+        return Promise.resolve({
+          data: { success: true, message: '', data: sampleSyncLogPage },
+        })
+      }
+      return Promise.resolve({
+        data: { success: true, message: '', data: samplePayload },
+      })
     })
   })
 
@@ -194,6 +228,40 @@ describe('DispatcherSection', () => {
           ]),
         })
       )
+    })
+  })
+
+  it('displays persisted sync logs, filters by type/status, and opens details dialog', async () => {
+    const user = userEvent.setup()
+    renderSection()
+
+    expect(await screen.findByText('Usage sync logs')).toBeTruthy()
+    expect(
+      await screen.findByText('1 downstream usage fetches failed')
+    ).toBeTruthy()
+    expect(screen.getByText('targets=5 ok=4 failed=1 updated=2')).toBeTruthy()
+
+    await user.click(screen.getByRole('button', { name: 'View' }))
+    expect(await screen.findByText('Sync log details')).toBeTruthy()
+    expect(screen.getByText('master-1')).toBeTruthy()
+
+    await user.click(screen.getAllByRole('button', { name: 'Close' })[0])
+
+    await user.selectOptions(
+      screen.getByLabelText('Sync type'),
+      'dashboard_sync'
+    )
+    await user.selectOptions(screen.getByLabelText('Status'), 'failed')
+
+    await waitFor(() => {
+      expect(get).toHaveBeenCalledWith('/api/dispatcher/sync-logs', {
+        params: {
+          p: 1,
+          page_size: 10,
+          sync_type: 'dashboard_sync',
+          status: 'failed',
+        },
+      })
     })
   })
 })

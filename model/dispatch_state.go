@@ -29,6 +29,20 @@ const (
 	DeadUsageRecheckSeconds   int64 = 86400
 	DeadUsageRecheckBatchSize       = 500
 	DownstreamHealthMaxAgeMs  int64 = (DeadUsageRecheckSeconds + 3600) * 1000
+
+	DispatchSyncTypeUsage     = "usage_sync"
+	DispatchSyncTypeManUsage  = "man_usage_sync"
+	DispatchSyncTypeDashboard = "dashboard_sync"
+
+	DispatchSyncTriggerScheduled = "scheduled"
+	DispatchSyncTriggerManual    = "manual"
+
+	DispatchSyncStatusSuccess = "success"
+	DispatchSyncStatusPartial = "partial"
+	DispatchSyncStatusFailed  = "failed"
+
+	DispatchSyncLogRetentionSeconds int64 = 30 * 86400
+	DispatchSyncLogMaxRows                = 10000
 )
 
 // DispatchMapping tracks the current delivery state of one (channel, downstream, downstream_group) leg.
@@ -122,6 +136,33 @@ type DispatchSnapshot struct {
 	Key       string   `json:"key" gorm:"type:varchar(64);primaryKey"`
 	Payload   LongText `json:"payload" gorm:"not null"`
 	UpdatedAt int64    `json:"updated_at" gorm:"type:bigint;not null"`
+}
+
+// DispatchSyncLog records usage-related dispatcher synchronization runs for Root inspection.
+type DispatchSyncLog struct {
+	Id            int    `json:"id" gorm:"primaryKey;autoIncrement"`
+	SyncType      string `json:"sync_type" gorm:"type:varchar(32);not null;index:idx_dispatch_sync_log_type_time,priority:1"`
+	TriggerSource string `json:"trigger_source" gorm:"type:varchar(16);not null;default:'scheduled'"`
+	Status        string `json:"status" gorm:"type:varchar(16);not null;index:idx_dispatch_sync_log_status_time,priority:1"`
+	StartedAt     int64  `json:"started_at" gorm:"type:bigint;not null;index:idx_dispatch_sync_log_started_at;index:idx_dispatch_sync_log_type_time,priority:2;index:idx_dispatch_sync_log_status_time,priority:2"`
+	DurationMs    int64  `json:"duration_ms" gorm:"type:bigint;not null;default:0"`
+	TargetCount   int    `json:"target_count" gorm:"not null;default:0"`
+	SuccessCount  int    `json:"success_count" gorm:"not null;default:0"`
+	FailedCount   int    `json:"failed_count" gorm:"not null;default:0"`
+	UpdatedCount  int    `json:"updated_count" gorm:"not null;default:0"`
+	NodeName      string `json:"node_name" gorm:"type:varchar(64);not null;default:''"`
+	Summary       string `json:"summary" gorm:"type:text"`
+	ErrorMessage  string `json:"error_message" gorm:"type:text"`
+	Details       string `json:"details" gorm:"type:text"`
+}
+
+// DispatchSyncLogFilter specifies query filters for listing dispatcher sync logs.
+type DispatchSyncLogFilter struct {
+	SyncType      string
+	Status        string
+	TriggerSource string
+	StartTime     int64
+	EndTime       int64
 }
 
 // DispatchDueItem represents a delivery item ready for execution.
@@ -1563,4 +1604,87 @@ func RestoreMasterChannel(channelID int, group string) (bool, error) {
 	res := silentDB().Model(&Channel{}).Where("id = ?", channelID).
 		Updates(map[string]any{"status": common.ChannelStatusEnabled, "group": group})
 	return res.RowsAffected > 0, res.Error
+}
+
+// CreateDispatchSyncLog persists a single usage-related dispatcher synchronization log row.
+func CreateDispatchSyncLog(entry *DispatchSyncLog) error {
+	if DB == nil || entry == nil {
+		return nil
+	}
+	if entry.StartedAt <= 0 {
+		entry.StartedAt = time.Now().Unix()
+	}
+	if entry.TriggerSource == "" {
+		entry.TriggerSource = DispatchSyncTriggerScheduled
+	}
+	if entry.NodeName == "" {
+		entry.NodeName = common.NodeName
+	}
+	entry.NodeName = truncateString(entry.NodeName, 64)
+	entry.Summary = truncateString(entry.Summary, 512)
+	entry.ErrorMessage = truncateString(entry.ErrorMessage, 512)
+	return silentDB().Create(entry).Error
+}
+
+// GetDispatchSyncLogs returns paginated dispatcher sync logs ordered from newest to oldest.
+func GetDispatchSyncLogs(filter DispatchSyncLogFilter, startIdx int, num int) ([]*DispatchSyncLog, int64, error) {
+	if DB == nil {
+		return []*DispatchSyncLog{}, 0, nil
+	}
+	tx := silentDB().Model(&DispatchSyncLog{})
+	if filter.SyncType != "" {
+		tx = tx.Where("sync_type = ?", filter.SyncType)
+	}
+	if filter.Status != "" {
+		tx = tx.Where("status = ?", filter.Status)
+	}
+	if filter.TriggerSource != "" {
+		tx = tx.Where("trigger_source = ?", filter.TriggerSource)
+	}
+	if filter.StartTime > 0 {
+		tx = tx.Where("started_at >= ?", filter.StartTime)
+	}
+	if filter.EndTime > 0 {
+		tx = tx.Where("started_at <= ?", filter.EndTime)
+	}
+	var total int64
+	if err := tx.Count(&total).Error; err != nil {
+		return nil, 0, err
+	}
+	var rows []*DispatchSyncLog
+	if err := tx.Order("started_at DESC, id DESC").Limit(num).Offset(startIdx).Find(&rows).Error; err != nil {
+		return nil, 0, err
+	}
+	return rows, total, nil
+}
+
+// PruneDispatchSyncLogs deletes expired or overflow sync log rows across SQLite, MySQL, and PostgreSQL.
+func PruneDispatchSyncLogs(retentionSeconds int64, maxRows int) error {
+	if DB == nil {
+		return nil
+	}
+	if retentionSeconds > 0 {
+		cutoff := time.Now().Unix() - retentionSeconds
+		if err := silentDB().Where("started_at < ?", cutoff).Delete(&DispatchSyncLog{}).Error; err != nil {
+			return err
+		}
+	}
+	if maxRows > 0 {
+		var boundary DispatchSyncLog
+		err := silentDB().Select("id", "started_at").
+			Order("started_at DESC, id DESC").
+			Limit(1).
+			Offset(maxRows).
+			First(&boundary).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		return silentDB().Where("started_at < ? OR (started_at = ? AND id <= ?)",
+			boundary.StartedAt, boundary.StartedAt, boundary.Id).
+			Delete(&DispatchSyncLog{}).Error
+	}
+	return nil
 }
