@@ -1309,6 +1309,14 @@ export function useChannelsColumns(
 
       // Hidden server-side filter columns reuse the shared faceted toolbar.
       {
+        id: 'creator_parent_username',
+        accessorFn: (channel) =>
+          channel.creator_parent_username || channel.creator_username,
+        enableHiding: false,
+        enableSorting: false,
+        meta: { mobileHidden: true },
+      },
+      {
         id: 'azure_region',
         accessorFn: (channel) => channel.azure_meta,
         enableHiding: false,

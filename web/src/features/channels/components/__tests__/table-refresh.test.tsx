@@ -273,14 +273,17 @@ it('restores multiple regions and tiers from the URL and retains unavailable sel
   ).toBeVisible()
 })
 
-it('filters by multiple vendors, restores URL selections, masks labels when hidden, and resets cleanly', async () => {
+it('filters by primary vendors, masks labels when hidden, and resets cleanly', async () => {
   const get = await renderChannelsPage(
     () => Promise.resolve(),
     '/channels/?page=2'
   )
   const user = userEvent.setup()
 
-  await user.click(screen.getByRole('button', { name: 'Vendor' }))
+  await user.click(screen.getByRole('button', { name: 'Primary vendor' }))
+  expect(
+    screen.getAllByRole('option').map((option) => option.textContent?.trim())
+  ).toEqual(['alice', 'bob'])
   await user.click(screen.getByRole('option', { name: 'bob' }))
   await user.click(screen.getByRole('option', { name: 'alice' }))
   await user.keyboard('{Escape}')
@@ -289,37 +292,37 @@ it('filters by multiple vendors, restores URL selections, masks labels when hidd
     expect(
       get.mock.calls.findLast(([url]) => url === '/api/channel/search')?.[1]
         ?.params
-    ).toMatchObject({ creator_username: 'bob,alice', p: 1 })
+    ).toMatchObject({ creator_parent_username: 'bob,alice', p: 1 })
   )
   expect(
-    screen.getByRole('button', { name: /Vendor.*alice.*bob/ })
+    screen.getByRole('button', { name: /Primary vendor.*alice.*bob/ })
   ).toBeVisible()
 
   await user.click(screen.getByRole('button', { name: 'Hide' }))
   expect(
-    screen.getByRole('button', { name: /Vendor.*••••.*••••/ })
+    screen.getByRole('button', { name: /Primary vendor.*••••.*••••/ })
   ).toBeVisible()
   expect(
-    screen.queryByRole('button', { name: /Vendor.*alice/ })
+    screen.queryByRole('button', { name: /Primary vendor.*alice/ })
   ).not.toBeInTheDocument()
 
   await user.click(screen.getByRole('button', { name: 'Reset' }))
   await waitFor(() => expect(get.mock.calls.at(-1)?.[0]).toBe('/api/channel'))
-  expect(screen.getByRole('button', { name: 'Vendor' })).toBeVisible()
+  expect(screen.getByRole('button', { name: 'Primary vendor' })).toBeVisible()
 })
 
-it('shows parent-child labels in vendor filter, sorts sub-accounts under parent, and masks when hidden', async () => {
+it('separates secondary vendors from primary vendors, narrows by primary, and masks when hidden', async () => {
   const get = await renderChannelsPage(
     () => Promise.resolve(),
     '/channels/?page=1'
   )
   const user = userEvent.setup()
 
-  await user.click(screen.getByRole('button', { name: 'Vendor' }))
+  await user.click(screen.getByRole('button', { name: 'Secondary vendor' }))
   const options = screen
     .getAllByRole('option')
     .map((option) => option.textContent?.trim())
-  expect(options).toEqual(['alice', 'alice / sky_sub', 'bob'])
+  expect(options).toEqual(['alice / sky_sub'])
 
   await user.click(screen.getByRole('option', { name: 'alice / sky_sub' }))
   await user.keyboard('{Escape}')
@@ -332,7 +335,7 @@ it('shows parent-child labels in vendor filter, sorts sub-accounts under parent,
     ).toMatchObject({ creator_username: 'sky_sub', p: 1 })
   )
   expect(
-    screen.getByRole('button', { name: /Vendor.*alice \/ sky_sub/ })
+    screen.getByRole('button', { name: /Secondary vendor.*alice \/ sky_sub/ })
   ).toBeVisible()
 
   await user.click(screen.getByRole('button', { name: 'Hide' }))
@@ -342,19 +345,27 @@ it('shows parent-child labels in vendor filter, sorts sub-accounts under parent,
   expect(
     screen.queryByRole('button', { name: /alice/ })
   ).not.toBeInTheDocument()
-  expect(screen.getByRole('button', { name: /Vendor.*••••/ })).toBeVisible()
+  expect(
+    screen.getByRole('button', { name: /Secondary vendor.*••••/ })
+  ).toBeVisible()
 })
 
-it('restores selected vendors from the URL including values absent from the current options', async () => {
+it('restores selected primary and secondary vendors from the URL including values absent from the current options', async () => {
   const get = await renderChannelsPage(
     () => Promise.resolve(),
-    '/channels/?creator_username=%5B%22charlie%22,%22alice%22%5D'
+    '/channels/?creator_parent_username=%5B%22charlie%22,%22alice%22%5D&creator_username=%5B%22sky_sub%22%5D'
   )
   expect(
     get.mock.calls.findLast(([url]) => url === '/api/channel/search')?.[1]
       ?.params
-  ).toMatchObject({ creator_username: 'charlie,alice' })
+  ).toMatchObject({
+    creator_parent_username: 'charlie,alice',
+    creator_username: 'sky_sub',
+  })
   expect(
-    screen.getByRole('button', { name: /Vendor.*alice.*charlie/ })
+    screen.getByRole('button', { name: /Primary vendor.*alice.*charlie/ })
+  ).toBeVisible()
+  expect(
+    screen.getByRole('button', { name: /Secondary vendor.*alice \/ sky_sub/ })
   ).toBeVisible()
 })

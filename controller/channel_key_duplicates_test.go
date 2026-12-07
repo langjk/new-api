@@ -241,6 +241,29 @@ func TestChannelKeyDuplicatesDatabase(t *testing.T) {
 					subChannels[0].Id: {"sub-alice", "uploader-alice"},
 				},
 			},
+			{
+				name:        "filtering by primary vendor returns parent and sub-account channels",
+				query:       "?creator_parent_username=uploader-alice&page_size=100",
+				handler:     GetAllChannels,
+				callerID:    1,
+				role:        common.RoleRootUser,
+				wantParents: map[string]string{"sub-alice": "uploader-alice", "sub-bob": "uploader-bob"},
+				wantItems: map[int][2]string{
+					channels[0].Id:    {"uploader-alice", ""},
+					subChannels[0].Id: {"sub-alice", "uploader-alice"},
+				},
+			},
+			{
+				name:        "combining primary and secondary vendor narrows to that sub-account",
+				query:       "?creator_parent_username=uploader-alice&creator_username=sub-alice&page_size=100",
+				handler:     SearchChannels,
+				callerID:    1,
+				role:        common.RoleRootUser,
+				wantParents: map[string]string{"sub-alice": "uploader-alice", "sub-bob": "uploader-bob"},
+				wantItems: map[int][2]string{
+					subChannels[0].Id: {"sub-alice", "uploader-alice"},
+				},
+			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				recorder := httptest.NewRecorder()

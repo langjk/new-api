@@ -348,6 +348,7 @@ export interface GetChannelsParams {
   status?: string // 'enabled', 'disabled', or empty for all
   type?: number
   group?: string
+  creator_parent_username?: string
   creator_username?: string
   target_id?: string
   azure_region?: string
@@ -362,6 +363,7 @@ export interface SearchChannelsParams {
   keyword?: string
   group?: string
   model?: string
+  creator_parent_username?: string
   creator_username?: string
   target_id?: string
   azure_region?: string

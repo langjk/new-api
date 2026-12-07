@@ -291,7 +291,7 @@ func visibleChannelCreators(callerRole int, callerId int) ([]string, map[string]
 }
 
 func GetAllChannels(c *gin.Context) {
-	if len(c.QueryArray("azure_region")) > 0 || len(c.QueryArray("azure_tier")) > 0 || len(c.QueryArray("creator_username")) > 0 {
+	if len(c.QueryArray("azure_region")) > 0 || len(c.QueryArray("azure_tier")) > 0 || len(c.QueryArray("creator_username")) > 0 || len(c.QueryArray("creator_parent_username")) > 0 {
 		SearchChannels(c)
 		return
 	}
@@ -502,6 +502,7 @@ func FixChannelsAbilities(c *gin.Context) {
 func SearchChannels(c *gin.Context) {
 	azureRegionFilter := parseChannelAzureSelections(c.QueryArray("azure_region"))
 	azureTierFilter := parseChannelAzureSelections(c.QueryArray("azure_tier"))
+	creatorParentFilter := parseChannelCreatorSelections(c.QueryArray("creator_parent_username"))
 	creatorFilter := parseChannelCreatorSelections(c.QueryArray("creator_username"))
 	for _, azureTier := range azureTierFilter {
 		if azureTier == "ptu" {
@@ -572,6 +573,19 @@ func SearchChannels(c *gin.Context) {
 	azureRegions := channelAzureRegions(channelData)
 	creatorUsernames := channelCreatorUsernames(channelData)
 	creatorParents := channelCreatorParents(channelData)
+	if len(creatorParentFilter) > 0 {
+		filtered := make([]*model.Channel, 0, len(channelData))
+		for _, channel := range channelData {
+			primary := channel.CreatorParentUsername
+			if primary == "" {
+				primary = channel.CreatorUsername
+			}
+			if primary != "" && slices.Contains(creatorParentFilter, primary) {
+				filtered = append(filtered, channel)
+			}
+		}
+		channelData = filtered
+	}
 	if len(creatorFilter) > 0 {
 		filtered := make([]*model.Channel, 0, len(channelData))
 		for _, channel := range channelData {

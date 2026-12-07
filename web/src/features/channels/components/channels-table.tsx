@@ -151,6 +151,11 @@ export function ChannelsTable() {
       { columnId: 'type', searchKey: 'type', type: 'array' },
       { columnId: 'group', searchKey: 'group', type: 'array' },
       {
+        columnId: 'creator_parent_username',
+        searchKey: 'creator_parent_username',
+        type: 'array',
+      },
+      {
         columnId: 'creator_username',
         searchKey: 'creator_username',
         type: 'array',
@@ -187,11 +192,16 @@ export function ChannelsTable() {
   )
   const groupFilter =
     (columnFilters.find((f) => f.id === 'group')?.value as string[]) || []
-  const selectedCreatorUsernames =
+  const selectedPrimaryVendors =
+    (columnFilters.find((f) => f.id === 'creator_parent_username')?.value as
+      | string[]
+      | undefined) ?? []
+  const creatorParentUsername = selectedPrimaryVendors.join(',') || undefined
+  const selectedSecondaryVendors =
     (columnFilters.find((f) => f.id === 'creator_username')?.value as
       | string[]
       | undefined) ?? []
-  const creatorUsername = selectedCreatorUsernames.join(',') || undefined
+  const creatorUsername = selectedSecondaryVendors.join(',') || undefined
   const selectedAzureRegions =
     (columnFilters.find((f) => f.id === 'azure_region')?.value as
       | string[]
@@ -234,6 +244,7 @@ export function ChannelsTable() {
     globalFilter?.trim() ||
     modelFilter.trim() ||
     targetIdFilter.trim() ||
+    creatorParentUsername ||
     creatorUsername ||
     azureRegion ||
     azureTier
@@ -283,6 +294,7 @@ export function ChannelsTable() {
       keyword: globalFilter,
       model: modelFilter,
       target_id: targetIdFilter,
+      creator_parent_username: creatorParentUsername,
       creator_username: creatorUsername,
       azure_region: azureRegion,
       azure_tier: azureTier,
@@ -311,6 +323,7 @@ export function ChannelsTable() {
             keyword: globalFilter,
             model: modelFilter,
             target_id: targetIdFilter,
+            creator_parent_username: creatorParentUsername,
             creator_username: creatorUsername,
             azure_region: azureRegion,
             azure_tier: azureTier,
@@ -336,6 +349,7 @@ export function ChannelsTable() {
       } else {
         return requireServerSuccess(
           await getChannels({
+            creator_parent_username: creatorParentUsername,
             creator_username: creatorUsername,
             group:
               groupFilter.length > 0 && !groupFilter.includes('all')
@@ -473,6 +487,7 @@ export function ChannelsTable() {
     initialColumnVisibility: {
       models: false,
       tag: false,
+      creator_parent_username: false,
       azure_region: false,
       azure_tier: false,
     },
@@ -558,22 +573,32 @@ export function ChannelsTable() {
   }, [t, typeCounts, typeFilter])
 
   const creatorParents = data?.data?.creator_parents ?? {}
-  const vendorFilterOptions = [
+  const creatorUsernames = data?.data?.creator_usernames ?? []
+  const primaryVendorOptions = [
     ...new Set([
-      ...(data?.data?.creator_usernames ?? []),
-      ...selectedCreatorUsernames,
+      ...creatorUsernames.map((creator) => creatorParents[creator] || creator),
+      ...selectedPrimaryVendors,
     ]),
   ]
+    .sort((a, b) => a.localeCompare(b))
+    .map((vendor) => ({
+      label: sensitiveVisible ? vendor : '••••',
+      value: vendor,
+    }))
+  const visibleSecondaryVendors = creatorUsernames.filter((creator) => {
+    const parent = creatorParents[creator]
+    if (!parent) return false
+    if (selectedPrimaryVendors.length === 0) return true
+    return selectedPrimaryVendors.includes(parent)
+  })
+  const secondaryVendorOptions = [
+    ...new Set([...visibleSecondaryVendors, ...selectedSecondaryVendors]),
+  ]
     .sort((a, b) => {
-      const parentA = creatorParents[a] || a
-      const parentB = creatorParents[b] || b
+      const parentA = creatorParents[a] || ''
+      const parentB = creatorParents[b] || ''
       if (parentA !== parentB) {
         return parentA.localeCompare(parentB)
-      }
-      const isChildA = creatorParents[a] ? 1 : 0
-      const isChildB = creatorParents[b] ? 1 : 0
-      if (isChildA !== isChildB) {
-        return isChildA - isChildB
       }
       return a.localeCompare(b)
     })
@@ -703,9 +728,14 @@ export function ChannelsTable() {
                 singleSelect: true,
               },
               {
+                columnId: 'creator_parent_username',
+                title: t('Primary vendor'),
+                options: primaryVendorOptions,
+              },
+              {
                 columnId: 'creator_username',
-                title: t('Vendor'),
-                options: vendorFilterOptions,
+                title: t('Secondary vendor'),
+                options: secondaryVendorOptions,
               },
               {
                 columnId: 'azure_region',
