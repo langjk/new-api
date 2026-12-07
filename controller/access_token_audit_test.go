@@ -137,7 +137,7 @@ func issueAccessTokenGenerateProof(t *testing.T, identity service.AuthIdentity, 
 	t.Helper()
 	context, err := common.Marshal(service.AccessTokenGenerateContext{Scopes: scopes, ExpiresAt: expiresAt})
 	require.NoError(t, err)
-	return issueSecurityEnrollmentProof(t, identity, service.VerificationOperation{Scope: service.VerificationScopeAccessTokenGenerate, Context: context}, "password")
+	return issueSecurityEnrollmentProof(t, identity, service.VerificationOperation{Scope: service.VerificationScopeAccessTokenGenerate, Context: context}, "2fa")
 }
 
 func issueAccessTokenRevokeProof(t *testing.T, identity service.AuthIdentity, target service.AccessTokenRevokeContext) string {
@@ -335,6 +335,11 @@ func TestAccessTokenCreationChecksGrantBeforeConsumingProof(t *testing.T) {
 	router := newAccessTokenTestRouter()
 	identity, browser := createAccessTokenTestSession(t, user.Id, "create-session")
 	response := accessTokenRequest(router, "POST", "/api/user/access_tokens", browser, "", `{"name":"ci","scopes":["profile:read"],"expires_at":0}`)
+	assert.Equal(t, http.StatusForbidden, response.Code)
+	assert.Contains(t, response.Body.String(), `"code":"TWOFA_NOT_ENABLED"`)
+
+	require.NoError(t, model.DB.Create(&model.TwoFA{UserId: user.Id, Secret: "JBSWY3DPEHPK3PXP", IsEnabled: true}).Error)
+	response = accessTokenRequest(router, "POST", "/api/user/access_tokens", browser, "", `{"name":"ci","scopes":["profile:read"],"expires_at":0}`)
 	assert.Equal(t, http.StatusForbidden, response.Code)
 	assert.Contains(t, response.Body.String(), `"code":"SECURITY_PROOF_REQUIRED"`)
 	expiresAt := time.Now().Unix() + 7*24*60*60

@@ -45,17 +45,19 @@ import { TwoFASetupDialog } from './dialogs/two-fa-setup-dialog'
 
 interface TwoFACardProps {
   loading: boolean
+  twoFA?: ReturnType<typeof useTwoFA>
 }
 
 type DialogKey = 'disable' | 'backup'
 
-export function TwoFACard({ loading: pageLoading }: TwoFACardProps) {
+export function TwoFACard(props: TwoFACardProps) {
   const { t } = useTranslation()
-  const { status, loading, error, refetch } = useTwoFA(!pageLoading)
+  const internalTwoFA = useTwoFA(!props.loading && !props.twoFA)
+  const { status, loading, error, refetch } = props.twoFA ?? internalTwoFA
   const dialogs = useDialogs<DialogKey>()
   const setup = useTwoFASetup(refetch)
 
-  if (pageLoading || loading) {
+  if (props.loading || loading) {
     return (
       <Card data-card-hover='false' className='gap-0 overflow-hidden py-0'>
         <CardHeader className='p-3 sm:p-5'>

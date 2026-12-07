@@ -176,13 +176,19 @@ afterEach(() => {
   vi.restoreAllMocks()
   vi.unstubAllGlobals()
 })
-function renderCard() {
+function renderCard(options?: {
+  twoFAEnabled?: boolean
+  twoFALoading?: boolean
+}) {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
   })
   render(
     <QueryClientProvider client={client}>
-      <AccessTokensCard />
+      <AccessTokensCard
+        twoFAEnabled={options?.twoFAEnabled ?? true}
+        twoFALoading={options?.twoFALoading}
+      />
       <Toaster />
     </QueryClientProvider>
   )
@@ -306,6 +312,30 @@ describe('access tokens card', () => {
         }),
       })
     )
+  })
+
+  it('disables creation and shows a notice when 2FA is not enabled', async () => {
+    renderCard({ twoFAEnabled: false })
+    expect(await screen.findByText('No access tokens')).toBeVisible()
+    expect(
+      screen.getByRole('button', { name: 'Create access token' })
+    ).toBeDisabled()
+    expect(screen.getByRole('alert')).toHaveTextContent(
+      'Enable two-factor authentication before creating access tokens.'
+    )
+  })
+
+  it('disables creation without flashing the 2FA notice while 2FA status is loading', async () => {
+    renderCard({ twoFAEnabled: false, twoFALoading: true })
+    expect(await screen.findByText('No access tokens')).toBeVisible()
+    expect(
+      screen.getByRole('button', { name: 'Create access token' })
+    ).toBeDisabled()
+    expect(
+      screen.queryByText(
+        'Enable two-factor authentication before creating access tokens.'
+      )
+    ).not.toBeInTheDocument()
   })
 
   it('disables creation at the token limit', async () => {

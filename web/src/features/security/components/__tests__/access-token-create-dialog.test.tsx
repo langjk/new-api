@@ -75,7 +75,7 @@ let catalog: AccessTokenCatalog
 let list: AccessTokenList
 let proofCount: number
 
-function passwordProof(scope: string) {
+function twoFAProof(scope: string) {
   proofCount += 1
   return {
     data: {
@@ -83,17 +83,19 @@ function passwordProof(scope: string) {
       data: {
         proof_token: `one-use-proof-${proofCount}`,
         scope,
-        method: 'password',
+        method: '2fa',
         expires_at: Math.floor(Date.now() / 1000) + 60,
       },
     },
   }
 }
 
-async function verifyPassword(user: ReturnType<typeof userEvent.setup>) {
+async function verifyTwoFA(user: ReturnType<typeof userEvent.setup>) {
   await user.type(
-    await screen.findByLabelText('Password', { selector: 'input' }),
-    'current-password'
+    await screen.findByLabelText('Authenticator code or backup code', {
+      selector: 'input',
+    }),
+    '123456'
   )
   await user.click(screen.getByRole('button', { name: 'Verify' }))
 }
@@ -130,7 +132,7 @@ beforeEach(() => {
             success: true,
             data: {
               scope: config?.params?.scope,
-              methods: [{ method: 'password', available: true }],
+              methods: [{ method: '2fa', available: true }],
               oauth_providers: [],
               password_encryption_enabled: false,
             },
@@ -148,7 +150,7 @@ beforeEach(() => {
   )
   vi.spyOn(api, 'post').mockImplementation(async (url, data) => {
     if (url === '/api/verify') {
-      return passwordProof((data as { scope: string }).scope)
+      return twoFAProof((data as { scope: string }).scope)
     }
     throw new Error(`Unexpected POST ${url}`)
   })
@@ -166,7 +168,7 @@ function renderCard() {
   })
   render(
     <QueryClientProvider client={client}>
-      <AccessTokensCard />
+      <AccessTokensCard twoFAEnabled />
       <Toaster />
     </QueryClientProvider>
   )
@@ -196,7 +198,9 @@ describe('create access token dialog', () => {
     ).toBeVisible()
     expect(api.post).not.toHaveBeenCalled()
     expect(
-      screen.queryByLabelText('Password', { selector: 'input' })
+      screen.queryByLabelText('Authenticator code or backup code', {
+        selector: 'input',
+      })
     ).not.toBeInTheDocument()
   })
 
@@ -232,7 +236,7 @@ describe('create access token dialog', () => {
   it('defaults to a 30-day expiry and binds the proof to the requested grant', async () => {
     vi.mocked(api.post).mockImplementation(async (url, data) => {
       if (url === '/api/verify') {
-        return passwordProof((data as { scope: string }).scope)
+        return twoFAProof((data as { scope: string }).scope)
       }
       return {
         data: {
@@ -251,7 +255,7 @@ describe('create access token dialog', () => {
     await user.click(
       within(dialog).getByRole('button', { name: 'Create access token' })
     )
-    await verifyPassword(user)
+    await verifyTwoFA(user)
     await waitFor(() =>
       expect(postCalls('/api/user/access_tokens')).toHaveLength(1)
     )
@@ -277,7 +281,7 @@ describe('create access token dialog', () => {
     const token = 'nap_one-time-private-token'
     vi.mocked(api.post).mockImplementation(async (url, data) => {
       if (url === '/api/verify') {
-        return passwordProof((data as { scope: string }).scope)
+        return twoFAProof((data as { scope: string }).scope)
       }
       return {
         data: {
@@ -314,7 +318,7 @@ describe('create access token dialog', () => {
     await user.click(
       within(dialog).getByRole('button', { name: 'Create access token' })
     )
-    await verifyPassword(user)
+    await verifyTwoFA(user)
 
     const shown = await screen.findByRole('dialog', { name: 'Access tokens' })
     expect(within(shown).getByLabelText('Token')).toHaveValue(token)
@@ -430,7 +434,9 @@ describe('create access token dialog', () => {
     await user.click(
       within(dialog).getByRole('button', { name: 'Create access token' })
     )
-    await screen.findByLabelText('Password', { selector: 'input' })
+    await screen.findByLabelText('Authenticator code or backup code', {
+      selector: 'input',
+    })
     await user.click(screen.getByRole('button', { name: 'Cancel' }))
     const restored = await screen.findByRole('dialog', {
       name: 'Create access token',

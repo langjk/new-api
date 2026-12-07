@@ -16,7 +16,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { KeyRound, Plus } from 'lucide-react'
+import { KeyRound, Plus, ShieldAlert } from 'lucide-react'
 import { useMemo, useState, type ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
 
@@ -24,6 +24,7 @@ import { ConfirmDialog } from '@/components/confirm-dialog'
 import { EmptyState } from '@/components/empty-state'
 import { ErrorState } from '@/components/error-state'
 import { LoadingState } from '@/components/loading-state'
+import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import {
@@ -54,7 +55,12 @@ import { AccessTokenCreateDialog } from './dialogs/access-token-create-dialog'
 import { AccessTokenDialog } from './dialogs/access-token-dialog'
 import { AccessTokenEditDialog } from './dialogs/access-token-edit-dialog'
 
-export function AccessTokensCard() {
+type AccessTokensCardProps = {
+  twoFAEnabled: boolean
+  twoFALoading?: boolean
+}
+
+export function AccessTokensCard(props: AccessTokensCardProps) {
   const { t, i18n } = useTranslation()
   const access = useAccessTokens()
   const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
@@ -89,6 +95,13 @@ export function AccessTokensCard() {
     [catalog]
   )
   const atLimit = !!list && !!catalog && list.items.length >= catalog.max_tokens
+  const twoFARequired = !props.twoFALoading && !props.twoFAEnabled
+  const createDisabled =
+    !catalog ||
+    atLimit ||
+    access.pending ||
+    Boolean(props.twoFALoading) ||
+    !props.twoFAEnabled
   const now = Date.now()
 
   const confirmRevoke = async () => {
@@ -219,8 +232,10 @@ export function AccessTokensCard() {
             </Button>
             <Button
               size='sm'
-              disabled={!catalog || atLimit || access.pending}
-              onClick={() => setCreateOpen(true)}
+              disabled={createDisabled}
+              onClick={() => {
+                if (props.twoFAEnabled) setCreateOpen(true)
+              }}
             >
               <Plus data-icon='inline-start' />
               {t('Create access token')}
@@ -228,6 +243,17 @@ export function AccessTokensCard() {
           </CardAction>
         </CardHeader>
         <CardContent className='space-y-2'>
+          {twoFARequired && (
+            <Alert>
+              <ShieldAlert aria-hidden='true' />
+              <AlertTitle>{t('Two-factor authentication required')}</AlertTitle>
+              <AlertDescription>
+                {t(
+                  'Enable two-factor authentication before creating access tokens.'
+                )}
+              </AlertDescription>
+            </Alert>
+          )}
           {atLimit && catalog && (
             <p className='text-muted-foreground text-xs'>
               {t('You can create up to {{count}} access tokens', {
@@ -240,7 +266,7 @@ export function AccessTokensCard() {
       </Card>
       {catalog && (
         <AccessTokenCreateDialog
-          open={createOpen}
+          open={createOpen && props.twoFAEnabled}
           hidden={access.showVerification}
           catalog={catalog}
           pending={access.pending}

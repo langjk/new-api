@@ -193,6 +193,19 @@ describe('security page migration', () => {
     const access = screen.getByRole('region', { name: 'Sessions & Access' })
     expect(within(access).getByText('Access tokens')).toBeVisible()
     expect(
+      within(access).getByRole('button', { name: 'Create access token' })
+    ).toBeDisabled()
+    expect(
+      within(access).getByText(
+        'Enable two-factor authentication before creating access tokens.'
+      )
+    ).toBeVisible()
+    expect(
+      vi
+        .mocked(api.get)
+        .mock.calls.filter(([url]) => url === '/api/user/2fa/status')
+    ).toHaveLength(1)
+    expect(
       await within(access).findByText('No active login sessions')
     ).toBeVisible()
     expect(

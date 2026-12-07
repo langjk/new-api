@@ -39,10 +39,12 @@ import { LoginSessionsCard } from './components/login-sessions-card'
 import { PasskeyCard } from './components/passkey-card'
 import { PrivacyCard } from './components/privacy-card'
 import { TwoFACard } from './components/two-fa-card'
+import { useTwoFA } from './hooks/use-two-fa'
 
 export function Security() {
   const { t } = useTranslation()
   const { profile, loading, refreshProfile, fetchProfile } = useProfile()
+  const twoFA = useTwoFA(!loading && Boolean(profile))
 
   let content: ReactNode
   if (loading) {
@@ -105,7 +107,10 @@ export function Security() {
               {t('Sessions & Access')}
             </h3>
             <LoginSessionsCard />
-            <AccessTokensCard />
+            <AccessTokensCard
+              twoFAEnabled={twoFA.status.enabled}
+              twoFALoading={twoFA.loading}
+            />
           </section>
           <section aria-labelledby='security-account' className='space-y-4'>
             <h3 id='security-account' className='text-sm font-semibold'>
@@ -123,7 +128,7 @@ export function Security() {
               {t('Security verification')}
             </h3>
             <PasskeyCard loading={loading} />
-            <TwoFACard loading={loading} />
+            <TwoFACard loading={loading} twoFA={twoFA} />
           </div>
           <section aria-labelledby='security-privacy' className='space-y-4'>
             <h3 id='security-privacy' className='text-sm font-semibold'>

@@ -119,6 +119,15 @@ func CreateAccessToken(c *gin.Context) {
 	if !ok {
 		return
 	}
+	twoFAEnabled, err := model.IsTwoFAEnabled(identity.UserID)
+	if err != nil {
+		writeSecurityOperationError(c, err)
+		return
+	}
+	if !twoFAEnabled {
+		writeAccessTokenError(c, http.StatusForbidden, "TWOFA_NOT_ENABLED", "Two-factor authentication is not enabled.")
+		return
+	}
 	var req accessTokenCreateRequest
 	if err := common.DecodeJson(c.Request.Body, &req); err != nil {
 		writeAccessTokenError(c, http.StatusBadRequest, "INVALID_REQUEST", "Invalid request body.")

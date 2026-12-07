@@ -183,6 +183,7 @@ func assertAccessTokensUnchanged(t *testing.T, userID int, scopedID int, legacy 
 
 func TestSecurityEnrollmentAccessTokenRequiresProofBeforeMutation(t *testing.T) {
 	user, identity := setupSecurityEnrollmentTest(t)
+	require.NoError(t, model.DB.Create(&model.TwoFA{UserId: user.Id, Secret: "JBSWY3DPEHPK3PXP", IsEnabled: true}).Error)
 	require.NoError(t, model.DB.Model(user).Update("access_token", "existing-system-token").Error)
 	_, scoped := createScopedAccessToken(t, user.Id, 0, "profile:read")
 	for _, endpoint := range accessTokenMutationEndpoints(scoped.Id) {
@@ -196,6 +197,56 @@ func TestSecurityEnrollmentAccessTokenRequiresProofBeforeMutation(t *testing.T) 
 			assertAccessTokensUnchanged(t, user.Id, scoped.Id, "existing-system-token")
 		})
 	}
+}
+
+func TestSecurityEnrollmentAccessTokenGenerateRequiresTwoFA(t *testing.T) {
+	user, identity := setupSecurityEnrollmentTest(t)
+	require.NoError(t, model.DB.Create(&model.PasskeyCredential{UserID: user.Id, CredentialID: "existing-key", PublicKey: "public-key"}).Error)
+	createBody := `{"name":"ci","scopes":["profile:read"],"expires_at":0}`
+	createContext := []byte(`{"scopes":["profile:read"],"expires_at":0}`)
+
+	// Without 2FA, every verification entry point and creation endpoint rejects the request,
+	// even when password and Passkey are configured.
+	_, err := service.GetVerificationRequirements(identity, service.VerificationScopeAccessTokenGenerate)
+	assert.ErrorIs(t, err, model.ErrTwoFANotEnabled)
+
+	_, err = service.VerifySecurityInput(identity, service.VerificationInput{
+		Scope: service.VerificationScopeAccessTokenGenerate, Context: createContext, Method: "password", Password: "enrollment-password",
+	})
+	assert.ErrorIs(t, err, model.ErrTwoFANotEnabled)
+
+	passkeyBegin := securityEnrollmentRequest("POST", "/api/user/passkey/verify/begin", `{"scope":"access_token.generate","context":{"scopes":["profile:read"],"expires_at":0}}`, "", identity, PasskeyVerifyBegin)
+	assert.Contains(t, passkeyBegin.Body.String(), `"code":"TWOFA_NOT_ENABLED"`)
+
+	response := securityEnrollmentRequest("POST", "/api/user/access_tokens", createBody, "", identity, CreateAccessToken)
+	assert.Equal(t, http.StatusForbidden, response.Code)
+	assert.Contains(t, response.Body.String(), `"code":"TWOFA_NOT_ENABLED"`)
+
+	// Enabling 2FA rejects password fallback and allows 2FA verification.
+	const secret = "JBSWY3DPEHPK3PXP"
+	require.NoError(t, model.DB.Create(&model.TwoFA{UserId: user.Id, Secret: secret, IsEnabled: true}).Error)
+
+	_, err = service.VerifySecurityInput(identity, service.VerificationInput{
+		Scope: service.VerificationScopeAccessTokenGenerate, Context: createContext, Method: "password", Password: "enrollment-password",
+	})
+	assert.ErrorIs(t, err, service.ErrProofMethod)
+
+	code, err := totp.GenerateCode(secret, time.Now())
+	require.NoError(t, err)
+	proof, err := service.VerifySecurityInput(identity, service.VerificationInput{
+		Scope: service.VerificationScopeAccessTokenGenerate, Context: createContext, Method: "2fa", Code: code,
+	})
+	require.NoError(t, err)
+
+	// Disabling 2FA after proof issuance prevents token creation with that proof.
+	require.NoError(t, model.DB.Model(&model.TwoFA{}).Where("user_id = ?", user.Id).Update("is_enabled", false).Error)
+	response = securityEnrollmentRequest("POST", "/api/user/access_tokens", createBody, proof.ProofToken, identity, CreateAccessToken)
+	assert.Equal(t, http.StatusForbidden, response.Code)
+	assert.Contains(t, response.Body.String(), `"code":"TWOFA_NOT_ENABLED"`)
+
+	tokens, err := model.ListUserAccessTokens(user.Id)
+	require.NoError(t, err)
+	assert.Empty(t, tokens)
 }
 
 func TestSecurityEnrollmentAccessTokenMethodPolicy(t *testing.T) {
@@ -246,6 +297,10 @@ func TestSecurityEnrollmentAccessTokenMethodPolicy(t *testing.T) {
 			for _, scope := range []string{service.VerificationScopeAccessTokenGenerate, service.VerificationScopeAccessTokenUpdate, service.VerificationScopeAccessTokenRevoke,
 				service.VerificationScopeAccountBind, service.VerificationScopeAccountUnbind, passwordScope} {
 				requirements, err := service.GetVerificationRequirements(identity, scope)
+				if scope == service.VerificationScopeAccessTokenGenerate && !test.twoFA {
+					assert.ErrorIs(t, err, model.ErrTwoFANotEnabled)
+					continue
+				}
 				require.NoError(t, err)
 				count := 1
 				if test.twoFA && test.passkey {
@@ -281,12 +336,16 @@ func TestSecurityEnrollmentAccessTokenMethodPolicy(t *testing.T) {
 
 func TestSecurityEnrollmentAccessTokenLifecycleConsumesProofs(t *testing.T) {
 	user, identity := setupSecurityEnrollmentTest(t)
+	const secret = "JBSWY3DPEHPK3PXP"
+	require.NoError(t, model.DB.Create(&model.TwoFA{UserId: user.Id, Secret: secret, IsEnabled: true}).Error)
 	require.NoError(t, model.DB.Model(user).Update("access_token", "previous-token").Error)
 	createBody := `{"name":"ci","scopes":["profile:read"],"expires_at":0}`
 	var created []string
 	for range 2 {
+		code, err := totp.GenerateCode(secret, time.Now())
+		require.NoError(t, err)
 		proof, err := service.VerifySecurityInput(identity, service.VerificationInput{
-			Scope: service.VerificationScopeAccessTokenGenerate, Context: []byte(`{"scopes":["profile:read"],"expires_at":0}`), Method: "password", Password: "enrollment-password",
+			Scope: service.VerificationScopeAccessTokenGenerate, Context: []byte(`{"scopes":["profile:read"],"expires_at":0}`), Method: "2fa", Code: code,
 		})
 		require.NoError(t, err)
 		wrongScope := securityEnrollmentRequest("DELETE", "/api/user/access_tokens/legacy", "", proof.ProofToken, identity, RevokeLegacyAccessToken)
@@ -316,7 +375,7 @@ func TestSecurityEnrollmentAccessTokenLifecycleConsumesProofs(t *testing.T) {
 	first, second := tokens[0], tokens[1]
 
 	// A revoke proof is bound to one token ID.
-	proof := issueSecurityEnrollmentProof(t, identity, service.VerificationOperation{Scope: service.VerificationScopeAccessTokenRevoke, Context: []byte(fmt.Sprintf(`{"token_id":%d}`, first.Id))}, "password")
+	proof := issueSecurityEnrollmentProof(t, identity, service.VerificationOperation{Scope: service.VerificationScopeAccessTokenRevoke, Context: []byte(fmt.Sprintf(`{"token_id":%d}`, first.Id))}, "2fa")
 	response := securityEnrollmentRequest("DELETE", "/api/user/access_tokens/x", "", proof, identity, withAccessTokenID(DeleteAccessToken, second.Id))
 	assert.Contains(t, response.Body.String(), `"code":"SECURITY_PROOF_CONTEXT_MISMATCH"`)
 	response = securityEnrollmentRequest("DELETE", "/api/user/access_tokens/x", "", proof, identity, withAccessTokenID(DeleteAccessToken, first.Id))
@@ -330,7 +389,7 @@ func TestSecurityEnrollmentAccessTokenLifecycleConsumesProofs(t *testing.T) {
 	require.NoError(t, err)
 	assert.NotNil(t, kept)
 
-	legacyProof := issueSecurityEnrollmentProof(t, identity, service.VerificationOperation{Scope: service.VerificationScopeAccessTokenRevoke, Context: []byte(`{"legacy":true}`)}, "password")
+	legacyProof := issueSecurityEnrollmentProof(t, identity, service.VerificationOperation{Scope: service.VerificationScopeAccessTokenRevoke, Context: []byte(`{"legacy":true}`)}, "2fa")
 	response = securityEnrollmentRequest("DELETE", "/api/user/access_tokens/legacy", "", legacyProof, identity, RevokeLegacyAccessToken)
 	require.NoError(t, common.Unmarshal(response.Body.Bytes(), &body))
 	require.True(t, body.Success, body.Message)
@@ -366,12 +425,13 @@ func TestSecurityEnrollmentAccessTokenLifecycleConsumesProofs(t *testing.T) {
 
 func TestSecurityEnrollmentAccessTokenRejectsInvalidProofs(t *testing.T) {
 	user, identity := setupSecurityEnrollmentTest(t)
+	require.NoError(t, model.DB.Create(&model.TwoFA{UserId: user.Id, Secret: "JBSWY3DPEHPK3PXP", IsEnabled: true}).Error)
 	require.NoError(t, model.DB.Model(user).Update("access_token", "unchanged-token").Error)
 	_, scoped := createScopedAccessToken(t, user.Id, 0, "profile:read")
 	for _, endpoint := range accessTokenMutationEndpoints(scoped.Id) {
 		for _, failure := range []string{"session", "user version", "expired"} {
 			t.Run(endpoint.name+"/"+failure, func(t *testing.T) {
-				proof := issueSecurityEnrollmentProof(t, identity, service.VerificationOperation{Scope: endpoint.scope, Context: endpoint.context}, "password")
+				proof := issueSecurityEnrollmentProof(t, identity, service.VerificationOperation{Scope: endpoint.scope, Context: endpoint.context}, "2fa")
 				requestIdentity := identity
 				code := "SECURITY_PROOF_INVALID"
 				switch failure {
@@ -394,6 +454,7 @@ func TestSecurityEnrollmentAccessTokenRejectsInvalidProofs(t *testing.T) {
 
 func TestSecurityEnrollmentAccessTokenFailureDoesNotRestoreProof(t *testing.T) {
 	user, identity := setupSecurityEnrollmentTest(t)
+	require.NoError(t, model.DB.Create(&model.TwoFA{UserId: user.Id, Secret: "JBSWY3DPEHPK3PXP", IsEnabled: true}).Error)
 	require.NoError(t, model.DB.Model(user).Update("access_token", "unchanged-token").Error)
 	_, scoped := createScopedAccessToken(t, user.Id, 0, "profile:read")
 	failWrite := func(table string) func(tx *gorm.DB) {
@@ -409,7 +470,7 @@ func TestSecurityEnrollmentAccessTokenFailureDoesNotRestoreProof(t *testing.T) {
 	require.NoError(t, model.DB.Callback().Update().Before("gorm:update").Register("access_token_update_failure", failWrite("user_access_tokens")))
 	for _, endpoint := range accessTokenMutationEndpoints(scoped.Id) {
 		t.Run(endpoint.name, func(t *testing.T) {
-			proof := issueSecurityEnrollmentProof(t, identity, service.VerificationOperation{Scope: endpoint.scope, Context: endpoint.context}, "password")
+			proof := issueSecurityEnrollmentProof(t, identity, service.VerificationOperation{Scope: endpoint.scope, Context: endpoint.context}, "2fa")
 			response := securityEnrollmentRequest(endpoint.method, endpoint.path, endpoint.body, proof, identity, endpoint.handler)
 			assert.Equal(t, http.StatusInternalServerError, response.Code)
 			assert.NotContains(t, response.Body.String(), "private database")
