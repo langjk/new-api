@@ -24,6 +24,7 @@ import { useTranslation } from 'react-i18next'
 import { DataTablePage, useDataTable } from '@/components/data-table'
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
+import dayjs from '@/lib/dayjs'
 import { requireServerSuccess } from '@/lib/server-error-message'
 import { useAuthStore } from '@/stores/auth-store'
 
@@ -33,6 +34,17 @@ import { useAuditLogColumns } from './audit-log-columns'
 import { AuditLogFilterBar } from './audit-log-filter-bar'
 
 const EMPTY_LOGS: AuditLog[] = []
+
+type AuditTimeRange = Pick<AuditFilters, 'start_timestamp' | 'end_timestamp'>
+
+// The audit log page opens on, and resets to, the whole of today.
+function todayAuditRange(): AuditTimeRange {
+  const now = dayjs()
+  return {
+    start_timestamp: now.startOf('day').unix(),
+    end_timestamp: now.endOf('day').unix(),
+  }
+}
 
 export function AuditLogViewer(props: {
   scope: 'all' | 'self'
@@ -44,7 +56,15 @@ export function AuditLogViewer(props: {
 }) {
   const { t } = useTranslation()
   const userId = useAuthStore((state) => state.auth.user?.id)
-  const [filters, setFilters] = useState<AuditFilters>({ p: 1, page_size: 20 })
+  // Access token call history keeps showing every record by default.
+  const defaultTimeRange: AuditTimeRange = props.accessOnly
+    ? {}
+    : todayAuditRange()
+  const [filters, setFilters] = useState<AuditFilters>(() => ({
+    p: 1,
+    page_size: 20,
+    ...defaultTimeRange,
+  }))
   const defaultCategoryMode = props.accessOnly ? 'access_token' : 'core'
   const [categoryMode, setCategoryMode] = useState<string>(defaultCategoryMode)
   const defaultTokenScope = props.defaultTokenScope ?? 'all'
@@ -148,6 +168,7 @@ export function AuditLogViewer(props: {
             <AuditLogFilterBar
               table={table}
               filters={filters}
+              defaultTimeRange={defaultTimeRange}
               onChange={update}
               scope={props.scope}
               accessOnly={props.accessOnly}
@@ -171,7 +192,11 @@ export function AuditLogViewer(props: {
               onReset={() => {
                 setCategoryMode(defaultCategoryMode)
                 setTokenScope(defaultTokenScope)
-                setFilters({ p: 1, page_size: filters.page_size })
+                setFilters({
+                  p: 1,
+                  page_size: filters.page_size,
+                  ...defaultTimeRange,
+                })
               }}
             />
             {invalidRange && (

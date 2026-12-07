@@ -484,6 +484,7 @@ afterEach(() => {
   useAuthStore.getState().auth.reset()
   vi.restoreAllMocks()
   vi.unstubAllGlobals()
+  vi.useRealTimers()
 })
 function renderViewer(scope: 'all' | 'self' = 'self', accessOnly = true) {
   const client = new QueryClient({
@@ -577,6 +578,8 @@ it('opens on the current token when asked and resets back to it', async () => {
       }),
     },
   ])
+  expect(get.mock.calls[0][1]?.params).not.toHaveProperty('start_timestamp')
+  expect(get.mock.calls[0][1]?.params).not.toHaveProperty('end_timestamp')
   const reset = screen.getByRole('button', { name: 'Reset' })
   expect(reset).toBeDisabled()
   await user.click(screen.getByRole('combobox', { name: 'Token scope' }))
@@ -600,6 +603,61 @@ it('opens on the current token when asked and resets back to it', async () => {
   expect(get.mock.lastCall?.[1]?.params).not.toHaveProperty('success')
   expect(screen.getByRole('combobox', { name: 'Token scope' })).toHaveValue(
     'Current token'
+  )
+  expect(reset).toBeDisabled()
+})
+
+it('audit log page opens on today and reset returns to today after the range changes', async () => {
+  vi.useFakeTimers({ toFake: ['Date'] })
+  vi.setSystemTime(new Date(2026, 11, 7, 15, 30, 0))
+  const todayStart = new Date(2026, 11, 7, 0, 0, 0).getTime() / 1000
+  const todayEnd = new Date(2026, 11, 7, 23, 59, 59).getTime() / 1000
+  const get = vi.spyOn(api, 'get').mockResolvedValue({
+    data: { success: true, data: { items: [], total: 0 } },
+  })
+  renderViewer('all', false)
+  const user = userEvent.setup()
+
+  await waitFor(() => expect(get).toHaveBeenCalled())
+  expect(get.mock.calls[0]).toEqual([
+    '/api/audit',
+    {
+      params: expect.objectContaining({
+        start_timestamp: todayStart,
+        end_timestamp: todayEnd,
+      }),
+    },
+  ])
+  const reset = screen.getByRole('button', { name: 'Reset' })
+  expect(reset).toBeDisabled()
+
+  await user.click(
+    screen.getByRole('button', {
+      name: '2026-12-07 00:00:00 ~ 2026-12-07 23:59:59',
+    })
+  )
+  fireEvent.change(screen.getByLabelText('Start Time'), {
+    target: { value: '2026-12-01T00:00' },
+  })
+  await user.click(screen.getByRole('button', { name: 'Confirm' }))
+  await waitFor(() =>
+    expect(get).toHaveBeenLastCalledWith('/api/audit', {
+      params: expect.objectContaining({
+        start_timestamp: new Date(2026, 11, 1, 0, 0, 0).getTime() / 1000,
+        end_timestamp: todayEnd,
+      }),
+    })
+  )
+  expect(reset).toBeEnabled()
+
+  await user.click(reset)
+  await waitFor(() =>
+    expect(get).toHaveBeenLastCalledWith('/api/audit', {
+      params: expect.objectContaining({
+        start_timestamp: todayStart,
+        end_timestamp: todayEnd,
+      }),
+    })
   )
   expect(reset).toBeDisabled()
 })
