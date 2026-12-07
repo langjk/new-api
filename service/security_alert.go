@@ -190,7 +190,7 @@ func (e *securityAlertEngine) handle(entry model.AuditLog) {
 	if !envForced && !cfg.Enabled {
 		return
 	}
-	if !e.allowAlertDelivery(rule, entry.UserId, entry.Ip) {
+	if !e.allowAlertDelivery(rule, severity, action, params, entry.UserId, entry.Ip) {
 		return
 	}
 
@@ -363,7 +363,7 @@ func (e *securityAlertEngine) checkAndRecordAdminLogin(userID int, ip, userAgent
 	return !existed || now.Sub(seenAt) > retention
 }
 
-func (e *securityAlertEngine) allowAlertDelivery(rule string, userID int, ip string) bool {
+func (e *securityAlertEngine) allowAlertDelivery(rule, severity, action string, params map[string]any, userID int, ip string) bool {
 	// Never suppress automatic security responses, alert config tampering, or
 	// rules that already enforce their own deduplication window.
 	switch rule {
@@ -372,10 +372,16 @@ func (e *securityAlertEngine) allowAlertDelivery(rule string, userID int, ip str
 		return true
 	}
 
-	key := fmt.Sprintf("%s|%d", rule, userID)
-	if userID <= 0 {
-		key = fmt.Sprintf("%s|ip:%s", rule, ip)
+	subAction := model.AuditParamString(params["action"])
+	targetID := ""
+	if v, ok := params["id"]; ok && v != nil {
+		targetID = fmt.Sprint(v)
 	}
+	actor := fmt.Sprintf("%d", userID)
+	if userID <= 0 {
+		actor = "ip:" + ip
+	}
+	key := fmt.Sprintf("%s|%s|%s|%s|%s|%s", rule, severity, action, subAction, targetID, actor)
 	now := e.nowFunc()
 
 	e.mu.Lock()

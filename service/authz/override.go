@@ -2,6 +2,7 @@ package authz
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 
 	"github.com/QuantumNous/new-api/common"
@@ -152,6 +153,12 @@ func userOverridePolicies(e *casbin.SyncedEnforcer, parentID int, resource strin
 			continue
 		}
 		permission := Permission{Resource: resource, Action: action.Action}
+		if parentID > 0 && desired {
+			if slices.Contains(subAccountForbiddenPermissions, permission) ||
+				!subjectCanWithEnforcer(e, parentID, resolveSubjectRoles(parentID, common.RoleAdminUser), permission) {
+				continue
+			}
+		}
 		if desired == subjectBaselineAllows(e, parentID, permission) {
 			continue
 		}

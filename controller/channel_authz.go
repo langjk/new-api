@@ -130,17 +130,43 @@ func guardChannelRoute(c *gin.Context, includeSubAccounts bool) {
 	c.Next()
 }
 
-// redactSubAccountChannel hides the fields that may embed upstream
-// credentials (proxy URLs in setting, auth headers, override bodies) when a
-// top-level supplier reads a channel created by one of its sub-accounts.
-// Root and the channel's creator keep the full keyless view.
+// channelTransferredFromSubAccount reports whether a channel was originally
+// created by a sub-account and later transferred to its parent supplier.
+func channelTransferredFromSubAccount(channel *model.Channel) bool {
+	if channel == nil || channel.OtherInfo == "" {
+		return false
+	}
+	transferred, _ := channel.GetOtherInfo()["transferred_from_sub_account"].(bool)
+	return transferred
+}
+
+// redactSubAccountChannel hides fields that may embed upstream credentials
+// (proxy URLs in setting, auth headers, override bodies, and plugin/custom
+// route configs in settings) when a non-root caller reads a channel created by
+// one of its sub-accounts, including after sub-account deletion transfers
+// creator_id to the parent supplier.
 func redactSubAccountChannel(c *gin.Context, channel *model.Channel) {
-	if channel == nil || c.GetInt("role") >= common.RoleRootUser || channel.CreatorId == c.GetInt("id") {
+	if channel == nil || c.GetInt("role") >= common.RoleRootUser {
+		return
+	}
+	if channel.CreatorId == c.GetInt("id") && !channelTransferredFromSubAccount(channel) {
 		return
 	}
 	channel.Setting = nil
 	channel.ParamOverride = nil
 	channel.HeaderOverride = nil
+	if strings.TrimSpace(channel.OtherSettings) != "" {
+		var parsed dto.ChannelOtherSettings
+		if err := common.UnmarshalJsonStr(channel.OtherSettings, &parsed); err != nil {
+			channel.OtherSettings = ""
+			return
+		}
+		if parsed.AdvancedCustom != nil || len(parsed.PluginConfig) > 0 {
+			parsed.AdvancedCustom = nil
+			parsed.PluginConfig = nil
+			channel.SetOtherSettings(parsed)
+		}
+	}
 }
 
 func channelHasSensitiveChanges(channel *PatchChannel, origin *model.Channel, requestData map[string]any) bool {

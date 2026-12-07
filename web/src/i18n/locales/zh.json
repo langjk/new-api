@@ -7606,6 +7606,7 @@
     "This source lists no plugins of this kind.": "该源未列出此类插件。",
     "This source lists no plugins.": "该源中没有插件。",
     "This sub-account inherits channel creation permissions from its parent supplier and cannot exceed its parent permissions.": "该子账号会自动继承父级供应商的渠道创建权限，且实际权限不会超过父级供应商。",
+    "This sub-account was disabled by a system administrator and can only be re-enabled by root": "该子账号已被系统管理员或安全策略禁用，仅超级管理员可重新启用",
     "This target already has a different downstream channel": "此落点已绑定其他下游渠道",
     "This Telegram account is already bound.": "此 Telegram 账户已被绑定。",
     "This Telegram account is not linked. Sign in using another method and link it first.": "此 Telegram 账号尚未绑定，请先通过其他方式登录并绑定。",

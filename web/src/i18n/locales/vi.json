@@ -7606,6 +7606,7 @@
     "This source lists no plugins of this kind.": "Nguồn này không liệt kê plugin loại này.",
     "This source lists no plugins.": "Nguồn này không có plugin nào.",
     "This sub-account inherits channel creation permissions from its parent supplier and cannot exceed its parent permissions.": "Tài khoản phụ này kế thừa quyền tạo kênh từ nhà cung cấp cha và không thể vượt quá quyền của tài khoản cha.",
+    "This sub-account was disabled by a system administrator and can only be re-enabled by root": "Tài khoản con này đã bị quản trị viên hệ thống vô hiệu hóa và chỉ root mới có thể bật lại",
     "This target already has a different downstream channel": "Đích này đã có kênh hạ nguồn khác",
     "This Telegram account is already bound.": "Tài khoản Telegram này đã được liên kết.",
     "This Telegram account is not linked. Sign in using another method and link it first.": "Tài khoản Telegram này chưa được liên kết. Hãy đăng nhập bằng cách khác rồi liên kết tài khoản.",

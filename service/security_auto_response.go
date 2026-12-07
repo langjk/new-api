@@ -113,7 +113,12 @@ func enforceSecurityAutoResponse(entry model.AuditLog) {
 	}
 	// Same effect as an administrator disabling the user: Update bumps the
 	// auth version and revokes browser sessions; API token caches are dropped.
+	// AdminDisabled prevents a parent supplier from re-enabling an
+	// auto-disabled sub-account without root review.
 	user.Status = common.UserStatusDisabled
+	settings := user.GetSetting()
+	settings.AdminDisabled = true
+	user.SetSetting(settings)
 	if err := user.Update(false); err != nil {
 		common.SysError(common.LogText("security auto-response: failed to disable user %d: %v", user.Id, err))
 		return
@@ -121,6 +126,7 @@ func enforceSecurityAutoResponse(entry model.AuditLog) {
 	if err := model.InvalidateUserTokensCache(user.Id); err != nil {
 		common.SysError(common.LogText("failed to invalidate tokens cache for user %d: %s", user.Id, err.Error()))
 	}
+	model.RevokeSubAccountSessions(user.Id, "parent_auto_disabled")
 	model.RecordOperationAuditLog(user.Id, user.Role,
 		fmt.Sprintf("Account disabled automatically after %d high-risk operations within %d minutes", count, windowMinutes),
 		entry.Ip, model.AuditActionAutoDisable, map[string]any{

@@ -7606,6 +7606,7 @@
     "This source lists no plugins of this kind.": "This source lists no plugins of this kind.",
     "This source lists no plugins.": "This source lists no plugins.",
     "This sub-account inherits channel creation permissions from its parent supplier and cannot exceed its parent permissions.": "This sub-account inherits channel creation permissions from its parent supplier and cannot exceed its parent permissions.",
+    "This sub-account was disabled by a system administrator and can only be re-enabled by root": "This sub-account was disabled by a system administrator and can only be re-enabled by root",
     "This target already has a different downstream channel": "This target already has a different downstream channel",
     "This Telegram account is already bound.": "This Telegram account is already bound.",
     "This Telegram account is not linked. Sign in using another method and link it first.": "This Telegram account is not linked. Sign in using another method and link it first.",

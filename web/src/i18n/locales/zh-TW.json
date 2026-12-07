@@ -7606,6 +7606,7 @@
     "This source lists no plugins of this kind.": "該來源未列出此類外掛。",
     "This source lists no plugins.": "該來源中沒有外掛。",
     "This sub-account inherits channel creation permissions from its parent supplier and cannot exceed its parent permissions.": "此子帳號會自動繼承父級供應商的渠道建立權限，且實際權限不會超過父級供應商。",
+    "This sub-account was disabled by a system administrator and can only be re-enabled by root": "該子帳號已被系統管理員或安全策略停用，僅超級管理員可重新啟用",
     "This target already has a different downstream channel": "此目標已綁定其他下游渠道",
     "This Telegram account is already bound.": "此 Telegram 帳號已綁定。",
     "This Telegram account is not linked. Sign in using another method and link it first.": "此 Telegram 帳號尚未綁定，請先透過其他方式登入並綁定。",

@@ -107,6 +107,22 @@ func Login(c *gin.Context) {
 		return
 	}
 
+	active, parentErr := model.SubAccountActiveForRole(user.Id, user.Role)
+	if parentErr != nil {
+		common.SysLog(common.LogText("Login parent status check error for user %s: %v", username, parentErr))
+		common.ApiErrorT(c, "Database error, please contact the administrator")
+		return
+	}
+	if !active {
+		recordSecurityFailureAudit(c, user.Id, user.Role, user.Username, model.AuditCategoryLogin, "login.failed", http.StatusOK, map[string]any{
+			"method":             "password",
+			"attempted_username": truncateAuditIdentifier(username, 64),
+			"failure_reason":     "parent_disabled",
+		})
+		common.ApiErrorT(c, "Username or password is incorrect, or user has been banned")
+		return
+	}
+
 	setupLogin(&user, nil, c)
 }
 
@@ -251,6 +267,10 @@ func rejectBlockedSubAccountLogin(c *gin.Context, user *model.User) bool {
 		return true
 	}
 	if !active {
+		recordSecurityFailureAudit(c, user.Id, user.Role, user.Username, model.AuditCategoryLogin, "login.failed", http.StatusOK, map[string]any{
+			"method":         loginMethodFromContext(c),
+			"failure_reason": "parent_disabled",
+		})
 		common.ApiErrorT(c, "User has been banned")
 		return true
 	}
@@ -1238,8 +1258,14 @@ func ManageUser(c *gin.Context) {
 			common.ApiErrorT(c, "Cannot disable super administrator user")
 			return
 		}
+		settings := user.GetSetting()
+		settings.AdminDisabled = true
+		user.SetSetting(settings)
 	case "enable":
 		user.Status = common.UserStatusEnabled
+		settings := user.GetSetting()
+		settings.AdminDisabled = false
+		user.SetSetting(settings)
 	case "delete":
 		if user.Role == common.RoleRootUser {
 			common.ApiErrorT(c, "Cannot delete super administrator account")
@@ -1323,10 +1349,14 @@ func ManageUser(c *gin.Context) {
 			common.ApiError(c, err)
 			return
 		}
+		model.RevokeSubAccountSessions(user.Id, "parent_demoted")
 	} else {
 		if err := user.Update(false); err != nil {
 			common.ApiError(c, err)
 			return
+		}
+		if req.Action == "disable" {
+			model.RevokeSubAccountSessions(user.Id, "parent_disabled")
 		}
 	}
 	// Update/UpdateWithTx has already published the new user hash and revoked

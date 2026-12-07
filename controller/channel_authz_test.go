@@ -302,7 +302,8 @@ func TestChannelKeyRootOnlyAndOwnerReadIsolation(t *testing.T) {
 	require.NoError(t, db.Create(sub).Error)
 	setting := `{"proxy":"http://proxy-user:proxy-secret@proxy.example:8080"}`
 	header := `{"Authorization":"Bearer header-secret"}`
-	subChannel := &model.Channel{Name: "sub-channel", Key: "sub-key", CreatorId: sub.Id, Setting: &setting, HeaderOverride: &header}
+	otherSettings := `{"plugin_config":{"api_token":"plugin-secret"},"advanced_custom":{"advanced_routes":[{"incoming_path":"/v1/chat/completions","auth":{"type":"header","name":"X-Secret","value":"route-secret"}}]}}`
+	subChannel := &model.Channel{Name: "sub-channel", Key: "sub-key", CreatorId: sub.Id, Setting: &setting, HeaderOverride: &header, OtherSettings: otherSettings}
 	require.NoError(t, db.Create(subChannel).Error)
 	for _, reader := range []int{2, sub.Id} {
 		for _, route := range []struct {
@@ -330,6 +331,8 @@ func TestChannelKeyRootOnlyAndOwnerReadIsolation(t *testing.T) {
 			} else {
 				assert.NotContains(t, body, "proxy-secret", route.path)
 				assert.NotContains(t, body, "header-secret", route.path)
+				assert.NotContains(t, body, "plugin-secret", route.path)
+				assert.NotContains(t, body, "route-secret", route.path)
 			}
 		}
 	}
@@ -338,6 +341,43 @@ func TestChannelKeyRootOnlyAndOwnerReadIsolation(t *testing.T) {
 	var saved model.Channel
 	require.NoError(t, db.First(&saved, subChannel.Id).Error)
 	assert.Equal(t, "sub-channel", saved.Name)
+
+	// Deleting the sub-account transfers creator_id to parent 2 so it can edit
+	// non-sensitive metadata, while keeping stored proxy/override/settings
+	// credentials redacted on both read and update responses.
+	require.NoError(t, db.AutoMigrate(&model.UserAccessToken{}, &model.UserSession{}))
+	_, err := sub.DeleteSubAccount()
+	require.NoError(t, err)
+	require.NoError(t, db.First(&saved, subChannel.Id).Error)
+	assert.Equal(t, 2, saved.CreatorId)
+
+	getAfterDelete := httptest.NewRecorder()
+	getCtx, _ := gin.CreateTestContext(getAfterDelete)
+	getCtx.Set("id", 2)
+	getCtx.Set("role", common.RoleAdminUser)
+	getCtx.Params = gin.Params{{Key: "id", Value: fmt.Sprint(subChannel.Id)}}
+	getCtx.Request = httptest.NewRequest(http.MethodGet, fmt.Sprintf("/api/channel/%d", subChannel.Id), nil)
+	GetChannel(getCtx)
+	readBody := getAfterDelete.Body.String()
+	require.Contains(t, readBody, `"success":true`)
+	assert.NotContains(t, readBody, "proxy-secret")
+	assert.NotContains(t, readBody, "header-secret")
+	assert.NotContains(t, readBody, "plugin-secret")
+	assert.NotContains(t, readBody, "route-secret")
+
+	// Parent can rename the transferred channel even if the UI resubmits null
+	// for redacted fields, without wiping or revealing the stored proxy.
+	editAfterDelete := putUpdateChannel(t, 2, common.RoleAdminUser, fmt.Sprintf(`{"id":%d,"name":"parent-renamed","setting":null,"header_override":null}`, subChannel.Id))
+	updateBody := editAfterDelete.Body.String()
+	require.Contains(t, updateBody, `"success":true`, updateBody)
+	assert.NotContains(t, updateBody, "proxy-secret")
+	assert.NotContains(t, updateBody, "header-secret")
+	assert.NotContains(t, updateBody, "plugin-secret")
+	assert.NotContains(t, updateBody, "route-secret")
+	require.NoError(t, db.First(&saved, subChannel.Id).Error)
+	assert.Equal(t, "parent-renamed", saved.Name)
+	require.NotNil(t, saved.Setting)
+	assert.Contains(t, *saved.Setting, "proxy-secret")
 }
 
 func TestChannelDispatchNamesVisibleOnlyToRoot(t *testing.T) {

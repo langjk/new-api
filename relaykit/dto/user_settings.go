@@ -18,6 +18,7 @@ type UserSetting struct {
 	SidebarModules                   string  `json:"sidebar_modules,omitempty"`                      // SidebarModules 左侧边栏模块配置
 	BillingPreference                string  `json:"billing_preference,omitempty"`                   // BillingPreference 扣费策略（订阅/钱包）
 	Language                         string  `json:"language,omitempty"`                             // Language 用户语言偏好 (zh, en)
+	AdminDisabled                    bool    `json:"admin_disabled,omitempty"`                       // AdminDisabled 由 Root 或安全自动响应封禁，供应商无权自行解封子账号
 }
 
 func (s UserSetting) AcceptsUnsetRatioModel() bool {

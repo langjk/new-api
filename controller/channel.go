@@ -1586,6 +1586,22 @@ func UpdateChannel(c *gin.Context) {
 		settingProvided = settingProvided || strings.EqualFold(field, "setting")
 		otherSettingsProvided = otherSettingsProvided || strings.EqualFold(field, "settings")
 	}
+	// A channel transferred from a deleted sub-account keeps its stored proxy
+	// and override fields redacted from the parent. If the parent resubmits
+	// null for those redacted fields when editing metadata, preserve the stored
+	// values without exposing them or tripping immutable-field checks.
+	if c.GetInt("role") < common.RoleRootUser && channelTransferredFromSubAccount(originChannel) {
+		if settingProvided && channel.Setting == nil {
+			settingProvided = false
+			channel.Setting = originChannel.Setting
+		}
+		if channel.HeaderOverride == nil && hasRequestFieldCaseInsensitive(requestData, "header_override") {
+			channel.HeaderOverride = originChannel.HeaderOverride
+		}
+		if channel.ParamOverride == nil && hasRequestFieldCaseInsensitive(requestData, "param_override") {
+			channel.ParamOverride = originChannel.ParamOverride
+		}
+	}
 	if originChannel.Type == constant.ChannelTypeTaskPlugin {
 		// Plugin validation normalizes omitted config to {}. Keep the stored
 		// config instead so an ordinary edit cannot switch an explicit URL
@@ -1849,6 +1865,7 @@ func UpdateChannel(c *gin.Context) {
 	channel.Key = ""
 	clearChannelInfo(&channel.Channel)
 	redactChannelDispatchInfo(c, &channel.Channel)
+	redactSubAccountChannel(c, &channel.Channel)
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"message": "",

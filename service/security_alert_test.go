@@ -314,6 +314,82 @@ func TestSecurityAlertNoiseReduction(t *testing.T) {
 	require.Len(t, *dbPayloads, 5)
 	assert.Equal(t, "security_alert_config_change", (*dbPayloads)[3].Event.Rule)
 	assert.Equal(t, "security_alert_config_change", (*dbPayloads)[4].Event.Rule)
+
+	// 5. A high-severity sub-account action (create/disable) must never
+	// suppress a critical reset_password or delete alert under the shared
+	// supplier_sub_account_change rule, and actions on distinct targets must
+	// each alert.
+	engine.handle(model.AuditLog{
+		EventId:   "evt-sub-create",
+		UserId:    10,
+		Username:  "supplier-a",
+		ActorRole: common.RoleAdminUser,
+		Category:  model.AuditCategoryOperation,
+		Action:    "sub_account.create",
+		Success:   true,
+		CreatedAt: now.Unix(),
+		Other: model.AuditOther{
+			Op: &model.AuditOperation{
+				Action: "sub_account.create",
+				Params: model.AuditFields{"id": 101, "username": "sub-1"},
+			},
+		},
+	})
+	require.Len(t, *dbPayloads, 6)
+
+	engine.handle(model.AuditLog{
+		EventId:   "evt-sub-reset",
+		UserId:    10,
+		Username:  "supplier-a",
+		ActorRole: common.RoleAdminUser,
+		Category:  model.AuditCategoryOperation,
+		Action:    "sub_account.manage",
+		Success:   true,
+		CreatedAt: now.Unix(),
+		Other: model.AuditOther{
+			Op: &model.AuditOperation{
+				Action: "sub_account.manage",
+				Params: model.AuditFields{"action": "reset_password", "id": 101, "username": "sub-1"},
+			},
+		},
+	})
+	require.Len(t, *dbPayloads, 7, "critical reset_password must not be suppressed by sub_account.create cooldown")
+
+	engine.handle(model.AuditLog{
+		EventId:   "evt-sub-delete-101",
+		UserId:    10,
+		Username:  "supplier-a",
+		ActorRole: common.RoleAdminUser,
+		Category:  model.AuditCategoryOperation,
+		Action:    "sub_account.manage",
+		Success:   true,
+		CreatedAt: now.Unix(),
+		Other: model.AuditOther{
+			Op: &model.AuditOperation{
+				Action: "sub_account.manage",
+				Params: model.AuditFields{"action": "delete", "id": 101, "username": "sub-1"},
+			},
+		},
+	})
+	require.Len(t, *dbPayloads, 8)
+
+	engine.handle(model.AuditLog{
+		EventId:   "evt-sub-delete-102",
+		UserId:    10,
+		Username:  "supplier-a",
+		ActorRole: common.RoleAdminUser,
+		Category:  model.AuditCategoryOperation,
+		Action:    "sub_account.manage",
+		Success:   true,
+		CreatedAt: now.Unix(),
+		Other: model.AuditOther{
+			Op: &model.AuditOperation{
+				Action: "sub_account.manage",
+				Params: model.AuditFields{"action": "delete", "id": 102, "username": "sub-2"},
+			},
+		},
+	})
+	require.Len(t, *dbPayloads, 9, "critical delete on a second sub-account must alert")
 }
 
 func TestSecurityAlertFailureBurstSlidingWindowAndCooldown(t *testing.T) {

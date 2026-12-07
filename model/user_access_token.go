@@ -273,13 +273,20 @@ func checkAccessTokenIdentity(tx *gorm.DB, tokenID int, identity AuthSessionIden
 		query = lockForUpdate(tx)
 	}
 	var user User
-	if err := query.Select("id", "status", "auth_version").First(&user, identity.UserID).Error; err != nil {
+	if err := query.Select("id", "role", "status", "auth_version").First(&user, identity.UserID).Error; err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return ErrUserSessionInactive
 		}
 		return err
 	}
 	if user.Status != common.UserStatusEnabled || user.AuthVersion != identity.UserAuthVersion {
+		return ErrUserSessionInactive
+	}
+	active, err := SubAccountActiveForRole(user.Id, user.Role)
+	if err != nil {
+		return err
+	}
+	if !active {
 		return ErrUserSessionInactive
 	}
 	query = tx

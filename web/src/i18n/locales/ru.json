@@ -7606,6 +7606,7 @@
     "This source lists no plugins of this kind.": "В этом источнике нет плагинов этого вида.",
     "This source lists no plugins.": "В этом источнике нет плагинов.",
     "This sub-account inherits channel creation permissions from its parent supplier and cannot exceed its parent permissions.": "Этот субаккаунт наследует права создания каналов от родительского поставщика и не может превышать его права.",
+    "This sub-account was disabled by a system administrator and can only be re-enabled by root": "Этот субаккаунт отключён системным администратором и может быть повторно включён только root",
     "This target already has a different downstream channel": "К этой цели уже привязан другой нижестоящий канал",
     "This Telegram account is already bound.": "Эта учётная запись Telegram уже привязана.",
     "This Telegram account is not linked. Sign in using another method and link it first.": "Этот аккаунт Telegram не привязан. Войдите другим способом и привяжите его.",

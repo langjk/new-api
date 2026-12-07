@@ -294,13 +294,29 @@ func TestSubAccountPermissionsAreCappedByParent(t *testing.T) {
 	require.NoError(t, db.Create(&model.User{Id: 10, Username: "parent", Role: common.RoleAdminUser, AffCode: "P10"}).Error)
 	require.NoError(t, db.Create(&model.User{Id: 11, Username: "sub", Role: common.RoleAdminUser, ParentId: 10, AffCode: "S11"}).Error)
 
-	// Granting the sub-account more than its parent has no effect, and taking
-	// a permission from the parent takes it from the sub-account too.
-	require.NoError(t, SetUserPermissions(11, PermissionsMap{ResourceSubAccount: {ActionManage: true}}))
+	// Forbidden sub-account permissions (sub_account:manage, audit:read,
+	// channel:secret_view) can never be granted to a sub-account, nor can
+	// dormant ALLOW overrides be written when the parent lacks a permission.
+	require.NoError(t, SetUserPermissions(11, PermissionsMap{
+		ResourceSubAccount: {ActionManage: true},
+		ResourceAudit:      {ActionRead: true},
+		ResourceChannel:    {ActionSecretView: true, ActionSensitiveWrite: true},
+	}))
+	assert.Empty(t, ExplicitUserOverrides(11))
 	assert.False(t, Can(11, common.RoleAdminUser, SubAccountManage))
-	require.NoError(t, SetUserPermissions(10, PermissionsMap{ResourceSubAccount: {ActionManage: true}}))
+	assert.False(t, Can(11, common.RoleAdminUser, AuditRead))
+	assert.False(t, Can(11, common.RoleAdminUser, ChannelSecretView))
+	assert.False(t, Can(11, common.RoleAdminUser, ChannelSensitiveWrite))
+
+	require.NoError(t, SetUserPermissions(10, PermissionsMap{
+		ResourceSubAccount: {ActionManage: true},
+		ResourceAudit:      {ActionRead: true},
+		ResourceChannel:    {ActionRead: true, ActionOperate: true, ActionWrite: true, ActionSecretView: true},
+	}))
 	assert.True(t, Can(10, common.RoleAdminUser, SubAccountManage))
-	assert.True(t, Can(11, common.RoleAdminUser, SubAccountManage))
+	assert.False(t, Can(11, common.RoleAdminUser, SubAccountManage))
+	assert.False(t, Can(11, common.RoleAdminUser, AuditRead))
+	assert.False(t, Can(11, common.RoleAdminUser, ChannelSecretView))
 
 	assert.True(t, Can(11, common.RoleAdminUser, ChannelWrite))
 	require.NoError(t, SetUserPermissions(10, PermissionsMap{ResourceChannel: {ActionRead: true, ActionOperate: true, ActionWrite: false}}))

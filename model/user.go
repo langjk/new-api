@@ -748,7 +748,7 @@ func (user *User) finishInsert(inviterId int) {
 		}
 	}
 
-	if common.QuotaForNewUser > 0 {
+	if user.ParentId == 0 && common.QuotaForNewUser > 0 {
 		RecordLog(user.Id, LogTypeSystem, common.NewMessage("New user sign-up bonus {{quota}}", map[string]any{"quota": logger.FormatQuota(common.QuotaForNewUser)}))
 	}
 	if inviterId != 0 && operation_setting.IsPaymentComplianceConfirmed() {
@@ -776,7 +776,11 @@ func (user *User) InsertWithTx(tx *gorm.DB, inviterId int) error {
 		if err := user.prepareForInsert(tx); err != nil {
 			return err
 		}
-		user.Quota = common.QuotaForNewUser
+		if user.ParentId > 0 {
+			user.Quota = 0
+		} else {
+			user.Quota = common.QuotaForNewUser
+		}
 		user.AffCode = common.GetRandomString(4)
 
 		// 初始化用户设置
@@ -805,7 +809,7 @@ func (user *User) FinalizeOAuthUserCreation(inviterId int) {
 		}
 	}
 
-	if common.QuotaForNewUser > 0 {
+	if user.ParentId == 0 && common.QuotaForNewUser > 0 {
 		RecordLog(user.Id, LogTypeSystem, common.NewMessage("New user sign-up bonus {{quota}}", map[string]any{"quota": logger.FormatQuota(common.QuotaForNewUser)}))
 	}
 	if inviterId != 0 && operation_setting.IsPaymentComplianceConfirmed() {
@@ -1034,6 +1038,7 @@ func (user *User) delete(identity *AuthSessionIdentity, withinTx func(tx *gorm.D
 	if _, err := RevokeAllUserSessions(user.Id, "user_deleted"); err != nil {
 		return revokedAccessTokens, err
 	}
+	RevokeSubAccountSessions(user.Id, "parent_deleted")
 	return revokedAccessTokens, invalidateUserCache(user.Id)
 }
 
@@ -1045,6 +1050,10 @@ func (user *User) HardDelete() (int64, error) {
 	var deletedAuthVersion int64
 	var revokedAccessTokens int64
 	err := DB.Transaction(func(tx *gorm.DB) error {
+		var stored User
+		if err := tx.Unscoped().Select("id", "parent_id").First(&stored, user.Id).Error; err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+			return err
+		}
 		var err error
 		deletedAuthVersion, err = IncrementUserAuthVersionWithTx(tx, user.Id)
 		if err != nil {
@@ -1053,6 +1062,11 @@ func (user *User) HardDelete() (int64, error) {
 		revokedAccessTokens, err = DeleteUserAccessTokensWithTx(tx, user.Id)
 		if err != nil {
 			return err
+		}
+		if stored.ParentId > 0 {
+			if err := transferSubAccountChannelsWithTx(tx, stored.Id, stored.ParentId); err != nil {
+				return err
+			}
 		}
 		if common.RedisEnabled {
 			if err := tx.Unscoped().Select("id", commonKeyCol).Where("user_id = ?", user.Id).Find(&tokens).Error; err != nil {
@@ -1067,6 +1081,7 @@ func (user *User) HardDelete() (int64, error) {
 	if err != nil {
 		return 0, err
 	}
+	RevokeSubAccountSessions(user.Id, "parent_deleted")
 	if err := publishCommittedUserAuthVersion(user.Id, deletedAuthVersion); err != nil {
 		common.SysError(common.LogText("failed to publish auth tombstone after hard deleting user %d: %v", user.Id, err))
 	}

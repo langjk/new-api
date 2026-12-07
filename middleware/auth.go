@@ -162,7 +162,12 @@ func TryUserAuth() func(c *gin.Context) {
 		var lookup *accessTokenLookup
 		if credentialKind == dashboardCredentialPAT {
 			lookup = requestAccessTokenLookup(c)
-			if user.Status != common.UserStatusEnabled || !enforceAccessTokenRoute(c, lookup, false) {
+			parentActive, parentErr := model.SubAccountActiveForRole(user.Id, user.Role)
+			if parentErr != nil {
+				writeDashboardAuthError(c, parentErr)
+				return
+			}
+			if user.Status != common.UserStatusEnabled || !parentActive || !enforceAccessTokenRoute(c, lookup, false) {
 				credentialKind = dashboardCredentialUnmatched
 			}
 		}
@@ -601,6 +606,18 @@ func TokenAuthReadOnly() func(c *gin.Context) {
 			c.Abort()
 			return
 		}
+		parentActive, err := model.SubAccountActiveForRole(userCache.Id, userCache.Role)
+		if err != nil {
+			common.SysLog(common.LogText("TokenAuthReadOnly SubAccountActiveForRole error for user %d: %v", token.UserId, err))
+			common.ApiErrorStatus(c, http.StatusInternalServerError, errors.New(common.TranslateMessage(c, i18n.MsgDatabaseError)))
+			c.Abort()
+			return
+		}
+		if !parentActive {
+			common.ApiErrorStatus(c, http.StatusForbidden, errors.New(common.TranslateMessage(c, i18n.MsgAuthUserBanned)))
+			c.Abort()
+			return
+		}
 
 		c.Set("id", token.UserId)
 		c.Set("token_id", token.Id)
@@ -702,6 +719,17 @@ func TokenAuth() func(c *gin.Context) {
 		}
 		userEnabled := userCache.Status == common.UserStatusEnabled
 		if !userEnabled {
+			abortWithOpenAiMessage(c, http.StatusForbidden, common.TranslateMessage(c, i18n.MsgAuthUserBanned))
+			return
+		}
+		parentActive, err := model.SubAccountActiveForRole(userCache.Id, userCache.Role)
+		if err != nil {
+			common.SysLog(common.LogText("TokenAuth SubAccountActiveForRole error for user %d: %v", token.UserId, err))
+			abortWithOpenAiMessage(c, http.StatusInternalServerError,
+				common.TranslateMessage(c, i18n.MsgDatabaseError))
+			return
+		}
+		if !parentActive {
 			abortWithOpenAiMessage(c, http.StatusForbidden, common.TranslateMessage(c, i18n.MsgAuthUserBanned))
 			return
 		}

@@ -129,6 +129,13 @@ func RequireLoginVerification(token, method string) (*LoginVerification, error) 
 	if state.Status != common.UserStatusEnabled || state.AuthVersion != payload.AuthVersion {
 		return nil, model.ErrUserSessionInactive
 	}
+	active, err := model.SubAccountActiveForRole(state.UserID, state.Role)
+	if err != nil {
+		return nil, err
+	}
+	if !active {
+		return nil, model.ErrUserSessionInactive
+	}
 	if err := requireLoginVerificationMethod(state, method); err != nil {
 		return nil, err
 	}
@@ -206,6 +213,13 @@ func CompleteLoginVerification(token string, verification *LoginVerification, me
 			var payload loginFlowPayload
 			if flow.Id != verification.Flow.Id || common.UnmarshalJsonStr(flow.Payload, &payload) != nil || payload != verification.payload {
 				return model.ErrAuthFlowInvalid
+			}
+			active, err := model.SubAccountActiveForRole(state.UserID, state.Role)
+			if err != nil {
+				return err
+			}
+			if !active {
+				return model.ErrUserSessionInactive
 			}
 			if err := requireLoginVerificationMethod(state, method); err != nil {
 				return err
@@ -317,6 +331,13 @@ func CompleteForcePasswordChange(token, newPassword, ip, userAgent string) (*Log
 	if current.Status != common.UserStatusEnabled || current.AuthVersion != payload.AuthVersion {
 		return nil, model.ErrUserSessionInactive
 	}
+	active, err := model.SubAccountActiveForRole(current.Id, current.Role)
+	if err != nil {
+		return nil, err
+	}
+	if !active {
+		return nil, model.ErrUserSessionInactive
+	}
 	if !current.MustChangePassword {
 		return nil, model.ErrAccountPasswordState
 	}
@@ -346,6 +367,13 @@ func CompleteForcePasswordChange(token, newPassword, ip, userAgent string) (*Log
 			var lockedPayload forcePasswordChangePayload
 			if lockedFlow.Id != flow.Id || common.UnmarshalJsonStr(lockedFlow.Payload, &lockedPayload) != nil || lockedPayload != payload {
 				return model.ErrAuthFlowInvalid
+			}
+			active, err := model.SubAccountActiveForRole(lockedUser.Id, lockedUser.Role)
+			if err != nil {
+				return err
+			}
+			if !active {
+				return model.ErrUserSessionInactive
 			}
 			if lockedPayload.PendingGitHubID == "" {
 				return nil

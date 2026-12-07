@@ -105,6 +105,12 @@ var accessTokenRouteRules = map[string]accessTokenRouteRule{
 	"GET /api/user/oauth/bindings":                 accessTokenScopeRule("account_security:read"),
 	"DELETE /api/user/oauth/bindings/:provider_id": accessTokenScopeRule("account_security:write"),
 
+	// router/api-router.go: /api/supplier/sub-accounts
+	"GET /api/supplier/sub-accounts/":            accessTokenSessionRule,
+	"POST /api/supplier/sub-accounts/":           accessTokenSessionRule,
+	"PUT /api/supplier/sub-accounts/:id":         accessTokenSessionRule,
+	"POST /api/supplier/sub-accounts/:id/manage": accessTokenSessionRule,
+
 	// router/api-router.go: /api/user (admin)
 	"GET /api/user/":                                   accessTokenScopeRule("user:read"),
 	"GET /api/user/topup":                              accessTokenScopeRule("billing:read"),

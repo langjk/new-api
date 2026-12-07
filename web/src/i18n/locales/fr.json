@@ -7606,6 +7606,7 @@
     "This source lists no plugins of this kind.": "Cette source ne liste aucun plugin de ce type.",
     "This source lists no plugins.": "Cette source ne propose aucun plugin.",
     "This sub-account inherits channel creation permissions from its parent supplier and cannot exceed its parent permissions.": "Ce sous-compte hérite des permissions de création de canaux de son fournisseur parent et ne peut pas dépasser celles-ci.",
+    "This sub-account was disabled by a system administrator and can only be re-enabled by root": "Ce sous-compte a été désactivé par un administrateur système et ne peut être réactivé que par root",
     "This target already has a different downstream channel": "Cette destination possède déjà un autre canal aval",
     "This Telegram account is already bound.": "Ce compte Telegram est déjà lié.",
     "This Telegram account is not linked. Sign in using another method and link it first.": "Ce compte Telegram n’est pas lié. Connectez-vous autrement pour le lier.",

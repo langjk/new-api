@@ -226,3 +226,195 @@ func TestSupplierSubAccountLifecycle(t *testing.T) {
 	require.NoError(t, db.Model(&model.AuditLog{}).Where("action = ? AND severity = ?", "sub_account.manage", model.AuditSeverityCritical).Count(&critical).Error)
 	assert.EqualValues(t, 2, critical)
 }
+
+func TestSupplierSubAccountSecurityHardening(t *testing.T) {
+	db := setupManageUserTestDB(t)
+	require.NoError(t, db.AutoMigrate(&model.Channel{}, &model.TwoFABackupCode{}, &model.Token{}))
+	previousPolicy := system_setting.GetChannelCreatePolicySetting()
+	previousQuotaForNewUser := common.QuotaForNewUser
+	previousPasswordLogin := common.PasswordLoginEnabled
+	previousPasswordEncrypt := common.PasswordLoginEncryptionEnabled
+	t.Cleanup(func() {
+		system_setting.SetChannelCreatePolicySetting(previousPolicy)
+		common.QuotaForNewUser = previousQuotaForNewUser
+		common.PasswordLoginEnabled = previousPasswordLogin
+		common.PasswordLoginEncryptionEnabled = previousPasswordEncrypt
+	})
+	policy := previousPolicy
+	policy.MaxSubAccounts = 5
+	system_setting.SetChannelCreatePolicySetting(policy)
+	common.QuotaForNewUser = 500000
+	common.PasswordLoginEnabled = true
+	common.PasswordLoginEncryptionEnabled = false
+
+	parent := model.User{Username: "hard-parent", Password: "hash", Role: common.RoleAdminUser, Status: common.UserStatusEnabled, AuthVersion: 1, AffCode: "hparent"}
+	require.NoError(t, db.Create(&parent).Error)
+	require.NoError(t, model.PublishUserAuthCache(parent.Id))
+	parentBundle, err := service.CreateLoginSession(parent.Id, "password", "127.0.0.1", "hardening-test")
+	require.NoError(t, err)
+	parentIdentity, err := service.ParseAccessToken(parentBundle.AccessToken)
+	require.NoError(t, err)
+
+	proofFor := func(scope string, context string) string {
+		binding, err := service.BindVerificationOperation(service.VerificationOperation{Scope: scope, Context: []byte(context)})
+		require.NoError(t, err)
+		proof, _, err := service.IssueSecurityProof(parentIdentity, service.VerificationMethodPassword, binding)
+		require.NoError(t, err)
+		return proof
+	}
+	callParent := func(handler gin.HandlerFunc, subID int, body string, proof string, useAccessToken bool) (int, subAccountResponse) {
+		recorder := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(recorder)
+		c.Request = httptest.NewRequest(http.MethodPost, "/api/supplier/sub-accounts", strings.NewReader(body))
+		c.Request.Header.Set("Content-Type", "application/json")
+		if proof != "" {
+			c.Request.Header.Set("X-Security-Proof", proof)
+		}
+		if subID > 0 {
+			c.Params = gin.Params{{Key: "id", Value: fmt.Sprint(subID)}}
+		}
+		c.Set("id", parent.Id)
+		c.Set("role", common.RoleAdminUser)
+		c.Set("username", parent.Username)
+		c.Set("use_access_token", useAccessToken)
+		c.Set("session_id", parentIdentity.SessionID)
+		c.Set("auth_version", parentIdentity.UserAuthVersion)
+		c.Set("session_version", parentIdentity.SessionVersion)
+		handler(c)
+		var resp subAccountResponse
+		require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &resp), recorder.Body.String())
+		return recorder.Code, resp
+	}
+
+	// 1. Legacy/PAT access tokens cannot list or edit sub-accounts.
+	statusCode, tokenResp := callParent(ListSubAccounts, 0, "", "", true)
+	assert.Equal(t, http.StatusForbidden, statusCode)
+	assert.False(t, tokenResp.Success)
+
+	// 2. Newly created sub-accounts receive zero quota even when QuotaForNewUser > 0.
+	_, created := callParent(CreateSubAccount, 0, `{"username":"hard-sub"}`, proofFor(service.VerificationScopeSubAccountCreate, `{"username":"hard-sub"}`), false)
+	require.True(t, created.Success, created.Message)
+	var sub model.User
+	require.NoError(t, db.First(&sub, created.Data.Id).Error)
+	assert.Zero(t, sub.Quota, "sub-accounts must not farm QuotaForNewUser")
+
+	// 3. Logout and disable revoke PATs and legacy tokens.
+	seedPAT := func(hash string) model.UserAccessToken {
+		tok := model.UserAccessToken{UserId: sub.Id, Name: "pat", TokenHash: hash, TokenHint: "1234", Scopes: `["channel:read"]`, CreatedAt: time.Now().Unix()}
+		require.NoError(t, db.Create(&tok).Error)
+		return tok
+	}
+	legacyTok := "0123456789abcdef0123456789abcdef"
+	require.NoError(t, db.Model(&model.User{}).Where("id = ?", sub.Id).Update("access_token", legacyTok).Error)
+	seedPAT("pat-hash-logout")
+	_, logoutResp := callParent(ManageSubAccount, sub.Id, `{"action":"logout"}`, proofFor(service.VerificationScopeSubAccountManage, fmt.Sprintf(`{"user_id":%d,"action":"logout"}`, sub.Id)), false)
+	require.True(t, logoutResp.Success, logoutResp.Message)
+	var patCount int64
+	require.NoError(t, db.Model(&model.UserAccessToken{}).Where("user_id = ?", sub.Id).Count(&patCount).Error)
+	assert.Zero(t, patCount)
+	require.NoError(t, db.First(&sub, sub.Id).Error)
+	assert.Nil(t, sub.AccessToken)
+
+	// 4. reset_password revokes PATs, passkeys, OAuth bindings, external claims,
+	// pending auth flows, and recovery email, while preserving 2FA.
+	seedPAT("pat-hash-reset")
+	require.NoError(t, db.Model(&model.User{}).Where("id = ?", sub.Id).Updates(map[string]any{
+		"email":     "sub@example.com",
+		"github_id": "gh-sub-1",
+	}).Error)
+	require.NoError(t, db.Create(&model.PasskeyCredential{UserID: sub.Id, CredentialID: "cred-1"}).Error)
+	require.NoError(t, db.Create(&model.UserOAuthBinding{UserId: sub.Id, ProviderId: 1, ProviderUserId: "oidc-1"}).Error)
+	require.NoError(t, db.Create(&model.ExternalIdentityClaim{Provider: "telegram", Subject: "tg-1", UserId: sub.Id}).Error)
+	require.NoError(t, db.Create(&model.TwoFA{UserId: sub.Id, Secret: "sec", IsEnabled: true}).Error)
+
+	_, resetResp := callParent(ManageSubAccount, sub.Id, `{"action":"reset_password"}`, proofFor(service.VerificationScopeSubAccountManage, fmt.Sprintf(`{"user_id":%d,"action":"reset_password"}`, sub.Id)), false)
+	require.True(t, resetResp.Success, resetResp.Message)
+	require.NoError(t, db.First(&sub, sub.Id).Error)
+	assert.Empty(t, sub.Email)
+	assert.Empty(t, sub.GitHubId)
+	for _, table := range []any{&model.UserAccessToken{}, &model.PasskeyCredential{}, &model.UserOAuthBinding{}, &model.ExternalIdentityClaim{}} {
+		var count int64
+		require.NoError(t, db.Model(table).Where("user_id = ?", sub.Id).Count(&count).Error)
+		assert.Zero(t, count)
+	}
+	var twoFACount int64
+	require.NoError(t, db.Model(&model.TwoFA{}).Where("user_id = ? AND is_enabled = ?", sub.Id, true).Count(&twoFACount).Error)
+	assert.EqualValues(t, 1, twoFACount, "reset_password must not bypass sub-account 2FA")
+	require.NoError(t, db.Where("user_id = ?", sub.Id).Delete(&model.TwoFA{}).Error)
+
+	// 5. Parent cannot re-enable a sub-account disabled by root/auto-response.
+	adminSettings := sub.GetSetting()
+	adminSettings.AdminDisabled = true
+	sub.SetSetting(adminSettings)
+	sub.Status = common.UserStatusDisabled
+	require.NoError(t, sub.Update(false))
+	_, enableBlocked := callParent(ManageSubAccount, sub.Id, `{"action":"enable"}`, proofFor(service.VerificationScopeSubAccountManage, fmt.Sprintf(`{"user_id":%d,"action":"enable"}`, sub.Id)), false)
+	assert.False(t, enableBlocked.Success)
+	assert.Contains(t, enableBlocked.Message, "only be re-enabled by root")
+	require.NoError(t, db.First(&sub, sub.Id).Error)
+	assert.Equal(t, common.UserStatusDisabled, sub.Status)
+
+	// Re-enable cleanly as root would.
+	adminSettings.AdminDisabled = false
+	sub.SetSetting(adminSettings)
+	sub.Status = common.UserStatusEnabled
+	sub.MustChangePassword = false
+	require.NoError(t, sub.Update(false))
+
+	// 6. Parent lockout blocks ValidateLoginSession, RefreshLoginSession,
+	// pending ForcePasswordChange, PAT identity, and Login (without password oracle).
+	subBundle, err := service.CreateLoginSession(sub.Id, "password", "127.0.0.1", "sub-test")
+	require.NoError(t, err)
+	subIdentity, err := service.ParseAccessToken(subBundle.AccessToken)
+	require.NoError(t, err)
+	subPAT := seedPAT("pat-hash-lockout")
+
+	// Start a force-password-change flow while parent is active.
+	require.NoError(t, db.Model(&model.User{}).Where("id = ?", sub.Id).Update("must_change_password", true).Error)
+	require.NoError(t, db.First(&sub, sub.Id).Error)
+	forceChallenge, err := service.StartForcePasswordChange(&sub, "password", "", nil)
+	require.NoError(t, err)
+	require.NotNil(t, forceChallenge)
+
+	// Disable parent supplier -> sub-account is immediately locked out everywhere.
+	parent.Status = common.UserStatusDisabled
+	require.NoError(t, parent.Update(false))
+	model.RevokeSubAccountSessions(parent.Id, "parent_disabled")
+
+	_, _, err = service.ValidateLoginSession(subIdentity)
+	assert.ErrorIs(t, err, service.ErrLoginSessionRevoked)
+	_, _, err = service.RefreshLoginSession(subBundle.RefreshToken, subBundle.Session.SID, "127.0.0.1", "sub-test")
+	assert.ErrorIs(t, err, service.ErrLoginSessionRevoked)
+	_, err = service.CompleteForcePasswordChange(forceChallenge.FlowToken, "NewStrongPass!999", "127.0.0.1", "sub-test")
+	assert.ErrorIs(t, err, model.ErrUserSessionInactive)
+	err = model.ValidateAccessTokenIdentity(model.AuthSessionIdentity{
+		UserID: sub.Id, SessionID: model.AccessTokenSessionID(subPAT.Id),
+		UserAuthVersion: sub.AuthVersion, SessionVersion: model.AccessTokenSessionVersion,
+	})
+	assert.ErrorIs(t, err, model.ErrUserSessionInactive)
+
+	// Login with the correct password while parent is disabled must return the
+	// exact same message as wrong password (no oracle) and write login.failed.
+	loginRec := httptest.NewRecorder()
+	loginCtx, _ := gin.CreateTestContext(loginRec)
+	loginCtx.Request = httptest.NewRequest(http.MethodPost, "/api/user/login", strings.NewReader(fmt.Sprintf(`{"username":%q,"password":%q}`, sub.Username, resetResp.Data.Password)))
+	loginCtx.Request.RemoteAddr = "198.51.100.77:12345"
+	loginCtx.Request.Header.Set("Content-Type", "application/json")
+	Login(loginCtx)
+	assert.Contains(t, loginRec.Body.String(), "Username or password is incorrect, or user has been banned")
+	var loginFailCount int64
+	require.NoError(t, db.Model(&model.AuditLog{}).Where("action = ? AND user_id = ? AND success = ?", "login.failed", sub.Id, false).Count(&loginFailCount).Error)
+	assert.EqualValues(t, 1, loginFailCount)
+
+	// 7. Root HardDelete on a sub-account transfers its channels with the
+	// transfer marker so they are neither orphaned nor exposed unredacted.
+	parent.Status = common.UserStatusEnabled
+	require.NoError(t, parent.Update(false))
+	subCh := model.Channel{Name: "hard-delete-sub-ch", Key: "sk-sub", CreatorId: sub.Id}
+	require.NoError(t, db.Create(&subCh).Error)
+	_, err = model.HardDeleteUserById(sub.Id)
+	require.NoError(t, err)
+	require.NoError(t, db.First(&subCh, subCh.Id).Error)
+	assert.Equal(t, parent.Id, subCh.CreatorId)
+	assert.True(t, channelTransferredFromSubAccount(&subCh))
+}

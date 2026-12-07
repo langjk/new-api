@@ -68,6 +68,13 @@ func createLoginSession(userID int, expectedAuthVersion int64, loginMethod, ip, 
 	if user.Status != common.UserStatusEnabled || user.AuthVersion <= 0 {
 		return nil, ErrLoginSessionInvalid
 	}
+	active, err := model.SubAccountActiveForRole(user.Id, user.Role)
+	if err != nil {
+		return nil, err
+	}
+	if !active {
+		return nil, ErrLoginSessionInvalid
+	}
 	if expectedAuthVersion > 0 && user.AuthVersion != expectedAuthVersion {
 		return nil, ErrLoginSessionRevoked
 	}
@@ -144,6 +151,13 @@ func ValidateLoginSession(identity AuthIdentity) (*model.UserSession, *model.Use
 		return nil, nil, err
 	}
 	if user.Status != common.UserStatusEnabled || user.AuthVersion != identity.UserAuthVersion {
+		return nil, nil, ErrLoginSessionRevoked
+	}
+	active, err := model.SubAccountActiveForRole(user.Id, user.Role)
+	if err != nil {
+		return nil, nil, err
+	}
+	if !active {
 		return nil, nil, ErrLoginSessionRevoked
 	}
 	return session, user, nil
@@ -260,6 +274,14 @@ func RefreshLoginSession(rawRefreshToken, expectedSID, ip, userAgent string) (*A
 	if userCache.Status != common.UserStatusEnabled || userCache.AuthVersion != session.UserAuthVersion ||
 		currentUser.Status != common.UserStatusEnabled || currentUser.AuthVersion != session.UserAuthVersion {
 		_, _ = model.RevokeUserSession(session.UserID, session.SID, "user_security_changed")
+		return nil, nil, ErrLoginSessionRevoked
+	}
+	active, err := model.SubAccountActiveForRole(currentUser.Id, currentUser.Role)
+	if err != nil {
+		return nil, nil, err
+	}
+	if !active {
+		_, _ = model.RevokeUserSession(session.UserID, session.SID, "parent_inactive")
 		return nil, nil, ErrLoginSessionRevoked
 	}
 	nextSecret := deriveNextRefreshSecret(sid, secret)

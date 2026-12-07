@@ -236,6 +236,9 @@ func WhereChannelOwnedBy(query *gorm.DB, userID int, includeSubAccounts bool) *g
 // use the dashboard: a user without a parent always may; a sub-account only
 // while its top-level supplier exists, is enabled and is still an admin.
 func SubAccountParentActive(userID int) (bool, error) {
+	if DB == nil || userID <= 0 {
+		return true, nil
+	}
 	var parentIDs []int
 	if err := DB.Model(&User{}).Unscoped().Where("id = ?", userID).Pluck("parent_id", &parentIDs).Error; err != nil {
 		return false, err
@@ -251,6 +254,129 @@ func SubAccountParentActive(userID int) (bool, error) {
 		return false, err
 	}
 	return parent.Status == common.UserStatusEnabled && parent.Role >= common.RoleAdminUser, nil
+}
+
+// SubAccountActiveForRole skips the parent lookup for non-admin accounts and
+// otherwise enforces SubAccountParentActive.
+func SubAccountActiveForRole(userID int, role int) (bool, error) {
+	if role != common.RoleAdminUser {
+		return true, nil
+	}
+	return SubAccountParentActive(userID)
+}
+
+// RevokeSubAccountSessions revokes active login sessions and clears relay token
+// caches for every sub-account belonging to parentID.
+func RevokeSubAccountSessions(parentID int, reason string) {
+	if DB == nil || parentID <= 0 {
+		return
+	}
+	var subIDs []int
+	if err := DB.Model(&User{}).Where("parent_id = ? AND parent_id > ?", parentID, 0).Pluck("id", &subIDs).Error; err != nil {
+		common.SysLog(common.LogText("failed to list sub-accounts for parent %d: %s", parentID, err.Error()))
+		return
+	}
+	for _, subID := range subIDs {
+		if _, err := RevokeAllUserSessions(subID, reason); err != nil {
+			common.SysLog(common.LogText("failed to revoke sessions for sub-account %d: %s", subID, err.Error()))
+		}
+		if err := InvalidateUserTokensCache(subID); err != nil {
+			common.SysLog(common.LogText("failed to invalidate tokens cache for sub-account %d: %s", subID, err.Error()))
+		}
+	}
+}
+
+// RevokeSubAccountAccessTokens revokes every scoped personal access token and
+// any legacy access token belonging to userID.
+func RevokeSubAccountAccessTokens(userID int) (int64, error) {
+	if userID <= 0 {
+		return 0, nil
+	}
+	var revoked int64
+	if err := DB.Transaction(func(tx *gorm.DB) error {
+		var err error
+		revoked, err = DeleteUserAccessTokensWithTx(tx, userID)
+		if err != nil {
+			return err
+		}
+		return tx.Model(&User{}).Where("id = ?", userID).Updates(map[string]any{
+			"access_token":            nil,
+			"access_token_created_at": nil,
+		}).Error
+	}); err != nil {
+		return 0, err
+	}
+	return revoked, nil
+}
+
+// ResetSubAccountCredentials revokes every non-password login and token
+// credential on a sub-account (PATs, legacy access token, pending auth flows,
+// passkeys, OAuth bindings, external identity claims, and recovery email) so a
+// previous operator cannot regain access after the parent resets the password.
+// Two-factor authentication is intentionally preserved so a parent cannot
+// bypass a sub-account's enrolled second factor.
+func ResetSubAccountCredentials(userID int) (int64, error) {
+	if userID <= 0 {
+		return 0, nil
+	}
+	var revokedAccessTokens int64
+	if err := DB.Transaction(func(tx *gorm.DB) error {
+		var err error
+		revokedAccessTokens, err = DeleteUserAccessTokensWithTx(tx, userID)
+		if err != nil {
+			return err
+		}
+		if err := releaseAllExternalIdentitiesWithTx(tx, userID); err != nil {
+			return err
+		}
+		if err := deleteUserOAuthBindingsByUserId(tx, userID); err != nil {
+			return err
+		}
+		for _, table := range []any{&AuthFlow{}, &PasskeyCredential{}} {
+			if err := tx.Unscoped().Where("user_id = ?", userID).Delete(table).Error; err != nil {
+				return err
+			}
+		}
+		return tx.Model(&User{}).Where("id = ?", userID).Updates(map[string]any{
+			"access_token":            nil,
+			"access_token_created_at": nil,
+			"email":                   "",
+			"github_id":               "",
+			"discord_id":              "",
+			"oidc_id":                 "",
+			"wechat_id":               "",
+			"telegram_id":             "",
+			"linux_do_id":             "",
+		}).Error
+	}); err != nil {
+		return 0, err
+	}
+	if err := PublishUserAuthCache(userID); err != nil {
+		return revokedAccessTokens, err
+	}
+	return revokedAccessTokens, nil
+}
+
+// transferSubAccountChannelsWithTx hands subID's channels to parentID while
+// marking them as transferred in other_info so credential-bearing fields stay
+// redacted from non-root callers even after creator_id changes.
+func transferSubAccountChannelsWithTx(tx *gorm.DB, subID int, parentID int) error {
+	var channels []Channel
+	if err := tx.Select("id", "other_info").Where("creator_id = ?", subID).Find(&channels).Error; err != nil {
+		return err
+	}
+	for i := range channels {
+		info := channels[i].GetOtherInfo()
+		info["transferred_from_sub_account"] = true
+		channels[i].SetOtherInfo(info)
+		if err := tx.Model(&Channel{}).Where("id = ?", channels[i].Id).Updates(map[string]any{
+			"creator_id": parentID,
+			"other_info": channels[i].OtherInfo,
+		}).Error; err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // CreateSubAccount inserts sub as a supplier sub-account of parentID. The
@@ -333,12 +459,13 @@ func GetSubAccount(parentID int, subID int) (*User, error) {
 
 // DeleteSubAccount deletes a supplier sub-account like Delete and, in the
 // same transaction, hands its channels to the top-level supplier so they keep
-// a living owner who can edit them.
+// a living owner who can edit them without exposing the sub-account's stored
+// proxy or override credentials.
 func (user *User) DeleteSubAccount() (int64, error) {
 	if user.Id <= 0 || user.ParentId <= 0 {
 		return 0, ErrSubAccountParentInvalid
 	}
 	return user.delete(nil, func(tx *gorm.DB) error {
-		return tx.Model(&Channel{}).Where("creator_id = ?", user.Id).Update("creator_id", user.ParentId).Error
+		return transferSubAccountChannelsWithTx(tx, user.Id, user.ParentId)
 	})
 }

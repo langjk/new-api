@@ -7606,6 +7606,7 @@
     "This source lists no plugins of this kind.": "このソースにはこの種類のプラグインがありません。",
     "This source lists no plugins.": "このソースにはプラグインがありません。",
     "This sub-account inherits channel creation permissions from its parent supplier and cannot exceed its parent permissions.": "このサブアカウントは親サプライヤーからチャネル作成権限を継承し、親の権限を超えることはできません。",
+    "This sub-account was disabled by a system administrator and can only be re-enabled by root": "このサブアカウントはシステム管理者によって無効化されており、ルート管理者のみが再有効化できます",
     "This target already has a different downstream channel": "この宛先には別の下流チャネルが紐付け済みです",
     "This Telegram account is already bound.": "この Telegram アカウントはすでに連携されています。",
     "This Telegram account is not linked. Sign in using another method and link it first.": "この Telegram アカウントは連携されていません。別の方法でログインしてから連携してください。",

@@ -259,6 +259,13 @@ func SendPasswordResetEmail(c *gin.Context) {
 		return
 	}
 	if user, err := model.GetUniqueUserByEmail(email); err == nil {
+		if active, parentErr := model.SubAccountActiveForRole(user.Id, user.Role); parentErr != nil || !active {
+			c.JSON(http.StatusOK, gin.H{
+				"success": true,
+				"message": "",
+			})
+			return
+		}
 		storedEmail := model.NormalizeEmail(user.Email)
 		if storedEmail != "" && storedEmail == email {
 			code := common.GenerateVerificationCode(0)
@@ -320,6 +327,16 @@ func ResetPassword(c *gin.Context) {
 		})
 		common.ApiErrorT(c, "Password reset link is invalid or has expired")
 		return
+	}
+	if targetUser, lookupErr := model.GetUniqueUserByEmail(req.Email); lookupErr == nil && targetUser != nil {
+		if active, parentErr := model.SubAccountActiveForRole(targetUser.Id, targetUser.Role); parentErr != nil || !active {
+			recordSecurityFailureAudit(c, targetUser.Id, targetUser.Role, targetUser.Username, model.AuditCategorySecurity, "user.password_reset", http.StatusOK, map[string]any{
+				"email":          maskEmailForAudit(req.Email),
+				"failure_reason": "parent_disabled",
+			})
+			common.ApiErrorT(c, "Password reset link is invalid or has expired")
+			return
+		}
 	}
 	password, err := common.GenerateStrongAccountPassword()
 	if err != nil {

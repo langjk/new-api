@@ -2,6 +2,7 @@ package controller
 
 import (
 	"errors"
+	"net/http"
 	"slices"
 	"strconv"
 	"strings"
@@ -27,9 +28,14 @@ type subAccountRequest struct {
 }
 
 // requireTopLevelSupplier admits only non-root supplier admins without a
-// parent: root manages users through the user admin routes, and a
-// sub-account cannot own sub-accounts.
+// parent on a browser session: root manages users through the user admin
+// routes, a sub-account cannot own sub-accounts, and access tokens (including
+// legacy tokens) cannot administer sub-account logins.
 func requireTopLevelSupplier(c *gin.Context) bool {
+	if c.GetBool("use_access_token") {
+		common.ApiErrorStatus(c, http.StatusForbidden, common.NewMessage("a dashboard login session is required"), gin.H{"code": "AUTH_SESSION_REQUIRED"})
+		return false
+	}
 	if c.GetInt("role") != common.RoleAdminUser {
 		common.ApiErrorT(c, "Only top-level supplier administrators can manage sub-accounts")
 		return false
@@ -201,6 +207,10 @@ func ManageSubAccount(c *gin.Context) {
 		common.ApiErrorT(c, "Invalid parameters")
 		return
 	}
+	if req.Action == "enable" && sub.GetSetting().AdminDisabled {
+		common.ApiErrorT(c, "This sub-account was disabled by a system administrator and can only be re-enabled by root")
+		return
+	}
 	authorization := requireAdminUserProof(c, service.VerificationScopeSubAccountManage, service.SubAccountManageContext{UserID: sub.Id, Action: req.Action})
 	if authorization == nil {
 		return
@@ -214,6 +224,20 @@ func ManageSubAccount(c *gin.Context) {
 	data := gin.H{}
 	switch req.Action {
 	case "disable", "enable":
+		if req.Action == "enable" {
+			// Re-check authoritative DB state after step-up to prevent racing
+			// with a concurrent root ban or security auto-disable.
+			latest, err := model.GetSubAccount(c.GetInt("id"), sub.Id)
+			if err != nil {
+				writeSubAccountError(c, err)
+				return
+			}
+			if latest.GetSetting().AdminDisabled {
+				common.ApiErrorT(c, "This sub-account was disabled by a system administrator and can only be re-enabled by root")
+				return
+			}
+			sub = latest
+		}
 		sub.Status = common.UserStatusDisabled
 		if req.Action == "enable" {
 			sub.Status = common.UserStatusEnabled
@@ -222,6 +246,14 @@ func ManageSubAccount(c *gin.Context) {
 		if err := sub.Update(false); err != nil {
 			common.ApiError(c, err)
 			return
+		}
+		if req.Action == "disable" {
+			revokedAccessTokens, err := model.RevokeSubAccountAccessTokens(sub.Id)
+			if err != nil {
+				common.ApiError(c, err)
+				return
+			}
+			params["revoked_access_tokens"] = revokedAccessTokens
 		}
 		if err := model.InvalidateUserTokensCache(sub.Id); err != nil {
 			common.SysLog(common.LogText("failed to invalidate tokens cache for user %d: %s", sub.Id, err.Error()))
@@ -232,7 +264,13 @@ func ManageSubAccount(c *gin.Context) {
 			common.ApiError(c, err)
 			return
 		}
+		revokedAccessTokens, err := model.RevokeSubAccountAccessTokens(sub.Id)
+		if err != nil {
+			common.ApiError(c, err)
+			return
+		}
 		params["revoked_sessions"] = revoked
+		params["revoked_access_tokens"] = revokedAccessTokens
 	case "reset_password":
 		password, err := common.GenerateStrongAccountPassword()
 		if err != nil {
@@ -240,12 +278,22 @@ func ManageSubAccount(c *gin.Context) {
 			return
 		}
 		// Edit stores the hash, forces a change at the next login and ends
-		// every session.
+		// every session. Also revoke PATs, passkeys, OAuth bindings, and
+		// recovery email so a former operator cannot regain access.
 		sub.Password = password
 		if err := sub.Edit(true); err != nil {
 			common.ApiError(c, err)
 			return
 		}
+		revokedAccessTokens, err := model.ResetSubAccountCredentials(sub.Id)
+		if err != nil {
+			common.ApiError(c, err)
+			return
+		}
+		if err := model.InvalidateUserTokensCache(sub.Id); err != nil {
+			common.SysLog(common.LogText("failed to invalidate tokens cache for user %d: %s", sub.Id, err.Error()))
+		}
+		params["revoked_access_tokens"] = revokedAccessTokens
 		data["password"] = password
 	case "delete":
 		revokedAccessTokens, err := sub.DeleteSubAccount()

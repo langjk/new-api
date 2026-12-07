@@ -18,6 +18,14 @@ var subAccountInheritedPermissions = []Permission{
 	TaskPluginBind,
 }
 
+// subAccountForbiddenPermissions lists permissions that a supplier sub-account
+// may never hold, even if its parent supplier holds them or an override exists.
+var subAccountForbiddenPermissions = []Permission{
+	SubAccountManage,
+	AuditRead,
+	ChannelSecretView,
+}
+
 // Can reports whether the subject may perform the permission. A superuser role
 // short-circuits to allow. Otherwise a per-user override wins, then the union of
 // the subject's role baselines applies. A supplier sub-account never holds a
@@ -48,6 +56,9 @@ func Can(userID int, systemRole int, permission Permission) bool {
 	}
 	if parentID == 0 {
 		return subjectCanWithEnforcer(e, userID, roles, permission)
+	}
+	if slices.Contains(subAccountForbiddenPermissions, permission) {
+		return false
 	}
 	if !subjectCanWithEnforcer(e, parentID, resolveSubjectRoles(parentID, common.RoleAdminUser), permission) {
 		return false
