@@ -6711,6 +6711,7 @@
     "Send": "发送",
     "Send a request": "发送请求",
     "Send a test alert to verify active webhook and root notification channels. Save pending changes first.": "发送一条测试告警以验证当前生效的 Webhook 与 Root 通知通道。请先保存未提交的更改。",
+    "Send an alert when a Root account signs in.": "当 Root 账号登录后台时推送提醒。",
     "Send an alert when a Root or Admin account signs in.": "当 Root 或管理员账号登录后台时立即推送提醒。",
     "Send chat completions to the OpenAI-compatible /v1/chat/completions instead of the native Ollama /api/chat": "将对话补全请求发送至 OpenAI 兼容的 /v1/chat/completions，而不是 Ollama 原生的 /api/chat",
     "Send code": "发送验证码",

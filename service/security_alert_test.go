@@ -24,6 +24,7 @@ func newTestSecurityEngine(now *time.Time) (*securityAlertEngine, *[]string, *[]
 	engine := newSecurityAlertEngine()
 	engine.syncDelivery = true
 	engine.nowFunc = func() time.Time { return *now }
+	engine.priorLoginLookup = nil
 
 	var jsonLogs []string
 	var envPayloads []SecurityAlertWebhookPayload
@@ -182,6 +183,137 @@ func TestSecurityAlertAdminLoginNewIPDetection(t *testing.T) {
 	engine.handle(entry)
 	require.Len(t, *dbPayloads, 2)
 	assert.Equal(t, "admin_login_new_ip", (*dbPayloads)[1].Event.Rule)
+
+	// After a restart (fresh engine with empty in-memory cache), a prior login
+	// found in audit storage suppresses a false new-IP alert.
+	restarted, _, _, restartedPayloads, _ := newTestSecurityEngine(&now)
+	restarted.priorLoginLookup = func(userID int, ip, userAgent string, since int64) (int64, error) {
+		if userID == 1 && ip == "198.51.100.99" && userAgent == entry.UserAgent && since <= now.Unix() {
+			return now.Add(-time.Hour).Unix(), nil
+		}
+		return 0, nil
+	}
+	entry.EventId = "evt-login-4"
+	restarted.handle(entry)
+	assert.Empty(t, *restartedPayloads, "known IP from audit log must not alert after restart")
+}
+
+func TestSecurityAlertNoiseReduction(t *testing.T) {
+	t.Setenv(system_setting.SecurityAlertEnvWebhookURLName, "")
+	saveAndRestoreSecurityAlertSetting(t, system_setting.SecurityAlertSetting{
+		Enabled:              true,
+		WebhookURL:           "https://hooks.example.com/alert",
+		StructuredLogEnabled: true,
+		AlertOnAdminLogin:    true,
+		AlertOnNewIPOnly:     false,
+		AlertOnP0Operations:  true,
+	})
+
+	now := time.Unix(1700000000, 0)
+	engine, jsonLogs, _, dbPayloads, _ := newTestSecurityEngine(&now)
+
+	// 1. Non-root supplier login must not trigger a real-time alert even when
+	// AlertOnNewIPOnly is off, but still emits a structured JSON audit log.
+	engine.handle(model.AuditLog{
+		EventId:   "evt-supplier-login",
+		UserId:    10,
+		Username:  "supplier-a",
+		ActorRole: common.RoleAdminUser,
+		Category:  model.AuditCategoryLogin,
+		Action:    "login",
+		Ip:        "198.51.100.10",
+		UserAgent: "Mozilla/5.0",
+		Success:   true,
+		CreatedAt: now.Unix(),
+	})
+	assert.Empty(t, *dbPayloads)
+	require.Len(t, *jsonLogs, 1)
+	assert.Contains(t, (*jsonLogs)[0], `"rule":"admin_login"`)
+
+	// 2. Medium-severity supplier operations stay in logs without sending alerts.
+	engine.handle(model.AuditLog{
+		EventId:   "evt-reenable",
+		UserId:    10,
+		Username:  "supplier-a",
+		ActorRole: common.RoleAdminUser,
+		Category:  model.AuditCategoryOperation,
+		Action:    "channel.status_update",
+		Success:   true,
+		CreatedAt: now.Unix(),
+		Other: model.AuditOther{
+			Op: &model.AuditOperation{
+				Action: "channel.status_update",
+				Params: model.AuditFields{"from_status": 3, "status": 1, "changed": true},
+			},
+		},
+	})
+	assert.Empty(t, *dbPayloads)
+	require.Len(t, *jsonLogs, 2)
+	assert.Contains(t, (*jsonLogs)[1], `"rule":"supplier_channel_reenable"`)
+
+	// 3. Repeated alerts for the same (rule, actor) within the cooldown window
+	// collapse to one notification, while distinct rules or expired windows deliver.
+	fireKeyView := func(id string) {
+		engine.handle(model.AuditLog{
+			EventId:   id,
+			UserId:    1,
+			Username:  "root",
+			ActorRole: common.RoleRootUser,
+			Category:  model.AuditCategoryOperation,
+			Action:    "channel.key_view",
+			Success:   true,
+			CreatedAt: now.Unix(),
+		})
+	}
+	fireKeyView("evt-kv-1")
+	require.Len(t, *dbPayloads, 1)
+
+	now = now.Add(2 * time.Minute)
+	fireKeyView("evt-kv-2")
+	assert.Len(t, *dbPayloads, 1, "duplicate alert within cooldown window must be suppressed")
+
+	// A different rule by the same actor still alerts immediately.
+	engine.handle(model.AuditLog{
+		EventId:   "evt-del-1",
+		UserId:    1,
+		Username:  "root",
+		ActorRole: common.RoleRootUser,
+		Category:  model.AuditCategoryOperation,
+		Action:    "user.delete",
+		Success:   true,
+		CreatedAt: now.Unix(),
+	})
+	require.Len(t, *dbPayloads, 2)
+	assert.Equal(t, "privilege_account_change", (*dbPayloads)[1].Event.Rule)
+
+	// Once cooldown expires, the original rule alerts again.
+	now = now.Add(securityAlertOperationCooldown)
+	fireKeyView("evt-kv-3")
+	require.Len(t, *dbPayloads, 3)
+
+	// 4. Exempt critical rules (security alert config tampering & auto-responses)
+	// must never be suppressed by cooldown.
+	for i := range 2 {
+		engine.handle(model.AuditLog{
+			EventId:   fmt.Sprintf("evt-tamper-%d", i),
+			UserId:    1,
+			Username:  "root",
+			ActorRole: common.RoleRootUser,
+			Category:  model.AuditCategoryOperation,
+			Action:    "option.update",
+			Success:   true,
+			CreatedAt: now.Unix(),
+			Other: model.AuditOther{
+				Op: &model.AuditOperation{
+					Action: "option.update",
+					Params: model.AuditFields{"key": "security_alert.enabled"},
+				},
+			},
+		})
+	}
+	require.Len(t, *dbPayloads, 5)
+	assert.Equal(t, "security_alert_config_change", (*dbPayloads)[3].Event.Rule)
+	assert.Equal(t, "security_alert_config_change", (*dbPayloads)[4].Event.Rule)
 }
 
 func TestSecurityAlertFailureBurstSlidingWindowAndCooldown(t *testing.T) {
@@ -630,5 +762,29 @@ func TestSecurityAutoResponse(t *testing.T) {
 		insertPastEvent(t, root, model.AuditActionRootCooldown, model.AuditSeverityCritical, 31*time.Minute)
 		_, cooling := RootCooldownRemaining(root.Id)
 		assert.False(t, cooling)
+	})
+
+	t.Run("recent successful login lookup distinguishes known and unknown devices", func(t *testing.T) {
+		root := createUser(t, "login-lookup-root", common.RoleRootUser)
+		now := time.Now()
+		require.NoError(t, model.LOG_DB.Create(&model.AuditLog{
+			EventId:   common.NewRequestId(),
+			UserId:    root.Id,
+			ActorRole: root.Role,
+			CreatedAt: now.Add(-2 * time.Hour).Unix(),
+			Category:  model.AuditCategoryLogin,
+			Action:    "login",
+			Ip:        "198.51.100.42",
+			UserAgent: "Mozilla/5.0 Chrome/120",
+			Success:   true,
+		}).Error)
+
+		seen, err := model.LatestRecentUserLoginAt(root.Id, "198.51.100.42", "Mozilla/5.0 Chrome/120", now.Add(-24*time.Hour).Unix())
+		require.NoError(t, err)
+		assert.Greater(t, seen, int64(0))
+
+		unseen, err := model.LatestRecentUserLoginAt(root.Id, "198.51.100.99", "Mozilla/5.0 Chrome/120", now.Add(-24*time.Hour).Unix())
+		require.NoError(t, err)
+		assert.Equal(t, int64(0), unseen)
 	})
 }

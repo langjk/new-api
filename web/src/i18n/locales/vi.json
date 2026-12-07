@@ -6711,6 +6711,7 @@
     "Send": "Gửi",
     "Send a request": "Gửi yêu cầu",
     "Send a test alert to verify active webhook and root notification channels. Save pending changes first.": "Gửi cảnh báo thử nghiệm để kiểm tra webhook và kênh thông báo Root đang hoạt động. Hãy lưu thay đổi trước.",
+    "Send an alert when a Root account signs in.": "Gửi cảnh báo khi tài khoản Root đăng nhập.",
     "Send an alert when a Root or Admin account signs in.": "Gửi cảnh báo khi tài khoản Root hoặc Quản trị viên đăng nhập.",
     "Send chat completions to the OpenAI-compatible /v1/chat/completions instead of the native Ollama /api/chat": "Gửi yêu cầu chat completions tới /v1/chat/completions tương thích OpenAI thay vì /api/chat gốc của Ollama",
     "Send code": "Gửi mã",

@@ -54,7 +54,7 @@ const defaultSecuritySettings: SecuritySettings = {
   'security_alert.notify_admins': true,
   'security_alert.structured_log_enabled': true,
   'security_alert.alert_on_admin_login': true,
-  'security_alert.alert_on_new_ip_only': false,
+  'security_alert.alert_on_new_ip_only': true,
   'security_alert.alert_on_p0_operations': true,
   'security_alert.alert_on_auth_failures': true,
   'security_alert.auth_failure_threshold': 5,

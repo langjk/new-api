@@ -32,7 +32,9 @@ const (
 	securityAlertQueueCapacity      = 256
 	securityMaxTrackedLoginEntries  = 4096
 	securityMaxTrackedFailureKeys   = 8192
+	securityMaxTrackedCooldownKeys  = 4096
 	securityKnownLoginRetentionDays = 30
+	securityAlertOperationCooldown  = 10 * time.Minute
 )
 
 // SecurityAlertEvent is the sanitized, secret-free structured security event
@@ -81,11 +83,13 @@ type securityAlertEngine struct {
 	mu          sync.Mutex
 	knownLogins map[string]time.Time
 	failures    map[string]*securityFailureBucket
+	cooldowns   map[string]time.Time
 	nowFunc     func() time.Time
 
 	queue      chan securityAlertTask
 	workerOnce sync.Once
 
+	priorLoginLookup  func(userID int, ip, userAgent string, since int64) (int64, error)
 	jsonLogSink       func(line string)
 	envWebhookSender  func(webhookURL, secret string, payload SecurityAlertWebhookPayload) error
 	dbWebhookSender   func(webhookURL, secret string, payload SecurityAlertWebhookPayload) error
@@ -106,8 +110,10 @@ func newSecurityAlertEngine() *securityAlertEngine {
 	return &securityAlertEngine{
 		knownLogins:       make(map[string]time.Time),
 		failures:          make(map[string]*securityFailureBucket),
+		cooldowns:         make(map[string]time.Time),
 		nowFunc:           time.Now,
 		queue:             make(chan securityAlertTask, securityAlertQueueCapacity),
+		priorLoginLookup:  model.LatestRecentUserLoginAt,
 		jsonLogSink:       func(line string) { common.SysLog("[SECURITY_AUDIT] " + line) },
 		envWebhookSender:  sendEnvSecurityWebhook,
 		dbWebhookSender:   sendProtectedSecurityWebhook,
@@ -184,6 +190,9 @@ func (e *securityAlertEngine) handle(entry model.AuditLog) {
 	if !envForced && !cfg.Enabled {
 		return
 	}
+	if !e.allowAlertDelivery(rule, entry.UserId, entry.Ip) {
+		return
+	}
 
 	task := securityAlertTask{
 		event:            event,
@@ -229,8 +238,13 @@ func (e *securityAlertEngine) evaluate(
 		return SecuritySeverityMedium, "security_failure", count, cfg.AuthFailureWindowMinutes, false
 	}
 
-	// 2. Administrator / Root login monitoring with new-IP / new-device detection.
+	// 2. Root login monitoring with new-IP / new-device detection. Non-root
+	// supplier logins remain recorded in audit logs and JSON streams without
+	// generating real-time notifications.
 	if action == "login" && entry.Success && entry.ActorRole >= common.RoleAdminUser {
+		if entry.ActorRole < common.RoleRootUser {
+			return SecuritySeverityMedium, "admin_login", 0, 0, false
+		}
 		isNew := e.checkAndRecordAdminLogin(entry.UserId, entry.Ip, entry.UserAgent)
 		sev := SecuritySeverityMedium
 		loginRule := "admin_login"
@@ -244,9 +258,11 @@ func (e *securityAlertEngine) evaluate(
 		return sev, loginRule, 0, 0, false
 	}
 
-	// 3. P0 sensitive operations.
+	// 3. P0 sensitive operations. Medium-severity supplier events stay in audit
+	// logs and structured JSON logs without triggering real-time alerts.
 	if sev, p0Rule, ok := model.ClassifyAuditOperation(entry, action, params, cfg.QuotaAlertThreshold); ok {
-		return sev, p0Rule, 0, 0, cfg.AlertOnP0Operations
+		shouldNotify := cfg.AlertOnP0Operations && (sev == SecuritySeverityHigh || sev == SecuritySeverityCritical)
+		return sev, p0Rule, 0, 0, shouldNotify
 	}
 
 	return SecuritySeverityInfo, "audit", 0, 0, false
@@ -310,6 +326,22 @@ func (e *securityAlertEngine) checkAndRecordAdminLogin(userID int, ip, userAgent
 	retention := time.Duration(securityKnownLoginRetentionDays) * 24 * time.Hour
 
 	e.mu.Lock()
+	if seenAt, existed := e.knownLogins[key]; existed && now.Sub(seenAt) <= retention {
+		e.knownLogins[key] = now
+		e.mu.Unlock()
+		return false
+	}
+	lookup := e.priorLoginLookup
+	e.mu.Unlock()
+
+	knownInAudit := false
+	if lookup != nil {
+		if seenUnix, err := lookup(userID, ip, userAgent, now.Add(-retention).Unix()); err == nil && seenUnix > 0 {
+			knownInAudit = true
+		}
+	}
+
+	e.mu.Lock()
 	defer e.mu.Unlock()
 
 	if len(e.knownLogins) >= securityMaxTrackedLoginEntries {
@@ -325,7 +357,45 @@ func (e *securityAlertEngine) checkAndRecordAdminLogin(userID int, ip, userAgent
 
 	seenAt, existed := e.knownLogins[key]
 	e.knownLogins[key] = now
+	if knownInAudit {
+		return false
+	}
 	return !existed || now.Sub(seenAt) > retention
+}
+
+func (e *securityAlertEngine) allowAlertDelivery(rule string, userID int, ip string) bool {
+	// Never suppress automatic security responses, alert config tampering, or
+	// rules that already enforce their own deduplication window.
+	switch rule {
+	case "security_auto_disable", "security_root_cooldown", "security_alert_config_change",
+		"failure_burst", "admin_login_new_ip":
+		return true
+	}
+
+	key := fmt.Sprintf("%s|%d", rule, userID)
+	if userID <= 0 {
+		key = fmt.Sprintf("%s|ip:%s", rule, ip)
+	}
+	now := e.nowFunc()
+
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	if lastSent, ok := e.cooldowns[key]; ok && now.Sub(lastSent) < securityAlertOperationCooldown {
+		return false
+	}
+	if len(e.cooldowns) >= securityMaxTrackedCooldownKeys {
+		for k, lastSent := range e.cooldowns {
+			if now.Sub(lastSent) >= securityAlertOperationCooldown {
+				delete(e.cooldowns, k)
+			}
+		}
+		if len(e.cooldowns) >= securityMaxTrackedCooldownKeys {
+			clear(e.cooldowns)
+		}
+	}
+	e.cooldowns[key] = now
+	return true
 }
 
 func (e *securityAlertEngine) deliver(task securityAlertTask) {

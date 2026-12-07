@@ -6711,6 +6711,7 @@
     "Send": "送信",
     "Send a request": "リクエストを送信",
     "Send a test alert to verify active webhook and root notification channels. Save pending changes first.": "有効なWebhookとRoot通知チャネルを検証するテストアラートを送信します。未保存の変更は先に保存してください。",
+    "Send an alert when a Root account signs in.": "Rootアカウントがサインインした際に通知します。",
     "Send an alert when a Root or Admin account signs in.": "Rootまたは管理者アカウントがサインインした際に通知します。",
     "Send chat completions to the OpenAI-compatible /v1/chat/completions instead of the native Ollama /api/chat": "チャット補完を Ollama ネイティブの /api/chat ではなく、OpenAI 互換の /v1/chat/completions に送信します",
     "Send code": "コードを送信",

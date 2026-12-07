@@ -465,7 +465,7 @@ export function SecurityAlertSection(props: SecurityAlertSectionProps) {
                     <FormLabel>{t('Alert on administrator sign-ins')}</FormLabel>
                     <FormDescription>
                       {t(
-                        'Send an alert when a Root or Admin account signs in.'
+                        'Send an alert when a Root account signs in.'
                       )}
                     </FormDescription>
                   </SettingsSwitchContent>

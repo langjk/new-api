@@ -367,6 +367,27 @@ func LatestUserAuditEventAt(userId int, action string, since int64) (int64, erro
 	return createdAt[0], nil
 }
 
+// LatestRecentUserLoginAt returns the newest successful login timestamp for
+// (userId, ip, userAgent) at or after since, or 0 when none is recorded.
+// Filtering by category='login' first keeps the lookup selective even when
+// access-token audit traffic is large.
+func LatestRecentUserLoginAt(userId int, ip, userAgent string, since int64) (int64, error) {
+	if LOG_DB == nil {
+		return 0, errors.New("log database unavailable")
+	}
+	var createdAt []int64
+	err := LOG_DB.Model(&AuditLog{}).
+		Where("category = ? AND user_id = ? AND action = ? AND success = ? AND ip = ? AND user_agent = ? AND created_at >= ?",
+			AuditCategoryLogin, userId, "login", true, ip, userAgent, since).
+		Order("created_at DESC").
+		Limit(1).
+		Pluck("created_at", &createdAt).Error
+	if err != nil || len(createdAt) == 0 {
+		return 0, err
+	}
+	return createdAt[0], nil
+}
+
 // UserAccessTokenStatus describes the legacy users.access_token credential.
 //
 // Deprecated: 旧版面板访问令牌，仅在升级后的过渡期内使用；删除 users.access_token 列时一并移除。

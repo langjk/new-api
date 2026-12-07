@@ -55,7 +55,7 @@ var (
 		NotifyAdmins:             true,
 		StructuredLogEnabled:     true,
 		AlertOnAdminLogin:        true,
-		AlertOnNewIPOnly:         false,
+		AlertOnNewIPOnly:         true,
 		AlertOnP0Operations:      true,
 		AlertOnAuthFailures:      true,
 		AuthFailureThreshold:     DefaultSecurityAlertFailureThreshold,

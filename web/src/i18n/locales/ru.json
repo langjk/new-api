@@ -6711,6 +6711,7 @@
     "Send": "Отправить",
     "Send a request": "Отправить запрос",
     "Send a test alert to verify active webhook and root notification channels. Save pending changes first.": "Отправьте тестовое оповещение для проверки активных webhook и каналов Root. Сначала сохраните изменения.",
+    "Send an alert when a Root account signs in.": "Отправляет оповещение при входе аккаунта Root.",
     "Send an alert when a Root or Admin account signs in.": "Отправляет оповещение при входе аккаунта Root или администратора.",
     "Send chat completions to the OpenAI-compatible /v1/chat/completions instead of the native Ollama /api/chat": "Отправлять chat completions на OpenAI-совместимый /v1/chat/completions вместо нативного /api/chat Ollama",
     "Send code": "Отправить код",
