@@ -54,7 +54,6 @@ import { AttentionPanel } from './attention-panel'
 import { DispatcherHealthPanel } from './dispatcher-health-panel'
 import { FAQPanel } from './faq-panel'
 import { HubKpiGrid } from './hub-kpi-grid'
-import { PerformanceHealthPanel } from './performance-health-panel'
 import { SupplierWorkflowCard } from './supplier-workflow-card'
 
 interface HubShortcut {
@@ -80,11 +79,27 @@ const ROOT_SHORTCUTS: HubShortcut[] = [
     ),
   },
   {
-    key: 'models',
-    labelKey: 'Model Call Analytics',
+    key: 'supply',
+    labelKey: 'Channel supply',
+    icon: RadioTower,
+    renderLink: () => (
+      <Link to='/dashboard/$section' params={{ section: 'supply' }} />
+    ),
+  },
+  {
+    key: 'downstreams',
+    labelKey: 'Downstream analytics',
     icon: LayoutDashboard,
     renderLink: () => (
-      <Link to='/dashboard/$section' params={{ section: 'models' }} />
+      <Link to='/dashboard/$section' params={{ section: 'downstreams' }} />
+    ),
+  },
+  {
+    key: 'operations',
+    labelKey: 'Dispatch & sync',
+    icon: RefreshCw,
+    renderLink: () => (
+      <Link to='/dashboard/$section' params={{ section: 'operations' }} />
     ),
   },
   {
@@ -314,8 +329,6 @@ export function OverviewDashboard() {
                   </CardStaggerContainer>
 
                   <RootShortcutsBar />
-
-                  <PerformanceHealthPanel />
                 </>
               ) : (
                 <>

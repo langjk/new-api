@@ -20,11 +20,8 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
-import { PerformanceOverview } from '@/features/dashboard/components/models/performance-overview'
-import { PerformanceHealthPanel } from '@/features/dashboard/components/overview/performance-health-panel'
 import { ModelDetailsPerformance } from '@/features/pricing/components/model-details-performance'
 import { UptimeSparkline } from '@/features/pricing/components/model-details-uptime-sparkline'
-import { api } from '@/lib/api'
 
 const chart = vi.hoisted(() =>
   vi.fn(
@@ -122,35 +119,6 @@ function renderModelDetails() {
 }
 
 describe('server performance summaries', () => {
-  it.each([PerformanceHealthPanel, PerformanceOverview])(
-    'shows the site-wide weighted summary on the administrator dashboard',
-    async (Component) => {
-      const request = vi.spyOn(api, 'get').mockResolvedValue({
-        data: {
-          success: true,
-          data: {
-            summary,
-            models: groups.map((group) => ({
-              ...group,
-              model_name: group.group,
-            })),
-          },
-        },
-      })
-      render(
-        <QueryClientProvider client={client}>
-          <Component />
-        </QueryClientProvider>
-      )
-      expect(await screen.findByText('99.01%')).toBeVisible()
-      expect(request).toHaveBeenCalledWith('/api/data/perf-metrics/summary', {
-        params: { hours: 24 },
-      })
-      expect(screen.queryByText('50.00%')).not.toBeInTheDocument()
-      expect(screen.getByText('1.01s')).toBeVisible()
-    }
-  )
-
   it('shows the server summary and series incident count for model details instead of averaging groups', () => {
     renderModelDetails()
     expect(screen.getByText('99.01%')).toBeVisible()
@@ -196,19 +164,5 @@ describe('server performance summaries', () => {
     )
     expect(screen.getByText('99.01%')).toBeVisible()
     expect(screen.queryByText('50.00%')).not.toBeInTheDocument()
-  })
-
-  it('keeps an empty summary unknown instead of inventing a zero success rate', () => {
-    client.setQueryData(['dashboard-perf-metrics-summary', 24], {
-      success: true,
-      data: { models: [], summary: null },
-    })
-    render(
-      <QueryClientProvider client={client}>
-        <PerformanceHealthPanel />
-      </QueryClientProvider>
-    )
-    expect(screen.getAllByText('—')).toHaveLength(3)
-    expect(screen.queryByText('0.00%')).not.toBeInTheDocument()
   })
 })

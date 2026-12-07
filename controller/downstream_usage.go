@@ -17,11 +17,13 @@ type downstreamUsagePoint struct {
 	Count     int64  `json:"count"`
 }
 type downstreamUsageSite struct {
-	Name          string                 `json:"name"`
-	UpdatedAt     int64                  `json:"updated_at"`
-	AvailableFrom int64                  `json:"available_from"`
-	Error         string                 `json:"error"`
-	Data          []downstreamUsagePoint `json:"data"`
+	Name           string                 `json:"name"`
+	Enabled        bool                   `json:"enabled"`
+	StatisticsMode string                 `json:"statistics_mode,omitempty"`
+	UpdatedAt      int64                  `json:"updated_at"`
+	AvailableFrom  int64                  `json:"available_from"`
+	Error          string                 `json:"error"`
+	Data           []downstreamUsagePoint `json:"data"`
 }
 
 // GetDownstreamUsage serves only sanitized local snapshots. No remote credentials
@@ -60,6 +62,7 @@ func GetDownstreamUsage(c *gin.Context) {
 		sites = snapshot.Sites
 	}
 	for i := range sites {
+		sites[i].Enabled = true
 		filtered := make([]downstreamUsagePoint, 0)
 		for _, row := range sites[i].Data {
 			if row.CreatedAt >= start && row.CreatedAt <= end {
@@ -68,5 +71,38 @@ func GetDownstreamUsage(c *gin.Context) {
 		}
 		sites[i].Data = filtered
 	}
-	c.JSON(http.StatusOK, gin.H{"success": true, "data": sites})
+	if model.DB != nil {
+		if cfg, err := model.GetDispatchConfig(); err == nil && len(cfg.Downstreams) > 0 {
+			byName := make(map[string]downstreamUsageSite, len(sites))
+			for _, site := range sites {
+				byName[site.Name] = site
+			}
+			merged := make([]downstreamUsageSite, 0, len(cfg.Downstreams)+len(sites))
+			seen := make(map[string]bool, len(cfg.Downstreams))
+			for _, ds := range cfg.Downstreams {
+				seen[ds.Name] = true
+				site, exists := byName[ds.Name]
+				if !exists {
+					site = downstreamUsageSite{
+						Name: ds.Name,
+						Data: make([]downstreamUsagePoint, 0),
+					}
+				}
+				site.Enabled = ds.Enabled
+				site.StatisticsMode = ds.StatisticsMode
+				merged = append(merged, site)
+			}
+			for _, site := range sites {
+				if !seen[site.Name] {
+					merged = append(merged, site)
+				}
+			}
+			sites = merged
+		}
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"success":        true,
+		"data":           sites,
+		"quota_per_unit": common.QuotaPerUnit,
+	})
 }

@@ -21,7 +21,7 @@ import type { TFunction } from 'i18next'
 import { createSectionRegistry } from '@/features/system-settings/utils/section-registry'
 
 /**
- * Dashboard page section definitions
+ * Dashboard page section definitions for the channel supply hub.
  */
 const DASHBOARD_SECTIONS = [
   {
@@ -35,20 +35,19 @@ const DASHBOARD_SECTIONS = [
     build: () => null,
   },
   {
-    id: 'models',
-    titleKey: 'Model Call Analytics',
+    id: 'supply',
+    titleKey: 'Channel supply',
+    build: () => null,
+  },
+  {
+    id: 'downstreams',
+    titleKey: 'Downstream analytics',
     adminOnly: true,
     build: () => null,
   },
   {
-    id: 'flow',
-    titleKey: 'Flow',
-    adminOnly: true,
-    build: () => null,
-  },
-  {
-    id: 'users',
-    titleKey: 'User Analytics',
+    id: 'operations',
+    titleKey: 'Dispatch & sync',
     adminOnly: true,
     build: () => null,
   },
@@ -56,7 +55,7 @@ const DASHBOARD_SECTIONS = [
 
 export type DashboardSectionId = (typeof DASHBOARD_SECTIONS)[number]['id']
 
-const ADMIN_ONLY_SECTIONS = new Set<string>(['models', 'flow', 'users'])
+const ADMIN_ONLY_SECTIONS = new Set<string>(['downstreams', 'operations'])
 
 const dashboardRegistry = createSectionRegistry<
   DashboardSectionId,

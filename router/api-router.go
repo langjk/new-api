@@ -391,8 +391,10 @@ func SetApiRouter(router *gin.Engine) {
 
 		dataRoute := apiRouter.Group("/data")
 		dataRoute.GET("/downstreams", middleware.RootAuth(), middleware.DisableCache(), controller.GetDownstreamUsage)
+		dataRoute.GET("/dispatch-analytics", middleware.RootAuth(), middleware.DisableCache(), controller.GetHubDispatchAnalytics)
 		handlePermissionRoute(dataRoute.Group("", middleware.AdminAuth(), middleware.DisableCache()), http.MethodGet, "/overview", authz.ChannelRead, controller.GetHubOverview)
 		handlePermissionRoute(dataRoute.Group("", middleware.AdminAuth(), middleware.DisableCache()), http.MethodGet, "/channel-totals", authz.ChannelRead, controller.GetChannelUsageTotals)
+		handlePermissionRoute(dataRoute.Group("", middleware.AdminAuth(), middleware.DisableCache()), http.MethodGet, "/supply-analytics", authz.ChannelRead, controller.GetHubSupplyAnalytics)
 		dataRoute.GET("/perf-metrics/summary", middleware.DisableCache(), middleware.RootAuth(), controller.GetDashboardPerfMetricsSummary)
 		dataRoute.GET("/", middleware.RootAuth(), controller.GetAllQuotaDates)
 		dataRoute.GET("/users", middleware.RootAuth(), controller.GetQuotaDatesByUser)

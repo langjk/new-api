@@ -35,17 +35,13 @@ export const Route = createFileRoute('/_authenticated/dashboard/$section')({
         params: { section: DASHBOARD_DEFAULT_SECTION },
       })
     }
-    if (
-      params.section === 'models' ||
-      params.section === 'flow' ||
-      params.section === 'users'
-    ) {
+    if (params.section === 'downstreams' || params.section === 'operations') {
       const { auth } = useAuthStore.getState()
       if (!auth.user || auth.user.role < ROLE.SUPER_ADMIN) {
         throw redirect({ to: '/403' })
       }
     }
-    if (params.section === 'totals') {
+    if (params.section === 'totals' || params.section === 'supply') {
       const { auth } = useAuthStore.getState()
       if (!auth.user || auth.user.role < ROLE.ADMIN) {
         throw redirect({ to: '/403' })

@@ -219,19 +219,16 @@ async function renderOverview() {
 }
 
 describe('hub overview dashboard', () => {
-  it('renders root operations overview with dispatcher health, tabbed incidents, and performance panel', async () => {
+  it('renders root operations overview with dispatcher health and tabbed incidents without local performance panel', async () => {
     useAuthStore.getState().auth.setUser({
       id: 1,
       username: 'root',
       role: ROLE.SUPER_ADMIN,
     })
 
-    vi.spyOn(api, 'get').mockImplementation(async (url) => {
+    const getSpy = vi.spyOn(api, 'get').mockImplementation(async (url) => {
       if (url === '/api/data/overview') {
         return { data: { success: true, data: ROOT_OVERVIEW_FIXTURE } }
-      }
-      if (url === '/api/data/perf-metrics/summary') {
-        return { data: { success: true, data: { models: [], summary: {} } } }
       }
       if (url === '/api/status') {
         return {
@@ -253,7 +250,11 @@ describe('hub overview dashboard', () => {
     expect(screen.getByText('noahgrape')).toBeInTheDocument()
     expect(screen.getByText('azure-east-bad')).toBeInTheDocument()
     expect(screen.getByText('Quick operations')).toBeInTheDocument()
-    expect(screen.getByText('Performance health')).toBeInTheDocument()
+    expect(screen.queryByText('Performance health')).not.toBeInTheDocument()
+    expect(getSpy).not.toHaveBeenCalledWith(
+      '/api/data/perf-metrics/summary',
+      expect.anything()
+    )
     expect(screen.queryByText('Supply workflow')).not.toBeInTheDocument()
 
     await user.click(screen.getByRole('tab', { name: /Security/i }))

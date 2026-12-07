@@ -107,23 +107,23 @@ function runBeforeLoad(section: string, role: number) {
 }
 
 describe('dashboard section tabs visibility', () => {
-  it('hides the section tab bar on totals for admins', async () => {
+  it('shows totals and supply tabs for admins without root-only tabs', async () => {
     await renderDashboardSection('totals', ROLE.ADMIN)
 
     expect(
       await screen.findByRole('heading', { name: 'Consumption totals' })
     ).toBeInTheDocument()
-    expect(screen.queryByRole('tablist')).not.toBeInTheDocument()
+    const tabs = screen.getAllByRole('tab').map((tab) => tab.textContent)
+    expect(tabs).toEqual(['Consumption totals', 'Channel supply'])
     expect(
-      screen.queryByRole('tab', { name: 'Model Call Analytics' })
+      screen.queryByRole('tab', { name: 'Downstream analytics' })
     ).not.toBeInTheDocument()
-    expect(screen.queryByRole('tab', { name: 'Flow' })).not.toBeInTheDocument()
     expect(
-      screen.queryByRole('tab', { name: 'User Analytics' })
+      screen.queryByRole('tab', { name: 'Dispatch & sync' })
     ).not.toBeInTheDocument()
   })
 
-  it('shows all four analytics tabs on totals for super admins', async () => {
+  it('shows all four hub analytics tabs on totals for super admins', async () => {
     await renderDashboardSection('totals', ROLE.SUPER_ADMIN)
 
     expect(
@@ -132,22 +132,21 @@ describe('dashboard section tabs visibility', () => {
     const tabs = screen.getAllByRole('tab').map((tab) => tab.textContent)
     expect(tabs).toEqual([
       'Consumption totals',
-      'Model Call Analytics',
-      'Flow',
-      'User Analytics',
+      'Channel supply',
+      'Downstream analytics',
+      'Dispatch & sync',
     ])
   })
 })
 
 describe('dashboard section route guard', () => {
   it.each([
-    ['models', ROLE.USER],
-    ['models', ROLE.ADMIN],
-    ['flow', ROLE.USER],
-    ['flow', ROLE.ADMIN],
-    ['users', ROLE.USER],
-    ['users', ROLE.ADMIN],
+    ['downstreams', ROLE.USER],
+    ['downstreams', ROLE.ADMIN],
+    ['operations', ROLE.USER],
+    ['operations', ROLE.ADMIN],
     ['totals', ROLE.USER],
+    ['supply', ROLE.USER],
   ])(
     'redirects unauthorized access on %s for role %d to /403',
     (section, role) => {
@@ -164,11 +163,34 @@ describe('dashboard section route guard', () => {
   )
 
   it.each([
-    ['totals', ROLE.ADMIN],
-    ['totals', ROLE.SUPER_ADMIN],
     ['models', ROLE.SUPER_ADMIN],
     ['flow', ROLE.SUPER_ADMIN],
     ['users', ROLE.SUPER_ADMIN],
+  ])(
+    'redirects retired legacy section %s to overview',
+    (section, role) => {
+      let thrown: unknown
+      try {
+        runBeforeLoad(section, role)
+      } catch (error) {
+        thrown = error
+      }
+      expect(thrown).toMatchObject({
+        options: {
+          to: '/dashboard/$section',
+          params: { section: 'overview' },
+        },
+      })
+    }
+  )
+
+  it.each([
+    ['totals', ROLE.ADMIN],
+    ['totals', ROLE.SUPER_ADMIN],
+    ['supply', ROLE.ADMIN],
+    ['supply', ROLE.SUPER_ADMIN],
+    ['downstreams', ROLE.SUPER_ADMIN],
+    ['operations', ROLE.SUPER_ADMIN],
     ['overview', ROLE.USER],
   ])('allows authorized access on %s for role %d', (section, role) => {
     expect(() => runBeforeLoad(section, role)).not.toThrow()

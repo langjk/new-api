@@ -91,10 +91,14 @@ export function useSidebarData(badges: SidebarBadges = {}): SidebarData {
           },
           {
             title: t('Dashboard'),
-            url: isSuperAdmin ? '/dashboard/models' : '/dashboard/totals',
+            url: '/dashboard/totals',
             activeUrls: isSuperAdmin
-              ? ['/dashboard/totals', '/dashboard/flow', '/dashboard/users']
-              : undefined,
+              ? [
+                  '/dashboard/supply',
+                  '/dashboard/downstreams',
+                  '/dashboard/operations',
+                ]
+              : ['/dashboard/supply'],
             icon: LayoutDashboard,
             requiredRole: ROLE.ADMIN,
           },

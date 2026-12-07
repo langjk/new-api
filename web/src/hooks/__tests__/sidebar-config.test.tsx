@@ -353,16 +353,23 @@ describe('dashboard sidebar entry', () => {
     expect(await dashboardEntryFor(ROLE.USER)).toBeUndefined()
   })
 
-  it('routes admins directly to the consumption totals dashboard', async () => {
+  it('routes admins to totals with supply as an active sub-route', async () => {
     const entry = await dashboardEntryFor(ROLE.ADMIN)
-    expect(entry).toMatchObject({ url: '/dashboard/totals' })
+    expect(entry).toMatchObject({
+      url: '/dashboard/totals',
+      activeUrls: ['/dashboard/supply'],
+    })
   })
 
-  it('keeps the full analytics dashboard route for super admins', async () => {
+  it('routes super admins to totals with all hub analytics sub-routes active', async () => {
     const entry = await dashboardEntryFor(ROLE.SUPER_ADMIN)
     expect(entry).toMatchObject({
-      url: '/dashboard/models',
-      activeUrls: ['/dashboard/totals', '/dashboard/flow', '/dashboard/users'],
+      url: '/dashboard/totals',
+      activeUrls: [
+        '/dashboard/supply',
+        '/dashboard/downstreams',
+        '/dashboard/operations',
+      ],
     })
   })
 })

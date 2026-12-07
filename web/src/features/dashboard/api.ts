@@ -18,87 +18,22 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { api } from '@/lib/api'
 
-import type {
-  FlowQuotaDataItem,
-  QuotaDataItem,
-  UptimeGroupResult,
-} from './types'
+import type { QuotaDataItem } from './types'
 
 // ============================================================================
-// Dashboard APIs
+// Hub Dashboard APIs
 // ============================================================================
-
-// ----------------------------------------------------------------------------
-// Quota & Usage Data
-// ----------------------------------------------------------------------------
-
-// Get user quota data within a time range
-// Admin users get all users' data by default.
-export async function getUserQuotaDates(
-  params: {
-    start_timestamp: number
-    end_timestamp: number
-    default_time?: string
-    username?: string
-  },
-  isAdmin = false
-) {
-  const endpoint = isAdmin ? '/api/data' : '/api/data/self'
-  const res = await api.get<{ success: boolean; data: QuotaDataItem[] }>(
-    endpoint,
-    { params }
-  )
-  return res.data
-}
-
-// ----------------------------------------------------------------------------
-// System Monitoring
-// ----------------------------------------------------------------------------
-
-export async function getUserQuotaDataByUsers(params: {
-  start_timestamp: number
-  end_timestamp: number
-}) {
-  const res = await api.get<{ success: boolean; data: QuotaDataItem[] }>(
-    '/api/data/users',
-    { params }
-  )
-  return res.data
-}
-
-export async function getFlowQuotaDates(
-  params: {
-    start_timestamp: number
-    end_timestamp: number
-    default_time?: string
-    username?: string
-  },
-  isAdmin = false
-) {
-  const endpoint = isAdmin ? '/api/data/flow' : '/api/data/flow/self'
-  const res = await api.get<{
-    success: boolean
-    data?: FlowQuotaDataItem[]
-    message?: string
-  }>(endpoint, { params })
-  return res.data
-}
-
-// Get uptime monitoring status for all services
-export async function getUptimeStatus() {
-  const res = await api.get<{ success: boolean; data: UptimeGroupResult[] }>(
-    '/api/uptime/status'
-  )
-  return res.data
-}
 
 export interface DownstreamUsageSite {
   name: string
+  enabled?: boolean
+  statistics_mode?: string
   updated_at: number
   available_from: number
   error: string
   data: QuotaDataItem[]
 }
+
 export async function getDownstreamUsage(
   params: { start_timestamp: number; end_timestamp: number },
   signal?: AbortSignal
@@ -107,6 +42,7 @@ export async function getDownstreamUsage(
     success: boolean
     message?: string
     data?: DownstreamUsageSite[]
+    quota_per_unit?: number
   }>('/api/data/downstreams', { params, signal })
   return response.data
 }
@@ -125,17 +61,20 @@ export interface ChannelUsageGroup {
   period_quota?: number
   downstreams?: ChannelUsageDownstream[]
 }
+
 export interface ChannelUsageDownstream {
   downstream: string
   quota: number
   recent_quota: number
   period_quota: number
 }
+
 export interface ChannelUsageTimelinePoint {
   created_at: number
   source: string
   quota: number
 }
+
 export interface ChannelUsageTotals {
   sources: ChannelUsageGroup[]
   users: ChannelUsageGroup[]
@@ -159,6 +98,7 @@ export interface ChannelUsageTotals {
     status: 'all_time' | 'complete' | 'partial' | 'unavailable'
   }
 }
+
 export async function getChannelUsageTotals(
   signal?: AbortSignal,
   params?: { start_timestamp: number; end_timestamp: number }
@@ -169,6 +109,180 @@ export async function getChannelUsageTotals(
     data?: ChannelUsageTotals
     quota_per_unit: number
   }>('/api/data/channel-totals', { signal, params })
+  return response.data
+}
+
+export interface SupplyAnalyticsSummary {
+  total: number
+  enabled: number
+  auto_disabled: number
+  manually_disabled: number
+  staging: number
+  dead: number
+  azure_total: number
+  azure_probed: number
+  azure_ptu: number
+  added_in_window: number
+  died_in_window: number
+}
+
+export interface SupplySourceStat {
+  source: string
+  total: number
+  enabled: number
+  auto_disabled: number
+  manually_disabled: number
+  staging: number
+  dead: number
+  used_quota: number
+}
+
+export interface SupplyAzureTierStat {
+  tier: string
+  total: number
+  enabled: number
+  dead: number
+}
+
+export interface SupplyAzureRegionStat {
+  region: string
+  total: number
+  enabled: number
+  dead: number
+}
+
+export interface SupplyBanReasonStat {
+  reason: string
+  event_count: number
+  channel_count: number
+}
+
+export interface SupplyLifecyclePoint {
+  day_start: number
+  added: number
+  dead: number
+}
+
+export interface HubSupplyAnalyticsData {
+  scope: 'all' | 'own'
+  days: number
+  generated_at: number
+  summary: SupplyAnalyticsSummary
+  by_source: SupplySourceStat[]
+  azure_tiers: SupplyAzureTierStat[]
+  azure_regions: SupplyAzureRegionStat[]
+  ban_reasons: SupplyBanReasonStat[]
+  lifecycle_trend: SupplyLifecyclePoint[]
+}
+
+export async function getHubSupplyAnalytics(days: number, signal?: AbortSignal) {
+  const response = await api.get<{
+    success: boolean
+    message?: string
+    quota_per_unit?: number
+    data?: HubSupplyAnalyticsData
+  }>('/api/data/supply-analytics', { params: { days }, signal })
+  return response.data
+}
+
+export interface DispatchAnalyticsSummary {
+  mapping_total: number
+  mapping_ok: number
+  mapping_pending: number
+  mapping_waiting: number
+  mapping_failed: number
+  mapping_archived: number
+  push_total: number
+  push_success: number
+  push_retry: number
+  push_failed: number
+  push_skipped: number
+  push_success_rate: number
+  has_push_rate: boolean
+  sync_total: number
+  sync_success: number
+  sync_partial: number
+  sync_failed: number
+  sync_success_rate: number
+  has_sync_rate: boolean
+  sync_avg_duration_ms: number
+  push_avg_duration_ms: number
+}
+
+export interface DispatchMappingDownstreamStat {
+  downstream: string
+  total: number
+  ok: number
+  pending: number
+  waiting: number
+  failed: number
+  archived: number
+}
+
+export interface DispatchPushDownstreamStat {
+  downstream: string
+  total: number
+  success: number
+  retry: number
+  failed: number
+  skipped: number
+  avg_duration_ms: number
+}
+
+export interface DispatchPushActionStat {
+  action: string
+  total: number
+  success: number
+  retry: number
+  failed: number
+  skipped: number
+}
+
+export interface DispatchPushTrendPoint {
+  bucket: number
+  success: number
+  retry: number
+  failed: number
+}
+
+export interface DispatchSyncTypeStat {
+  sync_type: string
+  total: number
+  success: number
+  partial: number
+  failed: number
+  avg_duration_ms: number
+}
+
+export interface DispatchSyncTrendPoint {
+  bucket: number
+  success: number
+  partial: number
+  failed: number
+}
+
+export interface HubDispatchAnalyticsData {
+  days: number
+  granularity: 'hour' | 'day'
+  generated_at: number
+  summary: DispatchAnalyticsSummary
+  mappings_by_downstream: DispatchMappingDownstreamStat[]
+  push_by_downstream: DispatchPushDownstreamStat[]
+  push_by_action: DispatchPushActionStat[]
+  push_trend: DispatchPushTrendPoint[]
+  sync_by_type: DispatchSyncTypeStat[]
+  sync_trend: DispatchSyncTrendPoint[]
+}
+
+export async function getHubDispatchAnalytics(
+  days: number,
+  signal?: AbortSignal
+) {
+  const response = await api.get<{
+    success: boolean
+    message?: string
+    data?: HubDispatchAnalyticsData
+  }>('/api/data/dispatch-analytics', { params: { days }, signal })
   return response.data
 }
 
