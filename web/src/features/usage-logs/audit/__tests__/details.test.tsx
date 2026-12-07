@@ -1031,3 +1031,157 @@ it.each([
     expect(detail.summary).not.toBe('访问令牌')
   }
 )
+
+it.each([
+  ['channel.list', {}, '查看渠道列表'],
+  ['channel.view', { id: 7 }, '查看渠道详情（ID: 7）'],
+  ['channel.test', { id: 7 }, '测试渠道（ID: 7）'],
+  ['read', { route: '/api/user/self' }, '查看 /api/user/self'],
+] as const)(
+  'localizes supplier read audit %s in Chinese',
+  async (action, params, summary) => {
+    const i18n = createInstance()
+    // Matches the app config: React escapes rendered text itself.
+    await i18n.init({
+      lng: 'zh',
+      resources: { zh },
+      interpolation: { escapeValue: false },
+    })
+    const detail = buildAuditDetails(
+      {
+        ...entry,
+        actor_role: 10,
+        action,
+        method: 'GET',
+        content: '',
+        other: { op: { action, params } },
+      },
+      i18n.t
+    )
+    expect(detail.summary).toBe(summary)
+  }
+)
+
+it('shows channel field changes, status transitions and re-enabled IDs', async () => {
+  const i18n = createInstance()
+  await i18n.init({ lng: 'en', resources: {} })
+  const update = buildAuditDetails(
+    {
+      ...entry,
+      actor_role: 10,
+      other: {
+        op: {
+          action: 'channel.update',
+          params: {
+            id: 42,
+            name: 'renamed',
+            changed_fields: ['key', 'model_mapping', 'name'],
+            changes: {
+              model_mapping: { from: null, to: '{"a":"b"}' },
+              name: { from: 'batch', to: 'renamed' },
+            },
+          },
+        },
+      },
+    },
+    i18n.t
+  )
+  expect(update.fields).toEqual([
+    { label: 'Changed Fields', value: 'Key, Model Mapping, Name' },
+    {
+      label: 'Field changes',
+      value: { model_mapping: 'Empty → {"a":"b"}', name: 'batch → renamed' },
+    },
+  ])
+
+  const single = buildAuditDetails(
+    {
+      ...entry,
+      action: 'channel.status_update',
+      other: {
+        op: {
+          action: 'channel.status_update',
+          params: { id: 42, status: 1, from_status: 3, changed: true },
+        },
+      },
+    },
+    i18n.t
+  )
+  expect(single.fields).toEqual([
+    { label: 'Status change', value: 'Auto Disabled → Enabled' },
+    { label: 'State changed', value: true },
+  ])
+
+  const batch = buildAuditDetails(
+    {
+      ...entry,
+      action: 'channel.status_update_batch',
+      other: {
+        op: {
+          action: 'channel.status_update_batch',
+          params: {
+            count: 2,
+            total: 2,
+            status: 1,
+            reenabled_auto_disabled_count: 1,
+            reenabled_auto_disabled_ids: [7],
+          },
+        },
+      },
+    },
+    i18n.t
+  )
+  expect(batch.fields).toEqual([
+    {
+      label: 'Re-enabled auto-disabled channel IDs',
+      value: '7',
+      copyable: true,
+    },
+    { label: 'Changed / Total', value: '2 / 2' },
+    { label: 'Status', value: 'Enabled' },
+    { label: 'Re-enabled auto-disabled channels', value: 1 },
+  ])
+})
+
+it('labels channel ownership denials with channel IDs', async () => {
+  const i18n = createInstance()
+  await i18n.init({
+    lng: 'en',
+    resources: {},
+    interpolation: { escapeValue: false },
+  })
+  const detail = buildAuditDetails(
+    {
+      ...entry,
+      category: 'security',
+      action: 'authz.denied',
+      success: false,
+      status: 403,
+      other: {
+        op: {
+          action: 'authz.denied',
+          params: {
+            reason: 'channel_not_owned',
+            method: 'PUT',
+            route: '/api/channel/',
+            requested_ids: [5, 9],
+            requested_ids_truncated: true,
+          },
+        },
+      },
+    },
+    i18n.t
+  )
+  expect(detail.summary).toBe('Denied unauthorized access to PUT /api/channel/')
+  expect(detail.fields).toEqual(
+    expect.arrayContaining([
+      { label: 'Requested channel IDs', value: '5, 9', copyable: true },
+      { label: 'Note', value: 'Only the first 2 IDs were recorded' },
+      { label: 'Reason', value: 'The channel belongs to another owner' },
+      { label: 'Route', value: '/api/channel/' },
+    ])
+  )
+  expect(
+    detail.fields.some((field) => field.label === 'Requested token IDs')
+  ).toBe(false)
+})

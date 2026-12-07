@@ -15,6 +15,7 @@ import (
 	"github.com/QuantumNous/new-api/relay/channel/vertex"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/service/authz"
+	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/QuantumNous/new-api/setting/request_plugin_setting"
 	"github.com/QuantumNous/new-api/setting/system_setting"
 	"github.com/gin-gonic/gin"
@@ -952,6 +953,37 @@ func TestChannelCreatePolicyAndNonRootRestrictions(t *testing.T) {
 		keepProxy := fmt.Sprintf(`{"id":%d,"type":1,"name":"edit-locked-2","models":"gpt-4o","priority":5,"weight":10,"model_mapping":"{\"gpt-4o\":\"gpt-4o-mini\"}","setting":"{\"proxy\":\"socks5://1.1.1.1:1080\"}"}`, ch.Id)
 		assert.Contains(t, putUpdateChannel(t, 2, common.RoleAdminUser, keepProxy).Body.String(), `"success":true`)
 
+		// The update audit names each changed field and keeps the from/to
+		// values of routing fields such as the model mapping.
+		var updateAudit model.AuditLog
+		require.NoError(t, model.LOG_DB.Where("action = ?", "channel.update").Order("id desc").First(&updateAudit).Error)
+		require.NotNil(t, updateAudit.Other.Op)
+		changedFields, err := common.Marshal(updateAudit.Other.Op.Params["changed_fields"])
+		require.NoError(t, err)
+		assert.JSONEq(t, `["model_mapping","name"]`, string(changedFields))
+		changes, err := common.Marshal(updateAudit.Other.Op.Params["changes"])
+		require.NoError(t, err)
+		assert.JSONEq(t, `{
+			"model_mapping":{"from":null,"to":"{\"gpt-4o\":\"gpt-4o-mini\"}"},
+			"name":{"from":"edit-locked","to":"edit-locked-2"}
+		}`, string(changes))
+
+		// Groups decide dispatch, so only root changes them; resubmitting the
+		// stored groups is not a change.
+		oldGroups := ratio_setting.GroupRatio2JSONString()
+		require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(`{"default":1,"azure-premium":1}`))
+		t.Cleanup(func() { require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(oldGroups)) })
+		changeGroup := fmt.Sprintf(`{"id":%d,"group":"azure-premium"}`, ch.Id)
+		assert.Contains(t, putUpdateChannel(t, 2, common.RoleAdminUser, changeGroup).Body.String(), "Only root can change channel groups")
+		sameGroup := fmt.Sprintf(`{"id":%d,"group":"default"}`, ch.Id)
+		assert.Contains(t, putUpdateChannel(t, 2, common.RoleAdminUser, sameGroup).Body.String(), `"success":true`)
+		assert.Contains(t, putUpdateChannel(t, 1, common.RoleRootUser, changeGroup).Body.String(), `"success":true`)
+		stored, err := model.GetChannelById(ch.Id, false)
+		require.NoError(t, err)
+		assert.Equal(t, "azure-premium", stored.Group)
+		assert.Contains(t, putUpdateChannel(t, 2, common.RoleAdminUser, fmt.Sprintf(`{"id":%d,"group":"default"}`, ch.Id)).Body.String(),
+			"Only root can change channel groups", "a supplier cannot move a channel out of a group root assigned")
+
 		// Changing priority, weight, header_override, status_code_mapping, or system_prompt rejected for non-root.
 		for _, body := range []string{
 			fmt.Sprintf(`{"id":%d,"priority":99}`, ch.Id),
@@ -1058,6 +1090,44 @@ func TestSecurityAuditRegressions(t *testing.T) {
 	prevPolicy := system_setting.GetChannelCreatePolicySetting()
 	t.Cleanup(func() { system_setting.SetChannelCreatePolicySetting(prevPolicy) })
 	system_setting.SetChannelCreatePolicySetting(system_setting.DefaultChannelCreatePolicy())
+
+	t.Run("supplier status changes record the prior status of re-enabled channels", func(t *testing.T) {
+		autoDisabled := model.Channel{Type: constant.ChannelTypeOpenAI, Name: "auto-off", Key: "sk-a", Models: "gpt-4o", Group: "default", CreatorId: 2, Status: common.ChannelStatusAutoDisabled}
+		manualOff := model.Channel{Type: constant.ChannelTypeOpenAI, Name: "manual-off", Key: "sk-b", Models: "gpt-4o", Group: "default", CreatorId: 2, Status: common.ChannelStatusManuallyDisabled}
+		require.NoError(t, autoDisabled.Insert())
+		require.NoError(t, manualOff.Insert())
+		latestParams := func(action string) string {
+			var audit model.AuditLog
+			require.NoError(t, model.LOG_DB.Where("action = ?", action).Order("id desc").First(&audit).Error)
+			require.NotNil(t, audit.Other.Op)
+			encoded, err := common.Marshal(audit.Other.Op.Params)
+			require.NoError(t, err)
+			return string(encoded)
+		}
+		statusRequest := func(method, path, body string, params gin.Params, handler gin.HandlerFunc) string {
+			recorder := httptest.NewRecorder()
+			ctx, _ := gin.CreateTestContext(recorder)
+			ctx.Set("id", 2)
+			ctx.Set("role", common.RoleAdminUser)
+			ctx.Params = params
+			ctx.Request = httptest.NewRequest(method, path, strings.NewReader(body))
+			ctx.Request.Header.Set("Content-Type", "application/json")
+			handler(ctx)
+			return recorder.Body.String()
+		}
+
+		single := statusRequest(http.MethodPost, "/api/channel/x/status", `{"status":1}`,
+			gin.Params{{Key: "id", Value: fmt.Sprint(autoDisabled.Id)}}, UpdateChannelStatus)
+		require.Contains(t, single, `"success":true`)
+		assert.JSONEq(t, fmt.Sprintf(`{"id":%d,"status":1,"from_status":3,"changed":true}`, autoDisabled.Id), latestParams("channel.status_update"))
+
+		require.NoError(t, model.DB.Model(&model.Channel{}).Where("id = ?", autoDisabled.Id).Update("status", common.ChannelStatusAutoDisabled).Error)
+		batch := statusRequest(http.MethodPost, "/api/channel/status/batch",
+			fmt.Sprintf(`{"ids":[%d,%d],"status":1}`, autoDisabled.Id, manualOff.Id), nil, BatchUpdateChannelStatus)
+		require.Contains(t, batch, `"success":true`)
+		assert.JSONEq(t, fmt.Sprintf(`{"count":2,"total":2,"status":1,"reenabled_auto_disabled_count":1,"reenabled_auto_disabled_ids":[%d]}`, autoDisabled.Id),
+			latestParams("channel.status_update_batch"))
+	})
 
 	t.Run("H1 vertex region host injection and non-string panic blocked", func(t *testing.T) {
 		for _, badOther := range []string{

@@ -2,8 +2,11 @@ package middleware
 
 import (
 	"bytes"
+	"fmt"
 	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -115,19 +118,86 @@ var auditRouteActions = map[string]string{
 	"POST /api/system-task/log-cleanup": "log.cleanup_start",
 }
 
+// auditReadRouteActions names supplier admin reads of a specific channel and
+// the GET routes that act on one (tests, balance refreshes and model fetches
+// send upstream requests). Other reads are recorded as action "read".
+var auditReadRouteActions = map[string]string{
+	"GET /api/channel/":                              "channel.list",
+	"GET /api/channel/search":                        "channel.search",
+	"GET /api/channel/:id":                           "channel.view",
+	"GET /api/channel/test/:id":                      "channel.test",
+	"GET /api/channel/update_balance/:id":            "channel.balance_update",
+	"GET /api/channel/fetch_models/:id":              "channel.fetch_models",
+	"GET /api/channel/:id/plugin_credentials":        "channel.plugin_credentials_view",
+	"GET /api/channel/:id/codex/usage":               "channel.codex_usage_view",
+	"GET /api/channel/ollama/version/:id":            "channel.ollama_version",
+	"GET /api/channel/:id/codex/usage/reset-credits": "channel.codex_usage_view",
+}
+
+// supplierReadDedupeWindow bounds how often one supplier admin's identical
+// collection read (list and search pages poll every few seconds) is written.
+// Reads of a specific object and failed reads are always written.
+const (
+	supplierReadDedupeWindow  = 5 * time.Minute
+	supplierReadDedupeMaxKeys = 10000
+)
+
+type supplierReadWindow struct {
+	loggedAt   time.Time
+	suppressed int
+}
+
+var (
+	supplierReadMu      sync.Mutex
+	supplierReadWindows = make(map[string]*supplierReadWindow)
+)
+
+// claimSupplierReadAudit reports whether a collection read is written now.
+// A read within the window of the last written one is counted instead, and
+// that count is returned with the next read that is written.
+func claimSupplierReadAudit(key string, now time.Time) (bool, int) {
+	supplierReadMu.Lock()
+	defer supplierReadMu.Unlock()
+	window, seen := supplierReadWindows[key]
+	if seen && now.Sub(window.loggedAt) < supplierReadDedupeWindow {
+		window.suppressed++
+		return false, 0
+	}
+	suppressed := 0
+	if seen {
+		suppressed = window.suppressed
+	}
+	if len(supplierReadWindows) >= supplierReadDedupeMaxKeys {
+		for k, w := range supplierReadWindows {
+			if now.Sub(w.loggedAt) >= supplierReadDedupeWindow {
+				delete(supplierReadWindows, k)
+			}
+		}
+	}
+	supplierReadWindows[key] = &supplierReadWindow{loggedAt: now}
+	return true, suppressed
+}
+
 // beginAdminAudit 在管理/root 写操作进入 handler 前包装 ResponseWriter，
-// 以便事后解析响应判断业务是否成功。仅对写方法（POST/PUT/PATCH/DELETE）生效；
-// 只读请求返回 nil，调用方据此跳过事后兜底记录。
+// 以便事后解析响应判断业务是否成功。写方法（POST/PUT/PATCH/DELETE）总是生效；
+// includeReads 为 true（供应商管理员）时 GET 也生效。其余请求返回 nil，
+// 调用方据此跳过事后兜底记录。
 //
 // 该函数由 authHelper 在鉴权通过、c.Next() 之前调用：因为任何管理/root 接口都
 // 必然经过 AdminAuth/RootAuth，将审计兜底内聚到鉴权链路即可保证「新增接口自动留痕」，
 // 无需在路由上再单独挂一层审计中间件（避免漏挂）。
-func beginAdminAudit(c *gin.Context) *auditResponseWriter {
+func beginAdminAudit(c *gin.Context, includeReads bool) *auditResponseWriter {
 	method := c.Request.Method
-	if method != "POST" && method != "PUT" && method != "PATCH" && method != "DELETE" {
+	isWrite := method == "POST" || method == "PUT" || method == "PATCH" || method == "DELETE"
+	if !isWrite && (!includeReads || method != "GET") {
 		return nil
 	}
 	if strings.HasPrefix(c.FullPath(), "/pg/") {
+		return nil
+	}
+	// AccessTokenAudit already writes one access_token.request entry for
+	// every request made with a personal access token.
+	if !isWrite && c.GetBool("use_access_token") {
 		return nil
 	}
 	writer := &auditResponseWriter{
@@ -160,21 +230,39 @@ func finishAdminAudit(c *gin.Context, writer *auditResponseWriter) {
 	success := auditResponseSuccess(status, writer.body.Bytes())
 
 	route := c.FullPath()
-	action := auditRouteActions[method+" "+route]
-	if action == "" {
-		action = "generic"
-	}
-
 	routeParams := map[string]string{}
 	for _, p := range c.Params {
 		routeParams[p.Key] = p.Value
 	}
 
-	// op.params 为语言无关参数，供前端 i18n 渲染；generic 时携带 method/route。
+	// op.params 为语言无关参数，供前端 i18n 渲染；generic/read 时携带 method/route。
 	opParams := map[string]any{}
-	if action == "generic" {
-		opParams["method"] = method
-		opParams["route"] = route
+	var action string
+	if method == "GET" {
+		action = auditReadRouteActions[method+" "+route]
+		if action == "" {
+			action = "read"
+			opParams["route"] = route
+		}
+		if id, err := strconv.Atoi(c.Param("id")); err == nil {
+			opParams["id"] = id
+		}
+		if success && len(c.Params) == 0 {
+			write, suppressed := claimSupplierReadAudit(fmt.Sprintf("%d %s %s", operatorId, method, route), time.Now())
+			if !write {
+				return
+			}
+			if suppressed > 0 {
+				opParams["suppressed_count"] = suppressed
+			}
+		}
+	} else {
+		action = auditRouteActions[method+" "+route]
+		if action == "" {
+			action = "generic"
+			opParams["method"] = method
+			opParams["route"] = route
+		}
 	}
 
 	// content 为英文兜底文本（供导出等非本地化消费者使用）。

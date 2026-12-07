@@ -3854,13 +3854,22 @@ export function ChannelMutateDrawer({
                   <div className='space-y-1'>
                     <FormLabel required>{t('Groups')}</FormLabel>
                     <FormDescription>
-                      {isEditing
-                        ? t(
-                            'Changing groups starts dispatch to the selected downstream. Connectivity prechecks are disabled.'
-                          )
-                        : t(
-                            'New channels enter default. Save first, then edit groups to start dispatch.'
-                          )}
+                      {isNonRootRestricted &&
+                        (isEditing
+                          ? t(
+                              'Only root can change groups. Contact root to start or move dispatch.'
+                            )
+                          : t(
+                              'New channels enter default. Root assigns groups to start dispatch.'
+                            ))}
+                      {!isNonRootRestricted &&
+                        (isEditing
+                          ? t(
+                              'Changing groups starts dispatch to the selected downstream. Connectivity prechecks are disabled.'
+                            )
+                          : t(
+                              'New channels enter default. Save first, then edit groups to start dispatch.'
+                            ))}
                     </FormDescription>
                   </div>
                   {!isEditing && (
@@ -3878,6 +3887,7 @@ export function ChannelMutateDrawer({
                         selected={field.value}
                         onChange={field.onChange}
                         placeholder={t(FIELD_PLACEHOLDERS.GROUP)}
+                        disabled={isNonRootRestricted}
                       />
                     </FormControl>
                   )}

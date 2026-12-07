@@ -214,9 +214,63 @@ export function auditFieldLabel(key: string, t: TFunction): string {
       return t('Delivered destinations')
     case 'quota_raw':
       return t('Raw quota')
+    case 'from_status':
+      return t('Previous status')
+    case 'changes':
+      return t('Field changes')
+    case 'model_mapping':
+      return t('Model Mapping')
+    case 'test_model':
+      return t('Test Model')
+    case 'remark':
+      return t('Remark')
+    case 'priority':
+      return t('Priority')
+    case 'weight':
+      return t('Weight')
+    case 'auto_ban':
+      return t('Auto Ban')
+    case 'status_code_mapping':
+      return t('Status Code Mapping')
+    case 'reason':
+      return t('Reason')
+    case 'route':
+      return t('Route')
+    case 'suppressed_count':
+      return t('Repeated reads merged')
+    case 'reenabled_auto_disabled_count':
+      return t('Re-enabled auto-disabled channels')
+    case 'reenabled_auto_disabled_ids':
+      return t('Re-enabled auto-disabled channel IDs')
     default:
       return key
   }
+}
+
+function channelStatusLabel(value: unknown, t: TFunction): string | undefined {
+  switch (value) {
+    case 0:
+      return t('Unknown')
+    case 1:
+      return t('Enabled')
+    case 2:
+      return t('Disabled')
+    case 3:
+      return t('Auto Disabled')
+    default:
+      return undefined
+  }
+}
+
+// Channel update audits store non-secret values as {field: {from, to}}. A key
+// change is listed in changed_fields only and never carries a value.
+function auditChangeValue(value: unknown, t: TFunction): string {
+  if (value === null || value === undefined || value === '') return t('Empty')
+  if (typeof value === 'boolean') return value ? t('Yes') : t('No')
+  if (typeof value === 'string' || typeof value === 'number') {
+    return String(value)
+  }
+  return JSON.stringify(value)
 }
 
 // Groups stored access token scopes by resource. Scopes missing from the
@@ -556,10 +610,56 @@ export function buildAuditDetails(
     })
     delete params.changed_fields
   }
-  if (action.startsWith('channel.') && typeof params.status === 'number') {
-    if (params.status === 1) params.status = t('Enabled')
-    else if (params.status === 2) params.status = t('Disabled')
-    else if (params.status === 3) params.status = t('Auto Disabled')
+  if (isAuditDetailObject(params.changes)) {
+    const changes: Record<string, string> = {}
+    for (const [field, change] of Object.entries(params.changes)) {
+      if (!isAuditDetailObject(change)) continue
+      changes[field] =
+        `${auditChangeValue(change.from, t)} → ${auditChangeValue(change.to, t)}`
+    }
+    fields.push({ label: t('Field changes'), value: changes })
+    delete params.changes
+  }
+  if (action.startsWith('channel.')) {
+    const from = channelStatusLabel(params.from_status, t)
+    const to = channelStatusLabel(params.status, t)
+    if (from && to) {
+      fields.push({ label: t('Status change'), value: `${from} → ${to}` })
+      delete params.from_status
+      delete params.status
+    } else if (to) {
+      params.status = to
+    }
+  }
+  const reenabledIds = params.reenabled_auto_disabled_ids
+  if (Array.isArray(reenabledIds) && reenabledIds.length) {
+    fields.push({
+      label: auditFieldLabel('reenabled_auto_disabled_ids', t),
+      value: reenabledIds.join(', '),
+      copyable: true,
+    })
+    delete params.reenabled_auto_disabled_ids
+  }
+  if (action === 'authz.denied' && params.reason === 'channel_not_owned') {
+    params.reason = t('The channel belongs to another owner')
+    const ids = params.requested_ids
+    if (Array.isArray(ids)) {
+      fields.push({
+        label: t('Requested channel IDs'),
+        value: ids.join(', '),
+        copyable: true,
+      })
+      if (params.requested_ids_truncated === true) {
+        fields.push({
+          label: t('Note'),
+          value: t('Only the first {{shown}} IDs were recorded', {
+            shown: ids.length,
+          }),
+        })
+      }
+      delete params.requested_ids
+      delete params.requested_ids_truncated
+    }
   }
   if (
     typeof params.role === 'number' &&

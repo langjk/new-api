@@ -59,6 +59,7 @@ type AuditLogFilter struct {
 	TokenRef        string
 	ExcludeTokenRef string
 	RequestId       string
+	ActorRole       int // 0 matches any role; otherwise the actor's role when the event began.
 	StartTimestamp  int64
 	EndTimestamp    int64
 	Success         *bool
@@ -270,6 +271,9 @@ func GetAuditLogs(filter AuditLogFilter, start, limit, viewerRole int) ([]*Audit
 		} else {
 			query = query.Where("severity IN ?", filter.Severities)
 		}
+	}
+	if filter.ActorRole != 0 {
+		query = query.Where("actor_role = ?", filter.ActorRole)
 	}
 	if filter.TokenRef != "" {
 		query = query.Where("token_ref = ?", filter.TokenRef)

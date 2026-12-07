@@ -3,8 +3,10 @@ package controller
 import (
 	"context"
 	"fmt"
+	"maps"
 	"net"
 	"net/url"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -73,6 +75,19 @@ func callerOwnsChannels(c *gin.Context, ids ...int) bool {
 		return false
 	}
 	if int(owned) != len(ids) {
+		// The caller sees "does not exist", but the attempt is a security
+		// event: repeated probes of other suppliers' channel IDs feed the
+		// authz.denied burst alert.
+		params := map[string]any{
+			"reason":        "channel_not_owned",
+			"method":        c.Request.Method,
+			"route":         c.FullPath(),
+			"requested_ids": ids[:min(len(ids), 100)],
+		}
+		if len(ids) > 100 {
+			params["requested_ids_truncated"] = true
+		}
+		recordSecurityFailureAudit(c, c.GetInt("id"), c.GetInt("role"), c.GetString("username"), model.AuditCategorySecurity, "authz.denied", 0, params)
 		common.ApiErrorT(c, "Channel does not exist")
 		return false
 	}
@@ -190,6 +205,64 @@ var channelReadOnlyFields = map[string]struct{}{
 	"key_duplicate":        {}, // computed for responses, never persisted
 	"key_duplicate_ids":    {}, // visible matching IDs, computed for responses
 	"key_duplicates":       {}, // visible matching channels and owners, computed for responses
+}
+
+// channelAuditValueFields are the editable channel fields that hold no
+// credentials, so an update audit keeps their values before and after.
+// Keys, base URLs, overrides and settings are only named as changed.
+var channelAuditValueFields = map[string]struct{}{
+	"name":                {},
+	"group":               {},
+	"models":              {},
+	"model_mapping":       {},
+	"tag":                 {},
+	"test_model":          {},
+	"remark":              {},
+	"priority":            {},
+	"weight":              {},
+	"auto_ban":            {},
+	"status_code_mapping": {},
+	"type":                {},
+}
+
+// channelAuditChanges names every editable field that differs between the
+// stored channel before and after an update, and returns the from/to values
+// of the changed channelAuditValueFields.
+func channelAuditChanges(before, after *model.Channel, keyChanged bool) ([]string, map[string]any) {
+	changed := make([]string, 0)
+	values := make(map[string]any)
+	if keyChanged {
+		changed = append(changed, "key")
+	}
+	fieldsOf := func(channel *model.Channel) map[string]any {
+		fields := map[string]any{}
+		if encoded, err := common.Marshal(channel); err == nil {
+			_ = common.Unmarshal(encoded, &fields)
+		}
+		return fields
+	}
+	beforeFields, afterFields := fieldsOf(before), fieldsOf(after)
+	editable := slices.Collect(maps.Keys(channelNonSensitiveFields))
+	editable = append(editable, slices.Collect(maps.Keys(channelSensitiveFields))...)
+	slices.Sort(editable)
+	for _, field := range editable {
+		if field == "id" || field == "key" || reflect.DeepEqual(beforeFields[field], afterFields[field]) {
+			continue
+		}
+		changed = append(changed, field)
+		if _, keepValue := channelAuditValueFields[field]; !keepValue {
+			continue
+		}
+		from, to := beforeFields[field], afterFields[field]
+		if text, ok := from.(string); ok {
+			from = truncateAuditIdentifier(text, 1000)
+		}
+		if text, ok := to.(string); ok {
+			to = truncateAuditIdentifier(text, 1000)
+		}
+		values[field] = map[string]any{"from": from, "to": to}
+	}
+	return changed, values
 }
 
 func clearChannelReadOnlyFields(channel *PatchChannel) {
@@ -1036,6 +1109,23 @@ func validateNonRootChannelUpdate(
 	}
 	if channel.Type != 0 && channel.Type != origin.Type {
 		return common.NewMessage("Channel type cannot be changed after channel creation")
+	}
+	// Groups decide which downstream a channel is dispatched to, so only root
+	// assigns them. Resubmitting the same groups in another order is no change.
+	if hasRequestFieldCaseInsensitive(requestData, "group") {
+		normalizedGroups := func(raw string) []string {
+			groups := make([]string, 0)
+			for group := range strings.SplitSeq(raw, ",") {
+				if group = strings.TrimSpace(group); group != "" {
+					groups = append(groups, group)
+				}
+			}
+			slices.Sort(groups)
+			return slices.Compact(groups)
+		}
+		if !slices.Equal(normalizedGroups(channel.Group), normalizedGroups(origin.Group)) {
+			return common.NewMessage("Only root can change channel groups")
+		}
 	}
 	if hasRequestFieldCaseInsensitive(requestData, "header_override") &&
 		normalizedOptionalText(channel.HeaderOverride) != normalizedOptionalText(origin.HeaderOverride) {

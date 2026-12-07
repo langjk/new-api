@@ -58,6 +58,8 @@ export interface AuditFilters {
   exclude_token_ref?: string
   username?: string
   request_id?: string
+  // The actor's role when the event began: 1 user, 10 admin, 100 root.
+  actor_role?: string
 }
 export async function getAuditLogs(
   scope: 'all' | 'self',

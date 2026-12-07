@@ -161,6 +161,41 @@ func ClassifyAuditOperation(entry AuditLog, action string, params map[string]any
 		return AuditSeverityHigh, "bulk_destructive_operation", true
 	case "log.export":
 		return AuditSeverityHigh, "sensitive_data_export", true
+
+	// Supplier (non-root admin) channel changes that alter what downstream
+	// sites receive: replaced credentials, model substitution through a model
+	// mapping, and channels the system disabled being put back into service.
+	case "channel.create":
+		if entry.ActorRole == common.RoleAdminUser && AuditParamString(params["model_mapping"]) != "" {
+			return AuditSeverityHigh, "supplier_model_mapping_change", true
+		}
+		return "", "", false
+	case "channel.update":
+		if entry.ActorRole != common.RoleAdminUser {
+			return "", "", false
+		}
+		changed := auditParamStrings(params["changed_fields"])
+		if slices.Contains(changed, "key") {
+			return AuditSeverityHigh, "supplier_channel_key_change", true
+		}
+		if slices.Contains(changed, "model_mapping") {
+			return AuditSeverityHigh, "supplier_model_mapping_change", true
+		}
+		return "", "", false
+	case "channel.status_update":
+		from, _ := auditParamInt64(params["from_status"])
+		to, _ := auditParamInt64(params["status"])
+		if entry.ActorRole == common.RoleAdminUser && isTruthyAuditParam(params["changed"]) &&
+			from == common.ChannelStatusAutoDisabled && to == common.ChannelStatusEnabled {
+			return AuditSeverityHigh, "supplier_channel_reenable", true
+		}
+		return "", "", false
+	case "channel.status_update_batch":
+		count, _ := auditParamInt64(params["reenabled_auto_disabled_count"])
+		if entry.ActorRole == common.RoleAdminUser && count > 0 {
+			return AuditSeverityHigh, "supplier_channel_reenable", true
+		}
+		return "", "", false
 	default:
 		return "", "", false
 	}
@@ -298,6 +333,31 @@ func AuditParamString(v any) string {
 		return strings.Trim(string(x), `"`)
 	default:
 		return ""
+	}
+}
+
+// auditParamStrings reads a list of strings from an audit param, whether it is
+// still the Go slice the handler built or a decoded JSON array.
+func auditParamStrings(v any) []string {
+	switch x := v.(type) {
+	case []string:
+		return x
+	case []any:
+		values := make([]string, 0, len(x))
+		for _, item := range x {
+			if s, ok := item.(string); ok {
+				values = append(values, s)
+			}
+		}
+		return values
+	case json.RawMessage:
+		var values []string
+		if common.Unmarshal(x, &values) == nil {
+			return values
+		}
+		return nil
+	default:
+		return nil
 	}
 }
 

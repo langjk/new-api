@@ -20,6 +20,7 @@ import type { Table } from '@tanstack/react-table'
 import { useTranslation } from 'react-i18next'
 
 import { Combobox } from '@/components/ui/combobox'
+import { ROLE } from '@/lib/roles'
 
 import { CompactDateTimeRangePicker } from '../../components/compact-date-time-range-picker'
 import {
@@ -195,12 +196,30 @@ export function AuditLogFilterBar(props: {
             />
           </LogsFilterField>
         )}
+        {props.scope === 'all' && !props.accessOnly && (
+          <AuditFilterSelect
+            label={t('Operator role')}
+            value={props.filters.actor_role ?? 'all'}
+            options={[
+              { value: 'all', label: t('All roles') },
+              { value: String(ROLE.USER), label: t('User') },
+              { value: String(ROLE.ADMIN), label: t('Admin') },
+              { value: String(ROLE.SUPER_ADMIN), label: t('Root') },
+            ]}
+            onChange={(value) =>
+              props.onChange({
+                actor_role: value === 'all' ? undefined : value,
+              })
+            }
+          />
+        )}
       </>
     ) : undefined
   const advancedCount = [
     props.filters.token_ref,
     props.filters.request_id,
     props.filters.username,
+    props.filters.actor_role,
   ].filter(Boolean).length
   const filterCount =
     advancedCount +

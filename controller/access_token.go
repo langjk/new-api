@@ -372,6 +372,14 @@ func GetAuditLogs(c *gin.Context) {
 		return
 	}
 	filter.Severities = severities
+	if raw := c.Query("actor_role"); raw != "" {
+		role, err := strconv.Atoi(raw)
+		if err != nil || (role != common.RoleCommonUser && role != common.RoleAdminUser && role != common.RoleRootUser) {
+			common.ApiErrorMsg(c, "Invalid audit filters")
+			return
+		}
+		filter.ActorRole = role
+	}
 	for name, target := range map[string]*int64{"start_timestamp": &filter.StartTimestamp, "end_timestamp": &filter.EndTimestamp} {
 		if raw := c.Query(name); raw != "" {
 			parsed, err := strconv.ParseInt(raw, 10, 64)

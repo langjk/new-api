@@ -485,7 +485,7 @@ afterEach(() => {
   vi.restoreAllMocks()
   vi.unstubAllGlobals()
 })
-function renderViewer(scope: 'all' | 'self' = 'self') {
+function renderViewer(scope: 'all' | 'self' = 'self', accessOnly = true) {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   })
@@ -493,8 +493,8 @@ function renderViewer(scope: 'all' | 'self' = 'self') {
     <QueryClientProvider client={client}>
       <AuditLogViewer
         scope={scope}
-        accessOnly
-        currentTokenRef={'a'.repeat(64)}
+        accessOnly={accessOnly}
+        currentTokenRef={accessOnly ? 'a'.repeat(64) : undefined}
       />
     </QueryClientProvider>
   )
@@ -633,6 +633,45 @@ it('administrator scope uses the admin endpoint and exposes the username filter'
       params: expect.objectContaining({ username: 'alice' }),
     })
   )
+  expect(
+    screen.queryByRole('combobox', { name: 'Operator role' })
+  ).not.toBeInTheDocument()
+})
+
+it('all audit records filter by operator role and clear it again', async () => {
+  const get = vi.spyOn(api, 'get').mockResolvedValue({
+    data: { success: true, data: { items: [], total: 0 } },
+  })
+  renderViewer('all', false)
+  await userEvent.click(screen.getByRole('button', { name: 'Expand' }))
+  await userEvent.click(screen.getByRole('combobox', { name: 'Operator role' }))
+  await userEvent.click(await screen.findByRole('option', { name: 'Admin' }))
+  await waitFor(() =>
+    expect(get).toHaveBeenLastCalledWith('/api/audit', {
+      params: expect.objectContaining({ actor_role: '10' }),
+    })
+  )
+  await userEvent.click(screen.getByRole('combobox', { name: 'Operator role' }))
+  await userEvent.click(
+    await screen.findByRole('option', { name: 'All roles' })
+  )
+  await waitFor(() =>
+    expect(get).toHaveBeenLastCalledWith('/api/audit', {
+      params: expect.not.objectContaining({ actor_role: expect.anything() }),
+    })
+  )
+})
+
+it('own audit records hide the operator role filter', async () => {
+  vi.spyOn(api, 'get').mockResolvedValue({
+    data: { success: true, data: { items: [], total: 0 } },
+  })
+  renderViewer('self', false)
+  await userEvent.click(screen.getByRole('button', { name: 'Expand' }))
+  expect(screen.getByLabelText('Token identifier')).toBeInTheDocument()
+  expect(
+    screen.queryByRole('combobox', { name: 'Operator role' })
+  ).not.toBeInTheDocument()
 })
 
 it('changing rows per page resets pagination and sends the selected page size', async () => {

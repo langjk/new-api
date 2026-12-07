@@ -53,8 +53,11 @@ var auditContentTemplates = map[string]string{
 	"option.passkey_domains_blocked":   "Passkey domain change blocked: ${domains}; affected ${known}; unknown ${unknown}",
 	"option.passkey_domains_failed":    "Passkey domain update failed",
 
-	"channel.create":             "Created channel ${name} (type ${type}, count ${count})",
-	"channel.update":             "Updated channel ${name} (ID: ${id})",
+	"channel.create":        "Created channel ${name} (type ${type}, count ${count})",
+	"channel.update":        "Updated channel ${name} (ID: ${id}); changed fields: ${changed_fields}",
+	"channel.status_update": "Changed channel status (ID: ${id}) from ${from_status} to ${status}",
+	"channel.status_update_batch": "Changed the status of ${count}/${total} channels to ${status}; " +
+		"re-enabled ${reenabled_auto_disabled_count} automatically disabled",
 	"channel.delete":             "Deleted channel ${name} (ID: ${id})",
 	"channel.delete_batch":       "Batch deleted ${count} channels",
 	"channel.delete_disabled":    "Deleted all disabled channels (${count})",
@@ -203,6 +206,9 @@ func recordUserSecurityAudit(c *gin.Context, userId int, action string, params m
 		}
 	}
 	model.RecordOperationAuditLog(userId, c.GetInt("role"), auditContentEN(action, params), c.ClientIP(), action, params, nil, auditInfo, c)
+	// A supplier admin's requests also pass the fallback audit in authHelper;
+	// this entry already describes the request.
+	markAuditLogged(c)
 }
 
 func recordSecurityFailureAudit(c *gin.Context, userId, actorRole int, username, category, action string, status int, params map[string]any) {
@@ -241,6 +247,9 @@ func recordSecurityFailureAudit(c *gin.Context, userId, actorRole int, username,
 			},
 		},
 	}, throttleKey)
+	// The security entry describes the request. Skipping the fallback entry
+	// keeps repeated failures within the throttle instead of around it.
+	markAuditLogged(c)
 }
 
 func truncateAuditIdentifier(raw string, maxRunes int) string {

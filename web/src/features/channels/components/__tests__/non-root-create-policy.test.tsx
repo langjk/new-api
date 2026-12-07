@@ -17,6 +17,12 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import {
+  createMemoryHistory,
+  createRootRoute,
+  createRouter,
+  RouterContextProvider,
+} from '@tanstack/react-router'
 import { cleanup, render, screen } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
@@ -39,6 +45,11 @@ const existingChannel: Channel = {
   id: 99,
   name: 'own-openai',
   type: 1,
+  key: '',
+  other: '',
+  other_info: '',
+  remark: '',
+  max_input_tokens: 0,
   status: 1,
   models: 'gpt-4o',
   group: 'default',
@@ -48,7 +59,12 @@ const existingChannel: Channel = {
   auto_ban: 1,
   setting: JSON.stringify({ proxy: 'socks5://1.1.1.1:1080' }),
   settings: '{}',
-  channel_info: { is_multi_key: false, multi_key_size: 0 },
+  channel_info: {
+    is_multi_key: false,
+    multi_key_size: 0,
+    multi_key_polling_index: 0,
+    multi_key_mode: 'polling',
+  },
   response_time: 0,
   balance: 0,
   balance_updated_time: 0,
@@ -128,15 +144,21 @@ afterEach(() => {
 })
 
 function renderDrawer(currentRow?: Channel | null) {
+  const router = createRouter({
+    routeTree: createRootRoute(),
+    history: createMemoryHistory({ initialEntries: ['/'] }),
+  })
   return render(
     <QueryClientProvider client={client}>
-      <ChannelsProvider>
-        <ChannelMutateDrawer
-          open
-          onOpenChange={vi.fn()}
-          currentRow={currentRow}
-        />
-      </ChannelsProvider>
+      <RouterContextProvider router={router}>
+        <ChannelsProvider>
+          <ChannelMutateDrawer
+            open
+            onOpenChange={vi.fn()}
+            currentRow={currentRow}
+          />
+        </ChannelsProvider>
+      </RouterContextProvider>
     </QueryClientProvider>
   )
 }
@@ -195,6 +217,38 @@ test('non-root admin create flow restricts providers, shows allowed domains, hid
   await user.click(screen.getByRole('button', { name: 'Change provider' }))
   await user.click(screen.getByRole('option', { name: 'AWS Built-in #33' }))
   expect(screen.queryByLabelText(/^Base URL/)).not.toBeInTheDocument()
+})
+
+test('non-root admin edit keeps groups read-only and root can change them', async () => {
+  const groupsInput = () =>
+    screen.findByRole('combobox', {
+      name: 'Please Select user groups that can access this channel.',
+    })
+
+  renderDrawer(existingChannel)
+  expect(await groupsInput()).toBeDisabled()
+  expect(
+    screen.getByText(
+      'Only root can change groups. Contact root to start or move dispatch.'
+    )
+  ).toBeInTheDocument()
+
+  cleanup()
+  client.clear()
+  const auth = useAuthStore.getState().auth
+  useAuthStore.setState({
+    auth: {
+      ...auth,
+      user: { id: 1, username: 'root', role: ROLE.SUPER_ADMIN },
+    },
+  })
+  renderDrawer(existingChannel)
+  expect(await groupsInput()).toBeEnabled()
+  expect(
+    screen.queryByText(
+      'Only root can change groups. Contact root to start or move dispatch.'
+    )
+  ).not.toBeInTheDocument()
 })
 
 test('non-root admin edit locks Proxy Address after creation', async () => {

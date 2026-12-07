@@ -538,6 +538,18 @@ const AUDIT_TEMPLATES: Record<string, string> = {
     'Applied upstream model changes to channel (ID: {{id}})',
   'channel.upstream_apply_all':
     'Applied upstream model changes to {{count}} channels',
+  // Supplier admin channel reads (the backend records these for admins only)
+  'channel.list': 'Viewed the channel list',
+  'channel.search': 'Searched channels',
+  'channel.view': 'Viewed channel details (ID: {{id}})',
+  'channel.test': 'Tested channel (ID: {{id}})',
+  'channel.balance_update': 'Refreshed channel balance (ID: {{id}})',
+  'channel.fetch_models': 'Fetched upstream models for channel (ID: {{id}})',
+  'channel.plugin_credentials_view':
+    'Viewed plugin credential status for channel (ID: {{id}})',
+  'channel.codex_usage_view': 'Viewed Codex usage for channel (ID: {{id}})',
+  'channel.ollama_version': 'Checked Ollama version for channel (ID: {{id}})',
+  read: 'Viewed {{route}}',
   // Redemption codes
   'redemption.create':
     'Created {{count}} redemption codes named {{name}} ({{quota}} each)',

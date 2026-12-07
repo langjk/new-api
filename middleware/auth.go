@@ -94,9 +94,10 @@ func authHelper(c *gin.Context, minRole int) {
 	// 管理/root 写操作审计兜底：内聚在鉴权链路里，保证任何经过 AdminAuth/RootAuth
 	// 的写接口都会自动留痕（无需在路由上单独挂审计中间件，避免漏挂）。
 	// handler 内手动埋点者会设置 ContextKeyAuditLogged，finishAdminAudit 据此跳过。
+	// 供应商管理员（非 Root 的 admin）的每个请求都留痕，包括读请求和个人接口。
 	var auditWriter *auditResponseWriter
-	if minRole >= common.RoleAdminUser {
-		auditWriter = beginAdminAudit(c)
+	if minRole >= common.RoleAdminUser || user.Role == common.RoleAdminUser {
+		auditWriter = beginAdminAudit(c, user.Role == common.RoleAdminUser)
 	}
 
 	c.Next()

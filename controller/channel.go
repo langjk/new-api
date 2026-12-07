@@ -1201,6 +1201,12 @@ func AddChannel(c *gin.Context) {
 		"type":  addChannelRequest.Channel.Type,
 		"count": len(channels),
 		"ids":   ids,
+		"group": addChannelRequest.Channel.Group,
+	}
+	// A model mapping is copied to downstream channels; record it so a
+	// supplier mapping one model to another is visible and alertable.
+	if mapping := normalizedOptionalText(addChannelRequest.Channel.ModelMapping); mapping != "" {
+		createAudit["model_mapping"] = truncateAuditIdentifier(mapping, 1000)
 	}
 	if baseURLFromPluginDefault {
 		createAudit["base_url_source"] = "plugin_default"
@@ -1775,24 +1781,16 @@ func UpdateChannel(c *gin.Context) {
 	if keyChanged {
 		service.RevokeRemovedChannelCredentials(originChannel, keyBefore, keyAfter)
 	}
-	// 记录变更的字段名（语言无关的字段标识），密钥仅记录"已更换"绝不记录内容。
-	changedFields := make([]string, 0)
-	if channel.Models != originChannel.Models {
-		changedFields = append(changedFields, "models")
-	}
-	if channel.Group != originChannel.Group {
-		changedFields = append(changedFields, "group")
-	}
-	if channel.Type != originChannel.Type {
-		changedFields = append(changedFields, "type")
-	}
-	if keyChanged {
-		changedFields = append(changedFields, "key")
-	}
+	// Update reloaded the stored row, so this compares what was stored before
+	// and after the edit. A key is recorded as changed, never by its content.
+	changedFields, changes := channelAuditChanges(originChannel, &channel.Channel, keyChanged)
 	updateAudit := map[string]any{
 		"id":             channel.Id,
 		"name":           channel.Name,
 		"changed_fields": changedFields,
+	}
+	if len(changes) > 0 {
+		updateAudit["changes"] = changes
 	}
 	recordManageAudit(c, "channel.update", updateAudit)
 	if err := model.AnnotateChannelCreators([]*model.Channel{&channel.Channel}); err != nil {
@@ -1825,6 +1823,12 @@ func UpdateChannelStatus(c *gin.Context) {
 		common.ApiErrorT(c, "Invalid parameters")
 		return
 	}
+	// The previous status tells a re-enable of a channel the system disabled
+	// apart from undoing a manual disable.
+	fromStatus := common.ChannelStatusUnknown
+	if previous, err := model.GetChannelById(id, false); err == nil {
+		fromStatus = previous.Status
+	}
 	changed := model.UpdateChannelStatus(id, "", req.Status, "manual operation")
 	if changed {
 		model.InitChannelCache()
@@ -1833,9 +1837,10 @@ func UpdateChannelStatus(c *gin.Context) {
 		}
 	}
 	recordManageAudit(c, "channel.status_update", map[string]any{
-		"id":      id,
-		"status":  req.Status,
-		"changed": changed,
+		"id":          id,
+		"status":      req.Status,
+		"from_status": fromStatus,
+		"changed":     changed,
 	})
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
@@ -1853,13 +1858,25 @@ func BatchUpdateChannelStatus(c *gin.Context) {
 	if !callerOwnsChannels(c, req.Ids...) {
 		return
 	}
+	var autoDisabledIDs []int
+	if req.Status == common.ChannelStatusEnabled {
+		err := model.DB.Model(&model.Channel{}).
+			Where("id IN ? AND status = ?", req.Ids, common.ChannelStatusAutoDisabled).
+			Pluck("id", &autoDisabledIDs).Error
+		if err != nil {
+			common.ApiError(c, err)
+			return
+		}
+	}
 	changedCount := 0
-	var disabledIDs []int
+	var disabledIDs, reenabledIDs []int
 	for _, id := range req.Ids {
 		if model.UpdateChannelStatus(id, "", req.Status, "manual batch operation") {
 			changedCount++
 			if req.Status != common.ChannelStatusEnabled {
 				disabledIDs = append(disabledIDs, id)
+			} else if slices.Contains(autoDisabledIDs, id) {
+				reenabledIDs = append(reenabledIDs, id)
 			}
 		}
 	}
@@ -1869,11 +1886,16 @@ func BatchUpdateChannelStatus(c *gin.Context) {
 	if len(disabledIDs) > 0 {
 		closeActiveChannelWebSockets(disabledIDs)
 	}
-	recordManageAudit(c, "channel.status_update_batch", map[string]any{
-		"count":  changedCount,
-		"total":  len(req.Ids),
-		"status": req.Status,
-	})
+	batchAudit := map[string]any{
+		"count":                         changedCount,
+		"total":                         len(req.Ids),
+		"status":                        req.Status,
+		"reenabled_auto_disabled_count": len(reenabledIDs),
+	}
+	if len(reenabledIDs) > 0 {
+		batchAudit["reenabled_auto_disabled_ids"] = reenabledIDs[:min(len(reenabledIDs), 100)]
+	}
+	recordManageAudit(c, "channel.status_update_batch", batchAudit)
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"message": "",

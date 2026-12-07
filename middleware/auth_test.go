@@ -435,6 +435,80 @@ func middlewareBearerRequest(router *gin.Engine, path, token string) *httptest.R
 	return response
 }
 
+func TestSupplierAdminRequestsAreAudited(t *testing.T) {
+	setupDashboardAuthMiddlewareTest(t)
+	gin.SetMode(gin.TestMode)
+	supplierReadMu.Lock()
+	supplierReadWindows = make(map[string]*supplierReadWindow)
+	supplierReadMu.Unlock()
+
+	supplier := createMiddlewarePATUser(t, "audited-supplier", "audited-supplier-legacy")
+	require.NoError(t, model.DB.Model(supplier).Update("role", common.RoleAdminUser).Error)
+	root := createMiddlewarePATUser(t, "audited-root", "audited-root-legacy")
+	require.NoError(t, model.DB.Model(root).Update("role", common.RoleRootUser).Error)
+	session := func(user *model.User) string {
+		bundle, err := service.CreateLoginSession(user.Id, "password", "127.0.0.1", "supplier-audit-test")
+		require.NoError(t, err)
+		return bundle.AccessToken
+	}
+	supplierToken, rootToken := session(supplier), session(root)
+
+	listFails := false
+	router := gin.New()
+	router.GET("/api/channel/", AdminAuth(), func(c *gin.Context) {
+		c.JSON(http.StatusOK, gin.H{"success": !listFails})
+	})
+	router.GET("/api/channel/:id", AdminAuth(), func(c *gin.Context) { c.JSON(http.StatusOK, gin.H{"success": true}) })
+	router.GET("/api/user/self", UserAuth(), func(c *gin.Context) { c.JSON(http.StatusOK, gin.H{"success": true}) })
+	actionsOf := func(userID int) []string {
+		var audits []model.AuditLog
+		require.NoError(t, model.LOG_DB.Where("user_id = ? AND category = ?", userID, model.AuditCategoryOperation).Order("id").Find(&audits).Error)
+		actions := make([]string, 0, len(audits))
+		for _, audit := range audits {
+			actions = append(actions, audit.Action)
+		}
+		return actions
+	}
+
+	for _, path := range []string{"/api/channel/", "/api/channel/", "/api/channel/7", "/api/channel/7", "/api/user/self"} {
+		require.Equal(t, http.StatusOK, middlewareBearerRequest(router, path, supplierToken).Code, path)
+	}
+	listFails = true
+	require.Equal(t, http.StatusOK, middlewareBearerRequest(router, "/api/channel/", supplierToken).Code)
+	assert.Equal(t, []string{"channel.list", "channel.view", "channel.view", "read", "channel.list"}, actionsOf(supplier.Id),
+		"a repeated list read is written once per window, object reads and failed reads every time")
+
+	var failedList model.AuditLog
+	require.NoError(t, model.LOG_DB.Where("user_id = ? AND action = ?", supplier.Id, "channel.list").Order("id desc").First(&failedList).Error)
+	assert.False(t, failedList.Success)
+	assert.Equal(t, common.RoleAdminUser, failedList.ActorRole)
+
+	require.Equal(t, http.StatusOK, middlewareBearerRequest(router, "/api/channel/", rootToken).Code)
+	assert.Empty(t, actionsOf(root.Id), "root reads are not written by the supplier audit")
+}
+
+func TestClaimSupplierReadAuditWindow(t *testing.T) {
+	supplierReadMu.Lock()
+	supplierReadWindows = make(map[string]*supplierReadWindow)
+	supplierReadMu.Unlock()
+	start := time.Unix(1700000000, 0)
+	key := "2 GET /api/channel/"
+
+	write, suppressed := claimSupplierReadAudit(key, start)
+	assert.True(t, write)
+	assert.Zero(t, suppressed)
+	for _, offset := range []time.Duration{time.Second, 4 * time.Minute} {
+		write, _ = claimSupplierReadAudit(key, start.Add(offset))
+		assert.False(t, write, "inside the window at %s", offset)
+	}
+	write, suppressed = claimSupplierReadAudit(key, start.Add(supplierReadDedupeWindow))
+	assert.True(t, write)
+	assert.Equal(t, 2, suppressed, "the next written read carries the reads omitted since the last one")
+	write, suppressed = claimSupplierReadAudit("3 GET /api/channel/", start.Add(time.Second))
+	assert.True(t, write, "another supplier has its own window")
+	assert.Zero(t, suppressed)
+}
+
 func TestUserAuthAppliesAccessTokenRouteRules(t *testing.T) {
 	setupDashboardAuthMiddlewareTest(t)
 	gin.SetMode(gin.TestMode)
