@@ -6,11 +6,9 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"math"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -26,10 +24,10 @@ import (
 )
 
 const (
-	SecuritySeverityCritical = "critical"
-	SecuritySeverityHigh     = "high"
-	SecuritySeverityMedium   = "medium"
-	SecuritySeverityInfo     = "info"
+	SecuritySeverityCritical = model.AuditSeverityCritical
+	SecuritySeverityHigh     = model.AuditSeverityHigh
+	SecuritySeverityMedium   = model.AuditSeverityMedium
+	SecuritySeverityInfo     = model.AuditSeverityInfo
 
 	securityAlertQueueCapacity      = 256
 	securityMaxTrackedLoginEntries  = 4096
@@ -145,7 +143,7 @@ func (e *securityAlertEngine) handle(entry model.AuditLog) {
 	envURL, envSecret := system_setting.EnvSecurityAlertWebhook()
 	envForced := envURL != ""
 
-	action := resolveAuditAction(entry)
+	action := model.ResolveAuditAction(entry)
 	params := sanitizeAuditParams(entry.Other.Op)
 	severity, rule, burstCount, windowMin, shouldAlert := e.evaluate(entry, action, params, cfg)
 
@@ -221,7 +219,7 @@ func (e *securityAlertEngine) evaluate(
 	cfg system_setting.SecurityAlertSetting,
 ) (severity string, rule string, burstCount int, windowMin int, shouldAlert bool) {
 	// 1. Failure burst detection (login failures, step-up failures, 403 probes, invalid payment webhooks).
-	if isBurstMonitoredFailure(action, entry.Success) {
+	if model.IsBurstMonitoredAuditFailure(action, entry.Success) {
 		count, triggered := e.recordFailureAndCheckBurst(action, entry.Ip, cfg.AuthFailureThreshold, cfg.AuthFailureWindowMinutes)
 		if cfg.AlertOnAuthFailures && triggered {
 			return SecuritySeverityHigh, "failure_burst", count, cfg.AuthFailureWindowMinutes, true
@@ -245,23 +243,11 @@ func (e *securityAlertEngine) evaluate(
 	}
 
 	// 3. P0 sensitive operations.
-	if sev, p0Rule, ok := classifyP0Operation(entry, action, params, cfg.QuotaAlertThreshold); ok {
+	if sev, p0Rule, ok := model.ClassifyAuditOperation(entry, action, params, cfg.QuotaAlertThreshold); ok {
 		return sev, p0Rule, 0, 0, cfg.AlertOnP0Operations
 	}
 
 	return SecuritySeverityInfo, "audit", 0, 0, false
-}
-
-func isBurstMonitoredFailure(action string, success bool) bool {
-	if success {
-		return false
-	}
-	switch action {
-	case "login.failed", "user.security_verify_failed", "authz.denied", "payment.webhook_invalid":
-		return true
-	default:
-		return false
-	}
 }
 
 func (e *securityAlertEngine) recordFailureAndCheckBurst(action, ip string, threshold, windowMinutes int) (int, bool) {
@@ -338,197 +324,6 @@ func (e *securityAlertEngine) checkAndRecordAdminLogin(userID int, ip, userAgent
 	seenAt, existed := e.knownLogins[key]
 	e.knownLogins[key] = now
 	return !existed || now.Sub(seenAt) > retention
-}
-
-func classifyP0Operation(entry model.AuditLog, action string, params map[string]any, quotaThreshold int64) (string, string, bool) {
-	switch action {
-	// Direct credential disclosure
-	case "channel.key_view", "token.key_view_batch":
-		return SecuritySeverityCritical, "secret_disclosure", true
-
-	// User privilege, lifecycle, and MFA/Passkey weakening
-	case "user.delete", "user.2fa_disable", "user.reset_passkey", "user.binding_clear":
-		return SecuritySeverityCritical, "privilege_account_change", true
-	case "user.create":
-		return SecuritySeverityHigh, "admin_user_create", true
-	case "user.manage":
-		return SecuritySeverityCritical, "privilege_account_change", true
-	case "user.update":
-		if isTruthyParam(params["password_reset"]) || isTruthyParam(params["admin_permissions_updated"]) || hasParam(params, "role") {
-			return SecuritySeverityCritical, "privilege_account_change", true
-		}
-		return "", "", false
-	case "user.2fa_disable_self", "user.password_reset":
-		return SecuritySeverityHigh, "account_security_change", true
-	case "user.password_change":
-		if entry.ActorRole >= common.RoleAdminUser {
-			return SecuritySeverityCritical, "admin_password_change", true
-		}
-		return "", "", false
-
-	// Access token (PAT) issuance / permission expansion
-	case "access_token.generate", "access_token.update":
-		if entry.ActorRole >= common.RoleAdminUser {
-			return SecuritySeverityCritical, "admin_access_token_change", true
-		}
-		return "", "", false
-
-	// Quota / financial mutations
-	case "user.quota_add", "user.quota_subtract", "user.quota_override", "user.topup_complete", "redemption.create":
-		amount, known := extractQuotaDelta(action, params)
-		if quotaThreshold == 0 || !known || amount >= quotaThreshold {
-			return SecuritySeverityCritical, "quota_mutation", true
-		}
-		return "", "", false
-
-	// System settings & security configuration
-	case "option.update":
-		optKey := paramString(params["key"])
-		if strings.HasPrefix(optKey, system_setting.SecurityAlertOptionPrefix) {
-			return SecuritySeverityCritical, "security_alert_config_change", true
-		}
-		if isCriticalOptionKey(optKey) {
-			return SecuritySeverityCritical, "critical_option_change", true
-		}
-		return "", "", false
-	case "option.passkey_domains", "option.passkey_domains_confirmed", "option.passkey_domains_blocked",
-		"option.payment_compliance", "option.reset_ratio", "option.request_policy", "option.model_pricing":
-		return SecuritySeverityHigh, "critical_option_change", true
-
-	// OAuth providers, executable plugins, network egress / routing, bulk destruction & exfiltration
-	case "custom_oauth.create", "custom_oauth.update", "custom_oauth.delete":
-		return SecuritySeverityCritical, "oauth_provider_change", true
-	case "plugin.task_upload", "plugin.task_activate", "plugin.task_status", "plugin.task_delete", "plugin.request_update":
-		return SecuritySeverityCritical, "plugin_change", true
-	case "proxy_pool.update", "dispatcher.config_update", "dispatcher.import_config":
-		return SecuritySeverityHigh, "infrastructure_change", true
-	case "channel.delete_batch", "channel.delete_disabled", "performance.clear_logs", "log.cleanup_start":
-		return SecuritySeverityHigh, "bulk_destructive_operation", true
-	case "log.export":
-		return SecuritySeverityHigh, "sensitive_data_export", true
-	default:
-		return "", "", false
-	}
-}
-
-func isCriticalOptionKey(key string) bool {
-	if key == "" {
-		return false
-	}
-	exact := map[string]bool{
-		"PasswordLoginEnabled":           true,
-		"PasswordRegisterEnabled":        true,
-		"RegisterEnabled":                true,
-		"EmailVerificationEnabled":       true,
-		"EmailDomainRestrictionEnabled":  true,
-		"EmailAliasRestrictionEnabled":   true,
-		"EmailDomainWhitelist":           true,
-		"GitHubOAuthEnabled":             true,
-		"GitHubClientId":                 true,
-		"GitHubClientSecret":             true,
-		"LinuxDOOAuthEnabled":            true,
-		"LinuxDOClientId":                true,
-		"LinuxDOClientSecret":            true,
-		"TelegramOAuthEnabled":           true,
-		"TelegramBotToken":               true,
-		"WeChatAuthEnabled":              true,
-		"WeChatServerAddress":            true,
-		"WeChatServerToken":              true,
-		"TurnstileCheckEnabled":          true,
-		"TurnstileSiteKey":               true,
-		"TurnstileSecretKey":             true,
-		"ServerAddress":                  true,
-		"TaskPublicAddress":              true,
-		"WorkerUrl":                      true,
-		"WorkerValidKey":                 true,
-		"SMTPServer":                     true,
-		"SMTPToken":                      true,
-		"EmailProvider":                  true,
-		"ResendApiKey":                   true,
-		"PayAddress":                     true,
-		"CustomCallbackAddress":          true,
-		"EpayId":                         true,
-		"EpayKey":                        true,
-		"StripeApiSecret":                true,
-		"StripeWebhookSecret":            true,
-		"CreemApiKey":                    true,
-		"CreemWebhookSecret":             true,
-		"WaffoApiKey":                    true,
-		"WaffoPrivateKey":                true,
-		"WaffoPublicCert":                true,
-		"WaffoPancakePrivateKey":         true,
-		"TaskPluginEnabled":              true,
-		"ModelRequestRateLimitEnabled":   true,
-		"QuotaPerUnit":                   true,
-		"Price":                          true,
-		"ModelPrice":                     true,
-		"ModelRatio":                     true,
-		"GroupRatio":                     true,
-		"LogConsumeEnabled":              true,
-		"DataExportEnabled":              true,
-		"AutomaticDisableChannelEnabled": true,
-	}
-	if exact[key] {
-		return true
-	}
-	prefixes := []string{
-		"passkey.",
-		"oidc.",
-		"discord.",
-		"telegram.",
-		"fetch_setting.",
-		"payment_setting.",
-		"billing_setting.",
-		"security_alert.",
-		"request_plugin_setting.",
-	}
-	for _, prefix := range prefixes {
-		if strings.HasPrefix(key, prefix) {
-			return true
-		}
-	}
-	return false
-}
-
-func extractQuotaDelta(action string, params map[string]any) (int64, bool) {
-	switch action {
-	case "user.quota_add", "user.quota_subtract":
-		if v, ok := paramInt64(params["quota"]); ok {
-			return absInt64(v), true
-		}
-		if v, ok := paramInt64(params["requested_quota"]); ok {
-			return absInt64(v), true
-		}
-	case "user.quota_override":
-		from, okFrom := paramInt64(params["from"])
-		to, okTo := paramInt64(params["to"])
-		if okFrom && okTo {
-			return absInt64(to - from), true
-		}
-		if v, ok := paramInt64(params["requested_quota"]); ok {
-			return absInt64(v), true
-		}
-	case "redemption.create":
-		count, okCount := paramInt64(params["count"])
-		quotaRaw, okQuota := paramInt64(params["quota_raw"])
-		if okCount && okQuota && count > 0 && quotaRaw > 0 {
-			if count > math.MaxInt64/quotaRaw {
-				return math.MaxInt64, true
-			}
-			return count * quotaRaw, true
-		}
-	}
-	return 0, false
-}
-
-func absInt64(v int64) int64 {
-	if v < 0 {
-		if v == math.MinInt64 {
-			return math.MaxInt64
-		}
-		return -v
-	}
-	return v
 }
 
 func (e *securityAlertEngine) deliver(task securityAlertTask) {
@@ -641,7 +436,7 @@ func (e *securityAlertEngine) sendTest(actorName, ip string) (int, error) {
 func renderSecurityAlertMessage(lang string, event SecurityAlertEvent) (string, string) {
 	actor := event.Username
 	if actor == "" {
-		if attempted := paramString(event.Params["attempted_username"]); attempted != "" {
+		if attempted := model.AuditParamString(event.Params["attempted_username"]); attempted != "" {
 			actor = attempted
 		} else if event.UserID > 0 {
 			actor = fmt.Sprintf("user#%d", event.UserID)
@@ -910,16 +705,6 @@ func sendEnvSecurityWebhook(webhookURL, secret string, payload SecurityAlertWebh
 	return nil
 }
 
-func resolveAuditAction(entry model.AuditLog) string {
-	if entry.Action != "" {
-		return entry.Action
-	}
-	if entry.Other.Op != nil && entry.Other.Op.Action != "" {
-		return entry.Other.Op.Action
-	}
-	return entry.Category
-}
-
 var allowedKeyLikeAuditFields = map[string]bool{
 	"key":                   true,
 	"token_id":              true,
@@ -967,68 +752,4 @@ func isBlockedAuditParamKey(key string) bool {
 		}
 	}
 	return false
-}
-
-func paramString(v any) string {
-	switch x := v.(type) {
-	case string:
-		return x
-	case json.RawMessage:
-		var s string
-		if common.Unmarshal(x, &s) == nil {
-			return s
-		}
-		return strings.Trim(string(x), `"`)
-	default:
-		return ""
-	}
-}
-
-func paramInt64(v any) (int64, bool) {
-	switch x := v.(type) {
-	case int:
-		return int64(x), true
-	case int64:
-		return x, true
-	case int32:
-		return int64(x), true
-	case uint:
-		return int64(x), true
-	case uint64:
-		if x > math.MaxInt64 {
-			return math.MaxInt64, true
-		}
-		return int64(x), true
-	case float64:
-		return int64(x), true
-	case json.Number:
-		n, err := x.Int64()
-		return n, err == nil
-	case json.RawMessage:
-		n, err := strconv.ParseInt(strings.TrimSpace(string(x)), 10, 64)
-		return n, err == nil
-	default:
-		return 0, false
-	}
-}
-
-func isTruthyParam(v any) bool {
-	switch x := v.(type) {
-	case bool:
-		return x
-	case string:
-		return x == "true"
-	case json.RawMessage:
-		return strings.TrimSpace(string(x)) == "true"
-	default:
-		return false
-	}
-}
-
-func hasParam(params map[string]any, key string) bool {
-	if params == nil {
-		return false
-	}
-	_, ok := params[key]
-	return ok
 }

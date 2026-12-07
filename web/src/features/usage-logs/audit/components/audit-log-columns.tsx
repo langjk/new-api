@@ -26,6 +26,7 @@ import dayjs from '@/lib/dayjs'
 
 import type { AuditLog } from '../api'
 import { buildAuditDetails } from '../lib/audit-details'
+import { getAuditSeverityMeta } from '../lib/audit-severity'
 import { AuditLogDetailsDialog } from './audit-log-details-dialog'
 
 export function useAuditLogColumns(
@@ -44,6 +45,25 @@ export function useAuditLogColumns(
           </span>
         ),
         meta: { label: t('Time'), mobileTitle: true },
+      },
+      {
+        accessorKey: 'severity',
+        header: t('Severity'),
+        size: 86,
+        cell: ({ row }) => {
+          const meta = getAuditSeverityMeta(
+            row.original.severity,
+            row.original.success
+          )
+          return (
+            <StatusBadge
+              label={t(meta.labelKey)}
+              variant={meta.variant}
+              copyable={false}
+            />
+          )
+        },
+        meta: { label: t('Severity') },
       },
     ]
     if (!accessOnly) {

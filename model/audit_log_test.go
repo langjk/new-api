@@ -139,3 +139,55 @@ ORDER BY index_column.ordinal_position
 		})
 	}
 }
+
+func TestAuditLogSeverityClassificationAndFilters(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	require.NoError(t, err)
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, sqlDB.Close()) })
+
+	previousType := common.LogDatabaseType()
+	previousLogDB := LOG_DB
+	common.SetLogDatabaseType(common.DatabaseTypeSQLite)
+	LOG_DB = db
+	t.Cleanup(func() {
+		common.SetLogDatabaseType(previousType)
+		LOG_DB = previousLogDB
+	})
+	require.NoError(t, MigrateAuditLogs())
+
+	// Persist records via RecordAuditLog so severity is automatically classified.
+	RecordAuditLog(nil, AuditLog{EventId: "ev-critical", CreatedAt: 500, UserId: 1, ActorRole: common.RoleRootUser, Category: AuditCategoryOperation, Action: "channel.key_view", Success: true})
+	RecordAuditLog(nil, AuditLog{EventId: "ev-high", CreatedAt: 400, UserId: 1, ActorRole: common.RoleRootUser, Category: AuditCategoryOperation, Action: "log.export", Success: true})
+	RecordAuditLog(nil, AuditLog{EventId: "ev-medium", CreatedAt: 300, UserId: 1, ActorRole: common.RoleCommonUser, Category: AuditCategoryLogin, Action: "login.failed", Success: false})
+	RecordAuditLog(nil, AuditLog{EventId: "ev-info-pat", CreatedAt: 200, UserId: 1, ActorRole: common.RoleCommonUser, Category: AuditCategoryAccessToken, Action: "access_token.request", Success: true})
+	// Simulate a pre-migration historical row with empty severity.
+	require.NoError(t, db.Create(&AuditLog{EventId: "ev-legacy", CreatedAt: 100, UserId: 1, ActorRole: common.RoleCommonUser, Category: AuditCategoryLogin, Action: "login", Success: true}).Error)
+
+	// Excluding access_token hides high-frequency PAT calls while retaining core events.
+	core, total, err := GetAuditLogs(AuditLogFilter{ExcludeCategory: AuditCategoryAccessToken}, 0, 20, common.RoleRootUser)
+	require.NoError(t, err)
+	assert.EqualValues(t, 4, total)
+	require.Len(t, core, 4)
+	assert.Equal(t, []string{"ev-critical", "ev-high", "ev-medium", "ev-legacy"}, []string{core[0].EventId, core[1].EventId, core[2].EventId, core[3].EventId})
+	assert.Equal(t, []string{AuditSeverityCritical, AuditSeverityHigh, AuditSeverityMedium, AuditSeverityInfo}, []string{core[0].Severity, core[1].Severity, core[2].Severity, core[3].Severity})
+
+	// High & above returns only critical and high records.
+	highPlus, total, err := GetAuditLogs(AuditLogFilter{Severities: []string{AuditSeverityCritical, AuditSeverityHigh}}, 0, 20, common.RoleRootUser)
+	require.NoError(t, err)
+	assert.EqualValues(t, 2, total)
+	assert.Equal(t, []string{"ev-critical", "ev-high"}, []string{highPlus[0].EventId, highPlus[1].EventId})
+
+	// Filtering for info includes both classified info rows and legacy empty-severity rows.
+	infoRows, total, err := GetAuditLogs(AuditLogFilter{Severities: []string{AuditSeverityInfo}}, 0, 20, common.RoleRootUser)
+	require.NoError(t, err)
+	assert.EqualValues(t, 2, total)
+	assert.Equal(t, []string{"ev-info-pat", "ev-legacy"}, []string{infoRows[0].EventId, infoRows[1].EventId})
+
+	parsed, ok := ParseAuditSeverities("critical, high, critical")
+	assert.True(t, ok)
+	assert.Equal(t, []string{AuditSeverityCritical, AuditSeverityHigh}, parsed)
+	_, ok = ParseAuditSeverities("critical,invalid")
+	assert.False(t, ok)
+}

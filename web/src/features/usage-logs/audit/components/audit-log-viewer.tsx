@@ -28,6 +28,7 @@ import { requireServerSuccess } from '@/lib/server-error-message'
 import { useAuthStore } from '@/stores/auth-store'
 
 import { getAuditLogs, type AuditFilters, type AuditLog } from '../api'
+import { getAuditSeverityMeta } from '../lib/audit-severity'
 import { useAuditLogColumns } from './audit-log-columns'
 import { AuditLogFilterBar } from './audit-log-filter-bar'
 
@@ -44,10 +45,18 @@ export function AuditLogViewer(props: {
   const { t } = useTranslation()
   const userId = useAuthStore((state) => state.auth.user?.id)
   const [filters, setFilters] = useState<AuditFilters>({ p: 1, page_size: 20 })
+  const defaultCategoryMode = props.accessOnly ? 'access_token' : 'core'
+  const [categoryMode, setCategoryMode] = useState<string>(defaultCategoryMode)
   const defaultTokenScope = props.defaultTokenScope ?? 'all'
   const [tokenScope, setTokenScope] = useState<string>(defaultTokenScope)
-  const params = { ...filters }
-  if (props.accessOnly) params.category = 'access_token'
+  const params: AuditFilters = { ...filters }
+  if (props.accessOnly) {
+    params.category = 'access_token'
+  } else if (categoryMode === 'core') {
+    params.exclude_category = 'access_token'
+  } else if (categoryMode !== 'all') {
+    params.category = categoryMode
+  }
   if (tokenScope === 'current') params.token_ref = props.currentTokenRef
   if (tokenScope === 'historical') {
     params.exclude_token_ref = props.currentTokenRef
@@ -123,6 +132,16 @@ export function AuditLogViewer(props: {
         className='h-auto min-h-0 flex-1'
         applyHeaderSize
         getColumnClassName={() => 'py-2'}
+        getRowClassName={(row, { isMobile }) => {
+          const meta = getAuditSeverityMeta(
+            row.original.severity,
+            row.original.success
+          )
+          return (
+            (isMobile ? meta.mobileRowClassName : meta.rowClassName) ||
+            undefined
+          )
+        }}
         tableClassName='[&_[data-slot=table]]:text-[13px] [&_[data-slot=table]_td]:text-[13px] [&_[data-slot=table]_td_*]:text-[13px] [&_[data-slot=table]_th]:text-[13px] [&_[data-slot=table]_th_*]:text-[13px]'
         toolbar={
           <div className='shrink-0 space-y-2'>
@@ -132,6 +151,12 @@ export function AuditLogViewer(props: {
               onChange={update}
               scope={props.scope}
               accessOnly={props.accessOnly}
+              categoryMode={categoryMode}
+              defaultCategoryMode={defaultCategoryMode}
+              onCategoryModeChange={(value) => {
+                setCategoryMode(value)
+                update({})
+              }}
               tokenScope={tokenScope}
               defaultTokenScope={defaultTokenScope}
               currentTokenRef={props.currentTokenRef}
@@ -144,6 +169,7 @@ export function AuditLogViewer(props: {
                 if (!invalidRange && canQuery) void query.refetch()
               }}
               onReset={() => {
+                setCategoryMode(defaultCategoryMode)
                 setTokenScope(defaultTokenScope)
                 setFilters({ p: 1, page_size: filters.page_size })
               }}

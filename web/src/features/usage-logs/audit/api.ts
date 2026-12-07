@@ -22,6 +22,8 @@ import type { ApiResponse } from '@/features/profile/types'
 import { api } from '@/lib/api'
 import { createServerError } from '@/lib/server-error-message'
 
+export type AuditSeverity = 'critical' | 'high' | 'medium' | 'info'
+
 export interface AuditLog {
   event_id: string
   user_id: number
@@ -29,6 +31,7 @@ export interface AuditLog {
   actor_role: number
   created_at: number
   category: string
+  severity?: AuditSeverity | string
   action: string
   token_ref: string
   auth_method?: string
@@ -49,6 +52,8 @@ export interface AuditFilters {
   end_timestamp?: number
   success?: string
   category?: string
+  exclude_category?: string
+  severity?: string
   token_ref?: string
   exclude_token_ref?: string
   username?: string

@@ -132,7 +132,7 @@ function OptionCombobox(props: LegacyComboboxProps) {
       }}
       isItemEqualToValue={(item, value) => item.value === value.value}
     >
-      <div ref={anchor} className={cn('min-w-0', props.className)}>
+      <div ref={anchor} className={cn('h-8 min-w-0', props.className)}>
         <ComboboxInput
           ref={props.ref}
           id={props.id}
@@ -151,7 +151,7 @@ function OptionCombobox(props: LegacyComboboxProps) {
             props.searchPlaceholder ?? props.placeholder ?? t('Search...')
           }
           triggerAriaLabel={props['aria-label'] ?? t('Open')}
-          className='h-full min-h-8 w-full'
+          className='h-full w-full'
         >
           {props.showSelectedIcon && !open && selected?.icon && (
             <InputGroupAddon align='inline-start' aria-hidden='true'>

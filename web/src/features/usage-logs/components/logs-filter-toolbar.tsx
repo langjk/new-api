@@ -69,6 +69,8 @@ interface LogsFilterFieldProps {
 export function LogsFilterField(props: LogsFilterFieldProps) {
   return (
     <div
+      data-slot='logs-filter-field'
+      data-wide={props.wide ? 'true' : 'false'}
       className={cn(
         'min-w-0 [&_[data-slot=select-trigger]]:w-full [&_[data-slot=select-trigger]]:text-sm [&_[data-slot=select-value]]:leading-5',
         props.wide && 'sm:col-span-2',
@@ -242,6 +244,70 @@ export function LogsFilterToolbar<TData>(props: LogsFilterToolbarProps<TData>) {
     )
   }
 
+  const actionButtons = (
+    <>
+      {props.actionStart}
+      <Button
+        type='button'
+        variant='outline'
+        onClick={props.onReset}
+        disabled={!props.hasActiveFilters}
+      >
+        {t('Reset')}
+      </Button>
+      <Button
+        type='button'
+        onClick={props.onSearch}
+        disabled={props.searchLoading}
+      >
+        {props.searchLoading && <Loader2 className='animate-spin' />}
+        {t('Search')}
+      </Button>
+      {props.actionEnd}
+      <DataTableViewOptions table={props.table} />
+    </>
+  )
+
+  if (props.stats == null) {
+    return (
+      <div
+        className={cn(
+          'bg-card/50 rounded-lg border p-2.5 sm:p-3',
+          props.className
+        )}
+      >
+        <div
+          data-slot='logs-filter-compact-row'
+          className={cn(
+            'flex flex-wrap items-center gap-2',
+            '*:data-[slot=logs-filter-field]:max-sm:w-full',
+            '*:data-[wide=false]:sm:w-40',
+            '*:data-[wide=true]:sm:max-w-96 *:data-[wide=true]:sm:min-w-56 *:data-[wide=true]:sm:flex-[1_1_18rem]'
+          )}
+        >
+          {props.primaryFilters}
+          <div className='ms-auto flex shrink-0 flex-wrap items-center justify-end gap-1.5 sm:gap-2'>
+            {advancedToggle}
+            {actionButtons}
+          </div>
+        </div>
+
+        {advancedOpen && props.advancedFilters && (
+          <div
+            data-slot='logs-filter-advanced'
+            className={cn(
+              'border-border/60 mt-2 flex flex-wrap items-center gap-2 border-t pt-2',
+              '*:data-[slot=logs-filter-field]:max-sm:w-full',
+              '*:data-[slot=logs-filter-field]:sm:w-48'
+            )}
+          >
+            {props.advancedFilters}
+          </div>
+        )}
+      </div>
+    )
+  }
+
   return (
     <div
       className={cn(
@@ -249,7 +315,7 @@ export function LogsFilterToolbar<TData>(props: LogsFilterToolbarProps<TData>) {
         props.className
       )}
     >
-      <div className='flex flex-wrap items-start gap-2'>
+      <div className='flex flex-wrap items-center gap-2'>
         <div className='grid min-w-0 flex-1 grid-cols-1 gap-2 sm:grid-cols-[repeat(auto-fit,minmax(10rem,1fr))]'>
           {props.primaryFilters}
         </div>
@@ -261,7 +327,10 @@ export function LogsFilterToolbar<TData>(props: LogsFilterToolbarProps<TData>) {
       </div>
 
       {advancedOpen && props.advancedFilters && (
-        <div className='mt-2 grid grid-cols-1 gap-2 sm:grid-cols-[repeat(auto-fit,minmax(10rem,1fr))]'>
+        <div
+          data-slot='logs-filter-advanced'
+          className='mt-2 grid grid-cols-1 gap-2 sm:grid-cols-[repeat(auto-fit,minmax(10rem,1fr))]'
+        >
           {props.advancedFilters}
         </div>
       )}
@@ -269,25 +338,7 @@ export function LogsFilterToolbar<TData>(props: LogsFilterToolbarProps<TData>) {
       <div className='mt-2 flex flex-wrap items-center gap-2'>
         {props.stats}
         <div className='ms-auto flex flex-wrap items-center justify-end gap-1.5 sm:gap-2'>
-          {props.actionStart}
-          <Button
-            type='button'
-            variant='outline'
-            onClick={props.onReset}
-            disabled={!props.hasActiveFilters}
-          >
-            {t('Reset')}
-          </Button>
-          <Button
-            type='button'
-            onClick={props.onSearch}
-            disabled={props.searchLoading}
-          >
-            {props.searchLoading && <Loader2 className='animate-spin' />}
-            {t('Search')}
-          </Button>
-          {props.actionEnd}
-          <DataTableViewOptions table={props.table} />
+          {actionButtons}
         </div>
       </div>
     </div>

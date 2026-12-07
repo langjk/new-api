@@ -28,6 +28,7 @@ import {
   LogsFilterToolbar,
 } from '../../components/logs-filter-toolbar'
 import type { AuditFilters, AuditLog } from '../api'
+import { AUDIT_SEVERITY_FILTER_OPTIONS } from '../lib/audit-severity'
 
 function AuditFilterSelect(props: {
   label: string
@@ -56,6 +57,9 @@ export function AuditLogFilterBar(props: {
   onChange: (patch: Partial<AuditFilters>) => void
   scope: 'all' | 'self'
   accessOnly?: boolean
+  categoryMode: string
+  defaultCategoryMode: string
+  onCategoryModeChange: (value: string) => void
   tokenScope: string
   defaultTokenScope: string
   currentTokenRef?: string
@@ -91,18 +95,6 @@ export function AuditLogFilterBar(props: {
   )
   const mainFilters = (
     <>
-      <AuditFilterSelect
-        label={t('Result')}
-        value={props.filters.success ?? 'all'}
-        options={[
-          { value: 'all', label: t('All results') },
-          { value: 'true', label: t('Success') },
-          { value: 'false', label: t('Failed') },
-        ]}
-        onChange={(value) =>
-          props.onChange({ success: value === 'all' ? undefined : value })
-        }
-      />
       {props.accessOnly ? (
         <AuditFilterSelect
           label={t('Token scope')}
@@ -125,19 +117,41 @@ export function AuditLogFilterBar(props: {
       ) : (
         <AuditFilterSelect
           label={t('Category')}
-          value={props.filters.category ?? 'all'}
+          value={props.categoryMode}
           options={[
+            { value: 'core', label: t('Core audit') },
             { value: 'all', label: t('All categories') },
             { value: 'login', label: t('Login') },
             { value: 'security', label: t('Account security') },
             { value: 'operation', label: t('Operation audit') },
             { value: 'access_token', label: t('Access token calls') },
           ]}
-          onChange={(value) =>
-            props.onChange({ category: value === 'all' ? undefined : value })
-          }
+          onChange={props.onCategoryModeChange}
         />
       )}
+      <AuditFilterSelect
+        label={t('Severity')}
+        value={props.filters.severity ?? 'all'}
+        options={AUDIT_SEVERITY_FILTER_OPTIONS.map((option) => ({
+          value: option.value,
+          label: t(option.labelKey),
+        }))}
+        onChange={(value) =>
+          props.onChange({ severity: value === 'all' ? undefined : value })
+        }
+      />
+      <AuditFilterSelect
+        label={t('Result')}
+        value={props.filters.success ?? 'all'}
+        options={[
+          { value: 'all', label: t('All results') },
+          { value: 'true', label: t('Success') },
+          { value: 'false', label: t('Failed') },
+        ]}
+        onChange={(value) =>
+          props.onChange({ success: value === 'all' ? undefined : value })
+        }
+      />
     </>
   )
   const advancedFilters =
@@ -192,7 +206,8 @@ export function AuditLogFilterBar(props: {
     advancedCount +
     [
       props.filters.success,
-      props.filters.category,
+      props.filters.severity,
+      !props.accessOnly && props.categoryMode !== props.defaultCategoryMode,
       props.tokenScope !== props.defaultTokenScope,
     ].filter(Boolean).length
   const hasFilters =

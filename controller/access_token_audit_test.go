@@ -1357,3 +1357,35 @@ func TestSecurityMonitoringAuditBlindSpotsAndOptions(t *testing.T) {
 	assert.Contains(t, testRec.Body.String(), `"success":true`)
 	assert.Equal(t, 1, envWebhookHits)
 }
+
+func TestAuditLogSeverityAndExcludeCategoryFilters(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	user, token := setupAccessTokenAudit(t)
+	router := gin.New()
+	router.GET("/api/audit/self", middleware.UserAuth(), GetAuditLogs)
+
+	model.RecordAuditLog(nil, model.AuditLog{EventId: "api-crit", CreatedAt: 300, UserId: user.Id, ActorRole: user.Role, Category: model.AuditCategoryOperation, Action: "channel.key_view", Success: true})
+	model.RecordAuditLog(nil, model.AuditLog{EventId: "api-high", CreatedAt: 200, UserId: user.Id, ActorRole: user.Role, Category: model.AuditCategoryOperation, Action: "log.export", Success: true})
+	model.RecordAuditLog(nil, model.AuditLog{EventId: "api-pat", CreatedAt: 100, UserId: user.Id, ActorRole: user.Role, Category: model.AuditCategoryAccessToken, Action: "access_token.request", Success: true})
+
+	// exclude_category=access_token returns only non-PAT records with computed severity.
+	coreRes := auditRequest(router, http.MethodGet, "/api/audit/self?exclude_category=access_token", token)
+	require.Equal(t, http.StatusOK, coreRes.Code)
+	assert.Contains(t, coreRes.Body.String(), `"event_id":"api-crit"`)
+	assert.Contains(t, coreRes.Body.String(), `"severity":"critical"`)
+	assert.Contains(t, coreRes.Body.String(), `"event_id":"api-high"`)
+	assert.Contains(t, coreRes.Body.String(), `"severity":"high"`)
+	assert.NotContains(t, coreRes.Body.String(), `"event_id":"api-pat"`)
+
+	// severity=critical filters accurately.
+	critRes := auditRequest(router, http.MethodGet, "/api/audit/self?severity=critical", token)
+	require.Equal(t, http.StatusOK, critRes.Code)
+	assert.Contains(t, critRes.Body.String(), `"event_id":"api-crit"`)
+	assert.NotContains(t, critRes.Body.String(), `"event_id":"api-high"`)
+
+	// Invalid severity or exclude_category is rejected.
+	badSeverity := auditRequest(router, http.MethodGet, "/api/audit/self?severity=bogus", token)
+	assert.Contains(t, badSeverity.Body.String(), `"Invalid audit severity"`)
+	badExclude := auditRequest(router, http.MethodGet, "/api/audit/self?exclude_category=bogus", token)
+	assert.Contains(t, badExclude.Body.String(), `"Invalid audit filters"`)
+}

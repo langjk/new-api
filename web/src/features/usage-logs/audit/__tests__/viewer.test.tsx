@@ -892,3 +892,112 @@ it('mobile access history keeps pagination visible and puts result filters in a 
     }
   }
 })
+
+it('defaults to Core audit excluding access token calls, displays severity tiers, and filters and resets severity and category', async () => {
+  const get = vi.spyOn(api, 'get').mockResolvedValue({
+    data: {
+      success: true,
+      data: {
+        total: 2,
+        items: [
+          {
+            event_id: 'crit-1',
+            created_at: 1788600600,
+            username: 'root',
+            actor_role: 100,
+            category: 'operation',
+            severity: 'critical',
+            action: 'channel.key_view',
+            content: 'Viewed channel key',
+            other: {},
+            status: 200,
+            success: true,
+          },
+          {
+            event_id: 'high-1',
+            created_at: 1788600500,
+            username: 'root',
+            actor_role: 100,
+            category: 'operation',
+            severity: 'high',
+            action: 'log.export',
+            content: 'Exported system logs',
+            other: {},
+            status: 200,
+            success: true,
+          },
+        ],
+      },
+    },
+  })
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  })
+  render(
+    <QueryClientProvider client={client}>
+      <AuditLogViewer scope='all' />
+    </QueryClientProvider>
+  )
+  const user = userEvent.setup()
+
+  await waitFor(() =>
+    expect(get).toHaveBeenCalledWith('/api/audit', {
+      params: expect.objectContaining({ exclude_category: 'access_token' }),
+    })
+  )
+  expect(screen.getByRole('combobox', { name: 'Category' })).toHaveValue(
+    'Core audit'
+  )
+  const reset = screen.getByRole('button', { name: 'Reset' })
+  expect(reset).toBeDisabled()
+
+  const critRow = await screen.findByRole('row', { name: /Viewed channel key/ })
+  expect(critRow).toHaveTextContent('Critical')
+  expect(critRow).toHaveClass('bg-rose-50/50')
+  const highRow = screen.getByRole('row', { name: /Exported system logs/ })
+  expect(highRow).toHaveTextContent('High risk')
+  expect(highRow).toHaveClass('bg-amber-50/45')
+
+  await user.click(within(critRow).getByRole('button', { name: 'Details' }))
+  const dialog = await screen.findByRole('dialog', { name: 'Log Details' })
+  expect(within(dialog).getByText('Critical')).toBeVisible()
+  expect(within(dialog).getByText('Operation audit')).toBeVisible()
+  await user.keyboard('{Escape}')
+  await waitFor(() =>
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+  )
+
+  await user.click(screen.getByRole('combobox', { name: 'Severity' }))
+  await user.click(await screen.findByRole('option', { name: 'High & above' }))
+  await waitFor(() =>
+    expect(get).toHaveBeenLastCalledWith('/api/audit', {
+      params: expect.objectContaining({
+        exclude_category: 'access_token',
+        severity: 'critical,high',
+      }),
+    })
+  )
+
+  await user.click(screen.getByRole('combobox', { name: 'Category' }))
+  await user.click(
+    await screen.findByRole('option', { name: 'All categories' })
+  )
+  await waitFor(() => {
+    const lastParams = get.mock.lastCall?.[1]?.params as Record<string, unknown>
+    expect(lastParams).not.toHaveProperty('exclude_category')
+    expect(lastParams).not.toHaveProperty('category')
+    expect(lastParams.severity).toBe('critical,high')
+  })
+
+  expect(reset).toBeEnabled()
+  await user.click(reset)
+  await waitFor(() => {
+    const lastParams = get.mock.lastCall?.[1]?.params as Record<string, unknown>
+    expect(lastParams.exclude_category).toBe('access_token')
+    expect(lastParams).not.toHaveProperty('severity')
+  })
+  expect(screen.getByRole('combobox', { name: 'Category' })).toHaveValue(
+    'Core audit'
+  )
+  expect(reset).toBeDisabled()
+})

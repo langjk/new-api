@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -33,6 +34,7 @@ type AuditLog struct {
 	ActorRole  int        `json:"actor_role"` // Immutable role of the actor when the event began, not the log owner.
 	CreatedAt  int64      `json:"created_at" gorm:"type:bigint;index:idx_audit_user_time,priority:2;index:idx_audit_token_time,priority:2;index;index:idx_audit_time_event,priority:1"`
 	Category   string     `json:"category" gorm:"type:varchar(24);index"`
+	Severity   string     `json:"severity" gorm:"type:varchar(16);index"`
 	Action     string     `json:"action" gorm:"type:varchar(128)"`
 	TokenRef   string     `json:"token_ref" gorm:"type:varchar(64);index:idx_audit_token_time,priority:1"`
 	AuthMethod string     `json:"auth_method" gorm:"type:varchar(24)"`
@@ -52,6 +54,8 @@ type AuditLogFilter struct {
 	UserId          int
 	Username        string
 	Category        string
+	ExcludeCategory string
+	Severities      []string
 	TokenRef        string
 	ExcludeTokenRef string
 	RequestId       string
@@ -183,6 +187,9 @@ func normalizeAuditLogEntry(c *gin.Context, entry AuditLog) (context.Context, Au
 	if len(ua) > 512 {
 		entry.UserAgent = string(ua[:512])
 	}
+	if !ValidAuditSeverity(entry.Severity) {
+		entry.Severity = ClassifyAuditSeverity(entry)
+	}
 	return ctx, entry
 }
 
@@ -254,6 +261,16 @@ func GetAuditLogs(filter AuditLogFilter, start, limit, viewerRole int) ([]*Audit
 	if filter.Category != "" {
 		query = query.Where("category = ?", filter.Category)
 	}
+	if filter.ExcludeCategory != "" {
+		query = query.Where("category <> ?", filter.ExcludeCategory)
+	}
+	if len(filter.Severities) > 0 {
+		if slices.Contains(filter.Severities, AuditSeverityInfo) {
+			query = query.Where("(severity IN ? OR severity = '')", filter.Severities)
+		} else {
+			query = query.Where("severity IN ?", filter.Severities)
+		}
+	}
 	if filter.TokenRef != "" {
 		query = query.Where("token_ref = ?", filter.TokenRef)
 	}
@@ -287,6 +304,9 @@ func GetAuditLogs(filter AuditLogFilter, start, limit, viewerRole int) ([]*Audit
 		visibility = logOtherVisibilityAdmin
 	}
 	for _, entry := range logs {
+		if !ValidAuditSeverity(entry.Severity) {
+			entry.Severity = ClassifyAuditSeverity(*entry)
+		}
 		if visibility != logOtherVisibilityRoot {
 			entry.Other.RootInfo = nil
 		}
@@ -348,14 +368,17 @@ func MigrateAuditLogs() error {
 	if !common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
 		return LOG_DB.AutoMigrate(&AuditLog{})
 	}
-	return LOG_DB.Exec(`CREATE TABLE IF NOT EXISTS audit_logs (
+	if err := LOG_DB.Exec(`CREATE TABLE IF NOT EXISTS audit_logs (
 		id Int64 DEFAULT 0, event_id String, user_id Int64, username String, actor_role Int32,
-		created_at Int64, category String, action String, token_ref String,
+		created_at Int64, category String, severity String DEFAULT '', action String, token_ref String,
 		auth_method String, ip String, user_agent String, method String, route String,
 		status Int32, success UInt8, request_id String, content String, other JSON
 	) ENGINE = MergeTree()
 	PARTITION BY toYYYYMM(toDateTime(created_at))
-	ORDER BY (created_at, event_id)`).Error
+	ORDER BY (created_at, event_id)`).Error; err != nil {
+		return err
+	}
+	return LOG_DB.Exec(`ALTER TABLE audit_logs ADD COLUMN IF NOT EXISTS severity String DEFAULT ''`).Error
 }
 
 func ValidAuditCategory(category string) bool {

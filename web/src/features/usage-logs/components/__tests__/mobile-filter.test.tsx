@@ -43,7 +43,11 @@ import { api } from '@/lib/api'
 
 import { CommonLogsFilterBar } from '../common-logs-filter-bar'
 import { CompactDateTimeRangePicker } from '../compact-date-time-range-picker'
-import { LogsFilterToolbar } from '../logs-filter-toolbar'
+import {
+  LogsFilterField,
+  LogsFilterInput,
+  LogsFilterToolbar,
+} from '../logs-filter-toolbar'
 import { UsageLogsProvider } from '../usage-logs-provider'
 
 const captureDescriptor = Object.getOwnPropertyDescriptor(
@@ -250,6 +254,114 @@ it('places the end action between Search and View on desktop', () => {
     .getAllByRole('button')
     .map((button) => button.textContent)
   expect(names.slice(-4)).toEqual(['Reset', 'Search', 'Export', 'View'])
+})
+
+it('renders filters and actions on a single compact desktop row when stats are absent and expands advanced filters below', async () => {
+  function CompactDesktopFixture() {
+    const table = useReactTable({
+      data: [],
+      columns: [],
+      getCoreRowModel: getCoreRowModel(),
+    })
+    return (
+      <LogsFilterToolbar
+        table={table}
+        primaryFilters={
+          <>
+            <LogsFilterField wide>
+              <button type='button'>Date Range</button>
+            </LogsFilterField>
+            <LogsFilterField>
+              <LogsFilterInput aria-label='Result' />
+            </LogsFilterField>
+          </>
+        }
+        advancedFilters={
+          <LogsFilterField>
+            <LogsFilterInput aria-label='Username' />
+          </LogsFilterField>
+        }
+        hasActiveFilters={false}
+        onReset={() => {}}
+        onSearch={() => {}}
+      />
+    )
+  }
+
+  const user = userEvent.setup()
+  const { container } = render(<CompactDesktopFixture />)
+  const compactRow = container.querySelector(
+    '[data-slot="logs-filter-compact-row"]'
+  )
+  expect(compactRow).not.toBeNull()
+  expect(
+    within(compactRow as HTMLElement).getByRole('button', {
+      name: 'Date Range',
+    })
+  ).toBeVisible()
+  expect(
+    within(compactRow as HTMLElement).getByRole('button', { name: 'Expand' })
+  ).toBeVisible()
+  expect(
+    within(compactRow as HTMLElement).getByRole('button', { name: 'Search' })
+  ).toBeVisible()
+  expect(
+    container.querySelectorAll(
+      '[data-slot="logs-filter-field"][data-wide="true"]'
+    )
+  ).toHaveLength(1)
+  expect(
+    container.querySelectorAll(
+      '[data-slot="logs-filter-field"][data-wide="false"]'
+    )
+  ).toHaveLength(1)
+  expect(screen.queryByLabelText('Username')).not.toBeInTheDocument()
+
+  await user.click(screen.getByRole('button', { name: 'Expand' }))
+  const advancedRow = container.querySelector(
+    '[data-slot="logs-filter-advanced"]'
+  )
+  expect(advancedRow).not.toBeNull()
+  expect(
+    within(advancedRow as HTMLElement).getByLabelText('Username')
+  ).toBeVisible()
+})
+
+it('keeps the two-row desktop layout when stats are provided', () => {
+  function StatsDesktopFixture() {
+    const table = useReactTable({
+      data: [],
+      columns: [],
+      getCoreRowModel: getCoreRowModel(),
+    })
+    return (
+      <LogsFilterToolbar
+        table={table}
+        stats={<span>Usage stats</span>}
+        primaryFilters={
+          <LogsFilterField wide>
+            <button type='button'>Date Range</button>
+          </LogsFilterField>
+        }
+        advancedFilters={
+          <LogsFilterField>
+            <LogsFilterInput aria-label='Username' />
+          </LogsFilterField>
+        }
+        hasActiveFilters={false}
+        onReset={() => {}}
+        onSearch={() => {}}
+      />
+    )
+  }
+
+  const { container } = render(<StatsDesktopFixture />)
+  expect(
+    container.querySelector('[data-slot="logs-filter-compact-row"]')
+  ).toBeNull()
+  expect(screen.getByText('Usage stats')).toBeVisible()
+  expect(screen.getByRole('button', { name: 'Expand' })).toBeVisible()
+  expect(screen.getByRole('button', { name: 'Search' })).toBeVisible()
 })
 
 it('collapses only date and statistics while keeping the right-hand quick actions visible', async () => {

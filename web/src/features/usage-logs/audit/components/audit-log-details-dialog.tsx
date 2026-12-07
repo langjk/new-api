@@ -22,6 +22,7 @@ import { useTranslation } from 'react-i18next'
 
 import { Dialog } from '@/components/dialog'
 import { StatusBadge } from '@/components/status-badge'
+import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { getAccessTokenScopes } from '@/features/security/api'
 import dayjs from '@/lib/dayjs'
@@ -32,6 +33,10 @@ import {
 } from '../../components/dialogs/log-detail-layout'
 import type { AuditLog } from '../api'
 import { auditFieldLabel, buildAuditDetails } from '../lib/audit-details'
+import {
+  getAuditCategoryLabelKey,
+  getAuditSeverityMeta,
+} from '../lib/audit-severity'
 import { AuditDetailFields } from './audit-detail-fields'
 import { AuditDetailValue } from './audit-detail-value'
 
@@ -68,6 +73,11 @@ export function AuditLogDetailsDialog(props: { entry: AuditLog }) {
     props.entry.user_agent ||
     identifiers.length
   )
+  const severityMeta = getAuditSeverityMeta(
+    props.entry.severity,
+    props.entry.success
+  )
+  const categoryLabelKey = getAuditCategoryLabelKey(props.entry.category)
   return (
     <Dialog
       open={open}
@@ -95,6 +105,16 @@ export function AuditLogDetailsDialog(props: { entry: AuditLog }) {
           </p>
         )}
         <div className='flex flex-wrap items-center gap-2 text-xs'>
+          <StatusBadge
+            label={t(severityMeta.labelKey)}
+            variant={severityMeta.variant}
+            copyable={false}
+          />
+          {categoryLabelKey && (
+            <Badge variant='outline' className='font-normal'>
+              {t(categoryLabelKey)}
+            </Badge>
+          )}
           <StatusBadge
             label={props.entry.success ? t('Success') : t('Failed')}
             variant={props.entry.success ? 'success' : 'danger'}

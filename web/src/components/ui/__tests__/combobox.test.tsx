@@ -276,4 +276,32 @@ describe('selected option icons', () => {
     )
     expect(screen.queryByAltText('')).not.toBeInTheDocument()
   })
+
+  it('matches standard h-8 control height by default and allows explicit height overrides', () => {
+    const view = render(
+      <Combobox
+        options={options}
+        value='openai'
+        aria-label='Provider'
+        className='w-full'
+      />
+    )
+    const group = screen
+      .getByRole('combobox', { name: 'Provider' })
+      .closest('[data-slot="input-group"]')
+    expect(group).toHaveClass('h-full')
+    expect(group).not.toHaveClass('min-h-8')
+    expect(group?.parentElement).toHaveClass('h-8')
+
+    view.rerender(
+      <Combobox
+        options={options}
+        value='openai'
+        aria-label='Provider'
+        className='h-9 w-full'
+      />
+    )
+    expect(group?.parentElement).toHaveClass('h-9')
+    expect(group?.parentElement).not.toHaveClass('h-8')
+  })
 })
