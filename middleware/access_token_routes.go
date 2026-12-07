@@ -154,6 +154,7 @@ var accessTokenRouteRules = map[string]accessTokenRouteRule{
 	"PUT /api/dispatcher/config":                                 accessTokenScopeRule("option:write"),
 	"GET /api/dispatcher/status":                                 accessTokenScopeRule("option:read"),
 	"GET /api/dispatcher/sync-logs":                              accessTokenScopeRule("option:read"),
+	"GET /api/dispatcher/channel-sync-logs":                      accessTokenScopeRule("option:read"),
 	"POST /api/dispatcher/trigger":                               accessTokenScopeRule("option:write"),
 	"POST /api/dispatcher/downstreams/test":                      accessTokenScopeRule("option:write"),
 	"POST /api/dispatcher/import-config":                         accessTokenScopeRule("option:write"),

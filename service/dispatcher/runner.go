@@ -65,6 +65,7 @@ type UsageSyncReport struct {
 	DisabledDownstream int                                `json:"disabled_downstream"`
 	Reactivated        int                                `json:"reactivated"`
 	Downstreams        map[string]DownstreamUsageSyncStat `json:"downstreams,omitempty"`
+	ChannelLogs        []model.DispatchChannelSyncLog     `json:"-"`
 }
 
 type proxyPoolCache struct {
@@ -1540,8 +1541,111 @@ func (r *Runner) fetchUsageBatch(ctx context.Context, cfg model.DispatchConfig, 
 	return snapshot
 }
 
+func computeUsageSyncDelta(prev *int64, next *int64) int64 {
+	if next == nil {
+		return 0
+	}
+	if prev == nil {
+		return *next
+	}
+	return *next - *prev
+}
+
+func cloneInt64Ptr(v *int64) *int64 {
+	if v == nil {
+		return nil
+	}
+	c := *v
+	return &c
+}
+
+func cloneIntPtr(v *int) *int {
+	if v == nil {
+		return nil
+	}
+	c := *v
+	return &c
+}
+
+func banMetadataChanged(prevReason *string, nextReason *string, prevTime *int64, nextTime *int64) bool {
+	if nextReason != nil && strings.TrimSpace(*nextReason) != "" {
+		if prevReason == nil || strings.TrimSpace(*prevReason) != strings.TrimSpace(*nextReason) {
+			return true
+		}
+	}
+	if nextTime != nil && *nextTime > 0 {
+		if prevTime == nil || *prevTime != *nextTime {
+			return true
+		}
+	}
+	return false
+}
+
+func buildChannelSyncLog(
+	syncedAt int64,
+	channelID int,
+	downstream string,
+	downstreamGroup string,
+	remoteChannelID int,
+	sourceTable string,
+	prevQuota *int64,
+	prevBanReason *string,
+	prevBanTime *int64,
+	stats *ChannelStats,
+	eventOverride string,
+) (model.DispatchChannelSyncLog, bool) {
+	if stats == nil {
+		return model.DispatchChannelSyncLog{
+			SyncedAt:        syncedAt,
+			ChannelId:       channelID,
+			Downstream:      downstream,
+			DownstreamGroup: downstreamGroup,
+			RemoteChannelId: remoteChannelID,
+			SourceTable:     sourceTable,
+			Status:          model.DispatchSyncStatusFailed,
+			Event:           model.DispatchChannelEventFetchFailed,
+			PrevUsedQuota:   cloneInt64Ptr(prevQuota),
+			ErrorMessage:    "Failed to fetch downstream channel stats",
+		}, true
+	}
+	delta := computeUsageSyncDelta(prevQuota, stats.UsedQuota)
+	event := eventOverride
+	if event == "" {
+		switch {
+		case delta != 0:
+			event = model.DispatchChannelEventQuotaChanged
+		case banMetadataChanged(prevBanReason, stats.BanReason, prevBanTime, stats.BanTime):
+			event = model.DispatchChannelEventBanUpdated
+		default:
+			return model.DispatchChannelSyncLog{}, false
+		}
+	}
+	group := downstreamGroup
+	if group == "" {
+		group = stats.Group
+	}
+	return model.DispatchChannelSyncLog{
+		SyncedAt:          syncedAt,
+		ChannelId:         channelID,
+		Downstream:        downstream,
+		DownstreamGroup:   group,
+		RemoteChannelId:   remoteChannelID,
+		RemoteChannelName: stats.Name,
+		SourceTable:       sourceTable,
+		Status:            model.DispatchSyncStatusSuccess,
+		Event:             event,
+		PrevUsedQuota:     cloneInt64Ptr(prevQuota),
+		UsedQuota:         cloneInt64Ptr(stats.UsedQuota),
+		DeltaQuota:        delta,
+		RemoteStatus:      cloneIntPtr(stats.Status),
+		BanReason:         ptrStringValue(stats.BanReason),
+		BanTime:           cloneInt64Ptr(stats.BanTime),
+	}, true
+}
+
 func (r *Runner) UsageSync(ctx context.Context, cfg model.DispatchConfig, force bool, snapshot map[usageTarget]*ChannelStats) (UsageSyncReport, error) {
 	report := UsageSyncReport{}
+	syncedAt := time.Now().Unix()
 	dsMap := cfg.DownstreamMap()
 	enabledDS := make(map[string]bool)
 	for _, ds := range cfg.Downstreams {
@@ -1597,14 +1701,22 @@ func (r *Runner) UsageSync(ctx context.Context, cfg model.DispatchConfig, force 
 			}
 			observations[key] = stats
 			if stats == nil {
+				if entry, ok := buildChannelSyncLog(syncedAt, masterID, h.Downstream, h.DownstreamGroup, h.RemoteChannelId, "dispatch_history", h.UsedQuota, h.BanReason, h.BanTime, nil, ""); ok {
+					report.ChannelLogs = append(report.ChannelLogs, entry)
+				}
 				continue
 			}
 			stDead := stats.Status != nil && (*stats.Status == 2 || *stats.Status == 3) && !stats.ActivationPending
 			nextStatus := "ok"
+			eventOverride := ""
 			if stDead {
 				nextStatus = "dead"
+				eventOverride = model.DispatchChannelEventMarkedDead
 			}
 			_ = model.UpdateDispatchHistoryStats(h.Id, stats.UsedQuota, stats.BanReason, stats.BanTime, nextStatus)
+			if entry, ok := buildChannelSyncLog(syncedAt, masterID, h.Downstream, h.DownstreamGroup, h.RemoteChannelId, "dispatch_history", h.UsedQuota, h.BanReason, h.BanTime, stats, eventOverride); ok {
+				report.ChannelLogs = append(report.ChannelLogs, entry)
+			}
 		}
 
 		for _, leg := range legs {
@@ -1645,11 +1757,19 @@ func (r *Runner) UsageSync(ctx context.Context, cfg model.DispatchConfig, force 
 			}
 			observations[key] = stats
 			if stats == nil {
+				if entry, ok := buildChannelSyncLog(syncedAt, masterID, leg.Downstream, leg.DownstreamGroup, *rid, "dispatch", leg.UsedQuota, leg.BanReason, leg.BanTime, nil, ""); ok {
+					report.ChannelLogs = append(report.ChannelLogs, entry)
+				}
 				continue
 			}
 			_ = model.SetDispatchStats(masterID, leg.Downstream, leg.DownstreamGroup, stats.UsedQuota, stats.BanReason, stats.BanTime)
+			eventOverride := ""
 			if stats.Status != nil && (*stats.Status == 2 || *stats.Status == 3) && !stats.ActivationPending {
 				_ = model.MarkDispatchDead(masterID, leg.Downstream, leg.DownstreamGroup)
+				eventOverride = model.DispatchChannelEventMarkedDead
+			}
+			if entry, ok := buildChannelSyncLog(syncedAt, masterID, leg.Downstream, leg.DownstreamGroup, *rid, "dispatch", leg.UsedQuota, leg.BanReason, leg.BanTime, stats, eventOverride); ok {
+				report.ChannelLogs = append(report.ChannelLogs, entry)
 			}
 		}
 		recomputeCIDs[masterID] = true
@@ -1686,6 +1806,9 @@ func (r *Runner) UsageSync(ctx context.Context, cfg model.DispatchConfig, force 
 		observations[key] = stats
 		if stats == nil {
 			report.DeadFailed++
+			if entry, ok := buildChannelSyncLog(syncedAt, h.ChannelId, h.Downstream, h.DownstreamGroup, h.RemoteChannelId, h.SourceTable, h.UsedQuota, h.BanReason, h.BanTime, nil, ""); ok {
+				report.ChannelLogs = append(report.ChannelLogs, entry)
+			}
 			continue
 		}
 		fetchedSec := stats.FetchedAtMs / 1000
@@ -1709,9 +1832,13 @@ func (r *Runner) UsageSync(ctx context.Context, cfg model.DispatchConfig, force 
 		} else {
 			_ = model.SetDispatchStats(h.ChannelId, h.Downstream, h.DownstreamGroup, stats.UsedQuota, stats.BanReason, stats.BanTime)
 		}
+		eventOverride := ""
 		if remoteActive {
 			if n, rErr := model.RestoreActiveDispatchMapping(h.Downstream, h.RemoteChannelId); rErr == nil {
 				report.Reactivated += int(n)
+				if n > 0 {
+					eventOverride = model.DispatchChannelEventReactivated
+				}
 			}
 		}
 		recomputeCIDs[h.ChannelId] = true
@@ -1719,6 +1846,12 @@ func (r *Runner) UsageSync(ctx context.Context, cfg model.DispatchConfig, force 
 		if remoteDisabled && stats.UsedQuota != nil && fetchedSec >= due && usageFinal {
 			_ = model.CompleteDispatchSettlement(h.Downstream, h.RemoteChannelId, nowSec)
 			report.Settled++
+			if eventOverride == "" {
+				eventOverride = model.DispatchChannelEventSettled
+			}
+		}
+		if entry, ok := buildChannelSyncLog(syncedAt, h.ChannelId, h.Downstream, h.DownstreamGroup, h.RemoteChannelId, h.SourceTable, h.UsedQuota, h.BanReason, h.BanTime, stats, eventOverride); ok {
+			report.ChannelLogs = append(report.ChannelLogs, entry)
 		}
 	}
 
@@ -1990,12 +2123,46 @@ func (r *Runner) maybePruneSyncLogs(now time.Time) {
 	if err := model.PruneDispatchSyncLogs(model.DispatchSyncLogRetentionSeconds, model.DispatchSyncLogMaxRows); err != nil {
 		common.SysError(common.LogText("dispatcher sync log prune error: %s", err.Error()))
 	}
+	if err := model.PruneDispatchChannelSyncLogs(model.DispatchChannelSyncLogRetentionSeconds, model.DispatchChannelSyncLogMaxRows); err != nil {
+		common.SysError(common.LogText("dispatcher channel sync log prune error: %s", err.Error()))
+	}
 }
 
-func (r *Runner) persistSyncLog(entry *model.DispatchSyncLog) {
+func (r *Runner) persistSyncLog(entry *model.DispatchSyncLog, channelLogs []model.DispatchChannelSyncLog) {
 	if err := model.CreateDispatchSyncLog(entry); err != nil {
 		common.SysError(common.LogText("failed to record dispatcher sync log: %s", err.Error()))
 		return
+	}
+	if len(channelLogs) > 0 {
+		chIDSet := make(map[int]bool, len(channelLogs))
+		chIDs := make([]int, 0, len(channelLogs))
+		remotePairs := make([][2]any, 0, len(channelLogs))
+		for i := range channelLogs {
+			channelLogs[i].SyncLogId = entry.Id
+			channelLogs[i].SyncType = entry.SyncType
+			channelLogs[i].TriggerSource = entry.TriggerSource
+			if channelLogs[i].ChannelId > 0 && !chIDSet[channelLogs[i].ChannelId] {
+				chIDSet[channelLogs[i].ChannelId] = true
+				chIDs = append(chIDs, channelLogs[i].ChannelId)
+			}
+			if channelLogs[i].RemoteChannelName == "" && channelLogs[i].Downstream != "" && channelLogs[i].RemoteChannelId > 0 {
+				remotePairs = append(remotePairs, [2]any{channelLogs[i].Downstream, channelLogs[i].RemoteChannelId})
+			}
+		}
+		chNames, remoteNames := model.LookupDispatchChannelAndRemoteNames(chIDs, remotePairs)
+		for i := range channelLogs {
+			if name := chNames[channelLogs[i].ChannelId]; name != "" {
+				channelLogs[i].ChannelName = name
+			}
+			if channelLogs[i].RemoteChannelName == "" {
+				if rn := remoteNames[channelLogs[i].Downstream+"\x00"+strconv.Itoa(channelLogs[i].RemoteChannelId)]; rn != "" {
+					channelLogs[i].RemoteChannelName = rn
+				}
+			}
+		}
+		if err := model.CreateDispatchChannelSyncLogsBatch(channelLogs); err != nil {
+			common.SysError(common.LogText("failed to record dispatcher channel sync logs: %s", err.Error()))
+		}
 	}
 	r.maybePruneSyncLogs(time.Now())
 }
@@ -2049,7 +2216,7 @@ func (r *Runner) recordUsageSyncLog(syncType string, triggerSource string, start
 		Summary:       summary,
 		ErrorMessage:  errMsg,
 		Details:       details,
-	})
+	}, report.ChannelLogs)
 }
 
 func (r *Runner) recordDashboardSyncLog(triggerSource string, started time.Time, report DashboardSyncReport, syncErr error) {
@@ -2098,5 +2265,5 @@ func (r *Runner) recordDashboardSyncLog(triggerSource string, started time.Time,
 		Summary:       summary,
 		ErrorMessage:  errMsg,
 		Details:       details,
-	})
+	}, nil)
 }

@@ -150,6 +150,70 @@ export type DispatcherSyncLogsParams = {
   triggerSource?: string
 }
 
+export type DispatcherChannelSyncEvent =
+  | 'quota_changed'
+  | 'marked_dead'
+  | 'reactivated'
+  | 'settled'
+  | 'ban_updated'
+  | 'fetch_failed'
+
+export type DispatcherChannelSyncLog = {
+  id: number
+  sync_log_id: number
+  sync_type: DispatcherSyncType | string
+  trigger_source: DispatcherSyncTriggerSource | string
+  synced_at: number
+  channel_id: number
+  channel_name: string
+  downstream: string
+  downstream_group: string
+  remote_channel_id: number
+  remote_channel_name: string
+  source_table: string
+  status: 'success' | 'failed' | string
+  event: DispatcherChannelSyncEvent | string
+  prev_used_quota: number | null
+  used_quota: number | null
+  delta_quota: number
+  remote_status: number | null
+  ban_reason: string
+  ban_time: number | null
+  error_message: string
+}
+
+export type DispatcherChannelSyncLogSummary = {
+  total_delta_quota: number
+  failed_count: number
+  dead_count: number
+}
+
+export type DispatcherChannelSyncLogPage = {
+  page: number
+  page_size: number
+  total: number
+  items: DispatcherChannelSyncLog[]
+  summary: DispatcherChannelSyncLogSummary
+  downstreams: string[]
+}
+
+export type DispatcherChannelSyncLogsParams = {
+  page?: number
+  pageSize?: number
+  syncLogId?: number
+  syncType?: string
+  status?: string
+  event?: string
+  downstream?: string
+  downstreamGroup?: string
+  channelId?: number
+  remoteChannelId?: number
+  keyword?: string
+  onlyDelta?: boolean
+  startTimestamp?: number
+  endTimestamp?: number
+}
+
 type ServerResponse<T> = {
   success: boolean
   message: string
@@ -211,6 +275,50 @@ export const DISPATCHER_SYNC_LOGS_QUERY_KEY = [
   'system-settings',
   'dispatcher-sync-logs',
 ] as const
+
+export const DISPATCHER_CHANNEL_SYNC_LOGS_QUERY_KEY = [
+  'usage-logs',
+  'dispatcher-channel-sync-logs',
+] as const
+
+export async function getDispatcherChannelSyncLogs(
+  params: DispatcherChannelSyncLogsParams = {}
+): Promise<DispatcherChannelSyncLogPage> {
+  const query: Record<string, string | number | boolean> = {
+    p: params.page ?? 1,
+    page_size: params.pageSize ?? 20,
+  }
+  if (params.syncLogId) query.sync_log_id = params.syncLogId
+  if (params.syncType) query.sync_type = params.syncType
+  if (params.status) query.status = params.status
+  if (params.event) query.event = params.event
+  if (params.downstream) query.downstream = params.downstream
+  if (params.downstreamGroup) query.downstream_group = params.downstreamGroup
+  if (params.channelId) query.channel_id = params.channelId
+  if (params.remoteChannelId) query.remote_channel_id = params.remoteChannelId
+  if (params.keyword) query.keyword = params.keyword
+  if (params.onlyDelta) query.only_delta = true
+  if (params.startTimestamp) query.start_timestamp = params.startTimestamp
+  if (params.endTimestamp) query.end_timestamp = params.endTimestamp
+
+  const response = await api.get<ServerResponse<DispatcherChannelSyncLogPage>>(
+    '/api/dispatcher/channel-sync-logs',
+    { params: query }
+  )
+  const data = requireServerSuccess(response.data).data
+  return {
+    page: data?.page ?? 1,
+    page_size: data?.page_size ?? params.pageSize ?? 20,
+    total: data?.total ?? 0,
+    items: Array.isArray(data?.items) ? data.items : [],
+    summary: data?.summary ?? {
+      total_delta_quota: 0,
+      failed_count: 0,
+      dead_count: 0,
+    },
+    downstreams: Array.isArray(data?.downstreams) ? data.downstreams : [],
+  }
+}
 
 export async function getDispatcherSyncLogs(
   params: DispatcherSyncLogsParams = {}

@@ -43,6 +43,16 @@ const (
 
 	DispatchSyncLogRetentionSeconds int64 = 30 * 86400
 	DispatchSyncLogMaxRows                = 10000
+
+	DispatchChannelSyncLogRetentionSeconds int64 = 30 * 86400
+	DispatchChannelSyncLogMaxRows                = 200000
+
+	DispatchChannelEventQuotaChanged = "quota_changed"
+	DispatchChannelEventMarkedDead   = "marked_dead"
+	DispatchChannelEventReactivated  = "reactivated"
+	DispatchChannelEventSettled      = "settled"
+	DispatchChannelEventBanUpdated   = "ban_updated"
+	DispatchChannelEventFetchFailed  = "fetch_failed"
 )
 
 // DispatchMapping tracks the current delivery state of one (channel, downstream, downstream_group) leg.
@@ -165,6 +175,54 @@ type DispatchSyncLogFilter struct {
 	EndTime       int64
 }
 
+// DispatchChannelSyncLog records per-downstream-channel usage/status sync details for Root inspection.
+type DispatchChannelSyncLog struct {
+	Id                int    `json:"id" gorm:"primaryKey;autoIncrement"`
+	SyncLogId         int    `json:"sync_log_id" gorm:"not null;default:0;index"`
+	SyncType          string `json:"sync_type" gorm:"type:varchar(32);not null"`
+	TriggerSource     string `json:"trigger_source" gorm:"type:varchar(16);not null;default:'scheduled'"`
+	SyncedAt          int64  `json:"synced_at" gorm:"type:bigint;not null;index:idx_dcs_synced_at;index:idx_dcs_ds_time,priority:2;index:idx_dcs_channel_time,priority:2"`
+	ChannelId         int    `json:"channel_id" gorm:"not null;index:idx_dcs_channel_time,priority:1"`
+	ChannelName       string `json:"channel_name" gorm:"type:varchar(191);not null;default:''"`
+	Downstream        string `json:"downstream" gorm:"type:varchar(64);not null;index:idx_dcs_ds_time,priority:1"`
+	DownstreamGroup   string `json:"downstream_group" gorm:"type:varchar(191);not null;default:''"`
+	RemoteChannelId   int    `json:"remote_channel_id" gorm:"not null;index"`
+	RemoteChannelName string `json:"remote_channel_name" gorm:"type:varchar(191);not null;default:''"`
+	SourceTable       string `json:"source_table" gorm:"type:varchar(24);not null;default:'dispatch'"`
+	Status            string `json:"status" gorm:"type:varchar(16);not null;index"`
+	Event             string `json:"event" gorm:"type:varchar(32);not null;index"`
+	PrevUsedQuota     *int64 `json:"prev_used_quota" gorm:"type:bigint"`
+	UsedQuota         *int64 `json:"used_quota" gorm:"type:bigint"`
+	DeltaQuota        int64  `json:"delta_quota" gorm:"type:bigint;not null;default:0"`
+	RemoteStatus      *int   `json:"remote_status"`
+	BanReason         string `json:"ban_reason" gorm:"type:text"`
+	BanTime           *int64 `json:"ban_time" gorm:"type:bigint"`
+	ErrorMessage      string `json:"error_message" gorm:"type:text"`
+}
+
+// DispatchChannelSyncLogFilter specifies query filters for listing per-channel sync logs.
+type DispatchChannelSyncLogFilter struct {
+	SyncLogId       int
+	SyncType        string
+	Status          string
+	Event           string
+	Downstream      string
+	DownstreamGroup string
+	ChannelId       int
+	RemoteChannelId int
+	Keyword         string
+	OnlyDelta       bool
+	StartTime       int64
+	EndTime         int64
+}
+
+// DispatchChannelSyncLogSummary holds aggregate stats for the current filtered query.
+type DispatchChannelSyncLogSummary struct {
+	TotalDeltaQuota int64 `json:"total_delta_quota"`
+	FailedCount     int64 `json:"failed_count"`
+	DeadCount       int64 `json:"dead_count"`
+}
+
 // DispatchDueItem represents a delivery item ready for execution.
 type DispatchDueItem struct {
 	ChannelId       int
@@ -196,6 +254,8 @@ type DispatchDeadUsageRow struct {
 	Downstream            string
 	DownstreamGroup       string
 	RemoteChannelId       int
+	UsedQuota             *int64
+	BanReason             *string
 	BanTime               *int64
 	SettlementCompletedAt *int64
 }
@@ -1245,6 +1305,8 @@ func DeadDispatchUsageRows(force bool, downstreams map[string]bool) ([]DispatchD
 			Downstream:      m.Downstream,
 			DownstreamGroup: m.DownstreamGroup,
 			RemoteChannelId: *m.RemoteChannelId,
+			UsedQuota:       m.UsedQuota,
+			BanReason:       m.BanReason,
 			BanTime:         m.BanTime,
 		})
 	}
@@ -1256,6 +1318,8 @@ func DeadDispatchUsageRows(force bool, downstreams map[string]bool) ([]DispatchD
 			Downstream:      h.Downstream,
 			DownstreamGroup: h.DownstreamGroup,
 			RemoteChannelId: h.RemoteChannelId,
+			UsedQuota:       h.UsedQuota,
+			BanReason:       h.BanReason,
 			BanTime:         h.BanTime,
 		})
 	}
@@ -1685,6 +1749,194 @@ func PruneDispatchSyncLogs(retentionSeconds int64, maxRows int) error {
 		return silentDB().Where("started_at < ? OR (started_at = ? AND id <= ?)",
 			boundary.StartedAt, boundary.StartedAt, boundary.Id).
 			Delete(&DispatchSyncLog{}).Error
+	}
+	return nil
+}
+
+// LookupDispatchChannelAndRemoteNames loads master channel names and cached remote names in batch.
+func LookupDispatchChannelAndRemoteNames(channelIDs []int, remotePairs [][2]any) (map[int]string, map[string]string) {
+	chNames := make(map[int]string, len(channelIDs))
+	remoteNames := make(map[string]string, len(remotePairs))
+	if DB == nil {
+		return chNames, remoteNames
+	}
+	if len(channelIDs) > 0 {
+		var channels []struct {
+			Id   int
+			Name string
+		}
+		if err := silentDB().Table("channels").Select("id, name").Where("id IN ?", channelIDs).Scan(&channels).Error; err == nil {
+			for _, ch := range channels {
+				chNames[ch.Id] = ch.Name
+			}
+		}
+	}
+	if len(remotePairs) > 0 {
+		dsSet := make(map[string]bool)
+		ridSet := make(map[int]bool)
+		for _, pair := range remotePairs {
+			ds, _ := pair[0].(string)
+			rid, _ := pair[1].(int)
+			if ds != "" && rid > 0 {
+				dsSet[ds] = true
+				ridSet[rid] = true
+			}
+		}
+		dsList := make([]string, 0, len(dsSet))
+		for ds := range dsSet {
+			dsList = append(dsList, ds)
+		}
+		ridList := make([]int, 0, len(ridSet))
+		for rid := range ridSet {
+			ridList = append(ridList, rid)
+		}
+		if len(dsList) > 0 && len(ridList) > 0 {
+			var rows []DispatchRemoteName
+			if err := silentDB().Where("downstream IN ? AND remote_channel_id IN ?", dsList, ridList).Find(&rows).Error; err == nil {
+				for _, r := range rows {
+					remoteNames[r.Downstream+"\x00"+strconv.Itoa(r.RemoteChannelId)] = r.Name
+				}
+			}
+		}
+	}
+	return chNames, remoteNames
+}
+
+// CreateDispatchChannelSyncLogsBatch persists per-channel sync log entries in chunks.
+func CreateDispatchChannelSyncLogsBatch(entries []DispatchChannelSyncLog) error {
+	if DB == nil || len(entries) == 0 {
+		return nil
+	}
+	now := time.Now().Unix()
+	for i := range entries {
+		if entries[i].SyncedAt <= 0 {
+			entries[i].SyncedAt = now
+		}
+		if entries[i].TriggerSource == "" {
+			entries[i].TriggerSource = DispatchSyncTriggerScheduled
+		}
+		if entries[i].SourceTable == "" {
+			entries[i].SourceTable = "dispatch"
+		}
+		entries[i].ChannelName = truncateString(entries[i].ChannelName, 191)
+		entries[i].Downstream = truncateString(entries[i].Downstream, 64)
+		entries[i].DownstreamGroup = truncateString(entries[i].DownstreamGroup, 191)
+		entries[i].RemoteChannelName = truncateString(entries[i].RemoteChannelName, 191)
+		entries[i].BanReason = truncateString(entries[i].BanReason, 512)
+		entries[i].ErrorMessage = truncateString(entries[i].ErrorMessage, 512)
+	}
+	return silentDB().CreateInBatches(entries, 200).Error
+}
+
+func applyDispatchChannelSyncLogFilter(tx *gorm.DB, filter DispatchChannelSyncLogFilter) *gorm.DB {
+	if filter.SyncLogId > 0 {
+		tx = tx.Where("sync_log_id = ?", filter.SyncLogId)
+	}
+	if filter.SyncType != "" {
+		tx = tx.Where("sync_type = ?", filter.SyncType)
+	}
+	if filter.Status != "" {
+		tx = tx.Where("status = ?", filter.Status)
+	}
+	if filter.Event != "" {
+		tx = tx.Where("event = ?", filter.Event)
+	}
+	if filter.Downstream != "" {
+		tx = tx.Where("downstream = ?", filter.Downstream)
+	}
+	if filter.DownstreamGroup != "" {
+		like := "%" + filter.DownstreamGroup + "%"
+		tx = tx.Where("downstream_group LIKE ?", like)
+	}
+	if filter.ChannelId > 0 {
+		tx = tx.Where("channel_id = ?", filter.ChannelId)
+	}
+	if filter.RemoteChannelId > 0 {
+		tx = tx.Where("remote_channel_id = ?", filter.RemoteChannelId)
+	}
+	if filter.Keyword != "" {
+		like := "%" + filter.Keyword + "%"
+		tx = tx.Where("channel_name LIKE ? OR remote_channel_name LIKE ? OR downstream_group LIKE ? OR ban_reason LIKE ? OR error_message LIKE ?",
+			like, like, like, like, like)
+	}
+	if filter.OnlyDelta {
+		tx = tx.Where("delta_quota <> 0")
+	}
+	if filter.StartTime > 0 {
+		tx = tx.Where("synced_at >= ?", filter.StartTime)
+	}
+	if filter.EndTime > 0 {
+		tx = tx.Where("synced_at <= ?", filter.EndTime)
+	}
+	return tx
+}
+
+// GetDispatchChannelSyncLogs returns paginated per-channel sync logs and aggregate summary.
+func GetDispatchChannelSyncLogs(filter DispatchChannelSyncLogFilter, startIdx int, num int) ([]*DispatchChannelSyncLog, int64, DispatchChannelSyncLogSummary, error) {
+	var summary DispatchChannelSyncLogSummary
+	if DB == nil {
+		return []*DispatchChannelSyncLog{}, 0, summary, nil
+	}
+	base := applyDispatchChannelSyncLogFilter(silentDB().Model(&DispatchChannelSyncLog{}), filter)
+	var total int64
+	if err := base.Count(&total).Error; err != nil {
+		return nil, 0, summary, err
+	}
+	var agg struct {
+		TotalDelta  int64
+		FailedCount int64
+		DeadCount   int64
+	}
+	aggQuery := applyDispatchChannelSyncLogFilter(silentDB().Model(&DispatchChannelSyncLog{}), filter).
+		Select(
+			"COALESCE(SUM(delta_quota), 0) AS total_delta, "+
+				"COALESCE(SUM(CASE WHEN status = ? THEN 1 ELSE 0 END), 0) AS failed_count, "+
+				"COALESCE(SUM(CASE WHEN event = ? THEN 1 ELSE 0 END), 0) AS dead_count",
+			DispatchSyncStatusFailed,
+			DispatchChannelEventMarkedDead,
+		)
+	if err := aggQuery.Scan(&agg).Error; err != nil {
+		return nil, 0, summary, err
+	}
+	summary.TotalDeltaQuota = agg.TotalDelta
+	summary.FailedCount = agg.FailedCount
+	summary.DeadCount = agg.DeadCount
+
+	var rows []*DispatchChannelSyncLog
+	listQuery := applyDispatchChannelSyncLogFilter(silentDB().Model(&DispatchChannelSyncLog{}), filter)
+	if err := listQuery.Order("synced_at DESC, id DESC").Limit(num).Offset(startIdx).Find(&rows).Error; err != nil {
+		return nil, 0, summary, err
+	}
+	return rows, total, summary, nil
+}
+
+// PruneDispatchChannelSyncLogs removes expired or excess per-channel sync log rows.
+func PruneDispatchChannelSyncLogs(retentionSeconds int64, maxRows int) error {
+	if DB == nil {
+		return nil
+	}
+	if retentionSeconds > 0 {
+		cutoff := time.Now().Unix() - retentionSeconds
+		if err := silentDB().Where("synced_at < ?", cutoff).Delete(&DispatchChannelSyncLog{}).Error; err != nil {
+			return err
+		}
+	}
+	if maxRows > 0 {
+		var boundary DispatchChannelSyncLog
+		err := silentDB().Select("id", "synced_at").
+			Order("synced_at DESC, id DESC").
+			Limit(1).
+			Offset(maxRows).
+			First(&boundary).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		return silentDB().Where("synced_at < ? OR (synced_at = ? AND id <= ?)",
+			boundary.SyncedAt, boundary.SyncedAt, boundary.Id).
+			Delete(&DispatchChannelSyncLog{}).Error
 	}
 	return nil
 }

@@ -1311,7 +1311,7 @@ func TestSecurityAuditRegressions(t *testing.T) {
 
 func TestGetDispatcherSyncLogsRootOnlyAndFiltering(t *testing.T) {
 	setupChannelCreateTest(t)
-	require.NoError(t, model.DB.AutoMigrate(&model.DispatchSyncLog{}))
+	require.NoError(t, model.DB.AutoMigrate(&model.DispatchSyncLog{}, &model.DispatchChannelSyncLog{}))
 	gin.SetMode(gin.TestMode)
 
 	require.NoError(t, model.CreateDispatchSyncLog(&model.DispatchSyncLog{
@@ -1378,4 +1378,66 @@ func TestGetDispatcherSyncLogsRootOnlyAndFiltering(t *testing.T) {
 	assert.Equal(t, model.DispatchSyncTypeDashboard, resp.Data.Items[0].SyncType)
 	assert.Equal(t, model.DispatchSyncTriggerManual, resp.Data.Items[0].TriggerSource)
 	assert.Equal(t, model.DispatchSyncStatusFailed, resp.Data.Items[0].Status)
+
+	// Per-channel sync logs endpoint: Root-only + filtering + summary.
+	prevQ, nextQ := int64(1000), int64(5000)
+	remoteSt := 1
+	require.NoError(t, model.CreateDispatchChannelSyncLogsBatch([]model.DispatchChannelSyncLog{
+		{
+			SyncLogId:         1,
+			SyncType:          model.DispatchSyncTypeUsage,
+			TriggerSource:     model.DispatchSyncTriggerScheduled,
+			SyncedAt:          1700000300,
+			ChannelId:         7,
+			ChannelName:       "master-openai",
+			Downstream:        "ds-a",
+			DownstreamGroup:   "gpt",
+			RemoteChannelId:   88,
+			RemoteChannelName: "mang-alice-01",
+			Status:            model.DispatchSyncStatusSuccess,
+			Event:             model.DispatchChannelEventQuotaChanged,
+			PrevUsedQuota:     &prevQ,
+			UsedQuota:         &nextQ,
+			DeltaQuota:        4000,
+			RemoteStatus:      &remoteSt,
+		},
+	}))
+
+	for _, role := range []int{common.RoleCommonUser, common.RoleAdminUser} {
+		rec := httptest.NewRecorder()
+		ctx, _ := gin.CreateTestContext(rec)
+		ctx.Set("role", role)
+		ctx.Request = httptest.NewRequest(http.MethodGet, "/api/dispatcher/channel-sync-logs", nil)
+		GetDispatcherChannelSyncLogs(ctx)
+		assert.Equal(t, http.StatusForbidden, rec.Code, "channel-sync-logs role=%d", role)
+	}
+
+	badChRec := httptest.NewRecorder()
+	badChCtx, _ := gin.CreateTestContext(badChRec)
+	badChCtx.Set("role", common.RoleRootUser)
+	badChCtx.Request = httptest.NewRequest(http.MethodGet, "/api/dispatcher/channel-sync-logs?event=unknown", nil)
+	GetDispatcherChannelSyncLogs(badChCtx)
+	assert.Equal(t, http.StatusBadRequest, badChRec.Code)
+
+	chRec := httptest.NewRecorder()
+	chCtx, _ := gin.CreateTestContext(chRec)
+	chCtx.Set("role", common.RoleRootUser)
+	chCtx.Request = httptest.NewRequest(http.MethodGet, "/api/dispatcher/channel-sync-logs?downstream=ds-a&only_delta=true", nil)
+	GetDispatcherChannelSyncLogs(chCtx)
+	require.Equal(t, http.StatusOK, chRec.Code)
+
+	var chResp struct {
+		Success bool `json:"success"`
+		Data    struct {
+			Total   int                                 `json:"total"`
+			Items   []model.DispatchChannelSyncLog      `json:"items"`
+			Summary model.DispatchChannelSyncLogSummary `json:"summary"`
+		} `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(chRec.Body.Bytes(), &chResp))
+	assert.True(t, chResp.Success)
+	assert.Equal(t, 1, chResp.Data.Total)
+	assert.Equal(t, int64(4000), chResp.Data.Summary.TotalDeltaQuota)
+	require.Len(t, chResp.Data.Items, 1)
+	assert.Equal(t, "mang-alice-01", chResp.Data.Items[0].RemoteChannelName)
 }

@@ -73,6 +73,7 @@ func setupDispatcherTestDB(t *testing.T) {
 			&model.DispatchMeta{},
 			&model.DispatchSnapshot{},
 			&model.DispatchSyncLog{},
+			&model.DispatchChannelSyncLog{},
 		), "AutoMigrate pass %d", pass+1)
 	}
 }
@@ -573,6 +574,34 @@ func TestDispatchSyncLogPersistenceAndPruning(t *testing.T) {
 	assert.Equal(t, 1, usageLogs[0].UpdatedCount)
 	assert.NotContains(t, usageLogs[0].ErrorMessage, "secret-token-should-not-leak")
 	assert.NotContains(t, usageLogs[0].Details, "secret-token-should-not-leak")
+
+	// Per-channel sync logs should capture both the quota change (id=101) and the fetch failure (id=102).
+	chLogs, chTotal, chSummary, err := model.GetDispatchChannelSyncLogs(model.DispatchChannelSyncLogFilter{
+		SyncLogId: usageLogs[0].Id,
+	}, 0, 10)
+	require.NoError(t, err)
+	assert.Equal(t, int64(2), chTotal)
+	assert.Equal(t, int64(250000), chSummary.TotalDeltaQuota)
+	assert.Equal(t, int64(1), chSummary.FailedCount)
+	require.Len(t, chLogs, 2)
+
+	deltaOnly, deltaTotal, _, err := model.GetDispatchChannelSyncLogs(model.DispatchChannelSyncLogFilter{
+		OnlyDelta:  true,
+		Downstream: "ds-sync",
+	}, 0, 10)
+	require.NoError(t, err)
+	assert.Equal(t, int64(1), deltaTotal)
+	require.Len(t, deltaOnly, 1)
+	assert.Equal(t, 11, deltaOnly[0].ChannelId)
+	assert.Equal(t, "ch-11", deltaOnly[0].ChannelName)
+	assert.Equal(t, 101, deltaOnly[0].RemoteChannelId)
+	assert.Equal(t, int64(250000), deltaOnly[0].DeltaQuota)
+	assert.Equal(t, model.DispatchChannelEventQuotaChanged, deltaOnly[0].Event)
+
+	require.NoError(t, model.PruneDispatchChannelSyncLogs(30*86400, 1))
+	_, chRemTotal, _, err := model.GetDispatchChannelSyncLogs(model.DispatchChannelSyncLogFilter{}, 0, 10)
+	require.NoError(t, err)
+	assert.Equal(t, int64(1), chRemTotal)
 
 	dashLogs, dashTotal, err := model.GetDispatchSyncLogs(model.DispatchSyncLogFilter{
 		SyncType: model.DispatchSyncTypeDashboard,

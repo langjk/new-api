@@ -154,6 +154,123 @@ func GetDispatcherSyncLogs(c *gin.Context) {
 	common.ApiSuccess(c, pageInfo)
 }
 
+func GetDispatcherChannelSyncLogs(c *gin.Context) {
+	if c.GetInt("role") < common.RoleRootUser {
+		common.ApiErrorStatus(c, http.StatusForbidden, common.NewMessage("Unauthorized, insufficient privileges"))
+		return
+	}
+	filter := model.DispatchChannelSyncLogFilter{
+		SyncType:        strings.TrimSpace(c.Query("sync_type")),
+		Status:          strings.TrimSpace(c.Query("status")),
+		Event:           strings.TrimSpace(c.Query("event")),
+		Downstream:      strings.TrimSpace(c.Query("downstream")),
+		DownstreamGroup: strings.TrimSpace(c.Query("downstream_group")),
+		Keyword:         strings.TrimSpace(c.Query("keyword")),
+	}
+	switch filter.SyncType {
+	case "", model.DispatchSyncTypeUsage, model.DispatchSyncTypeManUsage:
+	default:
+		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid parameters"))
+		return
+	}
+	switch filter.Status {
+	case "", model.DispatchSyncStatusSuccess, model.DispatchSyncStatusFailed:
+	default:
+		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid parameters"))
+		return
+	}
+	switch filter.Event {
+	case "",
+		model.DispatchChannelEventQuotaChanged,
+		model.DispatchChannelEventMarkedDead,
+		model.DispatchChannelEventReactivated,
+		model.DispatchChannelEventSettled,
+		model.DispatchChannelEventBanUpdated,
+		model.DispatchChannelEventFetchFailed:
+	default:
+		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid parameters"))
+		return
+	}
+	if len(filter.Downstream) > 64 || len(filter.DownstreamGroup) > 191 || len(filter.Keyword) > 128 {
+		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid parameters"))
+		return
+	}
+	if raw := strings.TrimSpace(c.Query("sync_log_id")); raw != "" {
+		v, err := strconv.Atoi(raw)
+		if err != nil || v <= 0 {
+			common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid parameters"))
+			return
+		}
+		filter.SyncLogId = v
+	}
+	if raw := strings.TrimSpace(c.Query("channel_id")); raw != "" {
+		v, err := strconv.Atoi(raw)
+		if err != nil || v <= 0 {
+			common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid parameters"))
+			return
+		}
+		filter.ChannelId = v
+	}
+	if raw := strings.TrimSpace(c.Query("remote_channel_id")); raw != "" {
+		v, err := strconv.Atoi(raw)
+		if err != nil || v <= 0 {
+			common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid parameters"))
+			return
+		}
+		filter.RemoteChannelId = v
+	}
+	if raw := strings.ToLower(strings.TrimSpace(c.Query("only_delta"))); raw == "true" || raw == "1" {
+		filter.OnlyDelta = true
+	}
+	if raw := strings.TrimSpace(c.Query("start_timestamp")); raw != "" {
+		v, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || v < 0 {
+			common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid parameters"))
+			return
+		}
+		filter.StartTime = v
+	}
+	if raw := strings.TrimSpace(c.Query("end_timestamp")); raw != "" {
+		v, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || v < 0 {
+			common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid parameters"))
+			return
+		}
+		filter.EndTime = v
+	}
+	if filter.StartTime > 0 && filter.EndTime > 0 && filter.StartTime > filter.EndTime {
+		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid parameters"))
+		return
+	}
+
+	pageInfo := common.GetPageQuery(c)
+	pageSize := min(pageInfo.GetPageSize(), 100)
+	pageInfo.PageSize = pageSize
+	items, total, summary, err := model.GetDispatchChannelSyncLogs(filter, pageInfo.GetStartIdx(), pageSize)
+	if err != nil {
+		common.ApiErrorStatus(c, http.StatusInternalServerError, common.NewMessage("Failed to load sync logs"))
+		return
+	}
+
+	downstreams := make([]string, 0)
+	if cfg, cfgErr := model.GetDispatchConfig(); cfgErr == nil {
+		for _, ds := range cfg.Downstreams {
+			if ds.Name != "" {
+				downstreams = append(downstreams, ds.Name)
+			}
+		}
+	}
+
+	common.ApiSuccess(c, gin.H{
+		"page":        pageInfo.Page,
+		"page_size":   pageSize,
+		"total":       total,
+		"items":       items,
+		"summary":     summary,
+		"downstreams": downstreams,
+	})
+}
+
 func TriggerDispatcherAction(c *gin.Context) {
 	var req struct {
 		Action string `json:"action"`
