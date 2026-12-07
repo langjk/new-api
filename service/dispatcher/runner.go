@@ -1078,8 +1078,17 @@ func (r *Runner) deliverCreate(ctx context.Context, cfg model.DispatchConfig, ds
 	var creatorRemark string
 	if row.CreatorId > 0 {
 		var u model.User
-		if err := model.DB.Select("remark").First(&u, row.CreatorId).Error; err == nil {
+		if err := model.DB.Select("remark", "parent_id").First(&u, row.CreatorId).Error; err == nil {
 			creatorRemark = strings.TrimSpace(u.Remark)
+			// A sub-account's channels are delivered under its top-level
+			// supplier's name, so downstream reconciliation stays per supplier.
+			if u.ParentId > 0 {
+				creatorRemark = ""
+				var parent model.User
+				if err := model.DB.Select("remark").First(&parent, u.ParentId).Error; err == nil {
+					creatorRemark = strings.TrimSpace(parent.Remark)
+				}
+			}
 		}
 	}
 	prefix := cfg.TransformNamePrefix

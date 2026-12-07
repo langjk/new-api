@@ -412,3 +412,57 @@ func TestHubOverviewHandlesEmptyDatabaseGracefully(t *testing.T) {
 	require.NotNil(t, resp.Data.Dispatcher)
 	require.NotNil(t, resp.Data.Incidents)
 }
+
+func TestHubOverviewSupplierIncludesSubAccounts(t *testing.T) {
+	db := setupOverviewTestDB(t)
+	now := time.Now().Unix()
+	require.NoError(t, db.Create(&model.User{Id: 1, Username: "parent", Role: common.RoleAdminUser, AffCode: "PARENT1"}).Error)
+	require.NoError(t, db.Create(&model.User{Id: 2, Username: "stranger", Role: common.RoleAdminUser, AffCode: "STRANGER2"}).Error)
+	require.NoError(t, db.Create(&model.User{Id: 3, Username: "sub", Role: common.RoleAdminUser, ParentId: 1, AffCode: "SUB3"}).Error)
+	for _, channel := range []model.Channel{
+		{Id: 10, Name: "parent-channel", Key: "k", Status: common.ChannelStatusEnabled, CreatorId: 1},
+		{Id: 20, Name: "stranger-channel", Key: "k", Status: common.ChannelStatusEnabled, CreatorId: 2},
+		{Id: 30, Name: "sub-channel", Key: "k", Status: common.ChannelStatusAutoDisabled, CreatorId: 3},
+	} {
+		require.NoError(t, db.Create(&channel).Error)
+	}
+	totalsJSON, err := common.Marshal(map[string]any{
+		"metric":     "channel_sync_delta",
+		"updated_at": now - 30,
+		"rows": []map[string]any{
+			{"user_id": 1, "source": "azure", "quota": 100},
+			{"user_id": 2, "source": "azure", "quota": 500},
+			{"user_id": 3, "source": "azure", "quota": 40},
+		},
+	})
+	require.NoError(t, err)
+	require.NoError(t, model.SaveDispatchSnapshot(model.DispatchSnapshotChannelTotals, string(totalsJSON), now-30))
+
+	// The parent's overview covers its sub-account's channels and usage; the
+	// sub-account's covers only its own.
+	for _, tc := range []struct {
+		userID   int
+		channels int
+		quota    int64
+	}{
+		{userID: 1, channels: 2, quota: 140},
+		{userID: 3, channels: 1, quota: 40},
+	} {
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Set("id", tc.userID)
+		c.Set("role", common.RoleAdminUser)
+		c.Request = httptest.NewRequest(http.MethodGet, "/api/data/overview", nil)
+		GetHubOverview(c)
+		var resp struct {
+			Success bool               `json:"success"`
+			Data    hubOverviewPayload `json:"data"`
+		}
+		require.NoError(t, common.Unmarshal(rec.Body.Bytes(), &resp))
+		require.True(t, resp.Success, rec.Body.String())
+		assert.Equal(t, tc.channels, resp.Data.Channels.Total)
+		assert.Equal(t, tc.quota, resp.Data.Consumption.TotalQuota)
+		assert.Contains(t, rec.Body.String(), "sub-channel")
+		assert.NotContains(t, rec.Body.String(), "stranger")
+	}
+}

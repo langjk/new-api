@@ -58,6 +58,8 @@ func registerChannelRoutes(apiRouter *gin.RouterGroup) {
 		switch {
 		case slices.Contains(rootOnlyChannelRoutes, route.method+" "+route.path):
 			targetGroup = rootChannelRoute
+		case slices.Contains(subAccountSupervisedChannelRoutes, route.method+" "+route.path):
+			handlers = slices.Insert(handlers, 0, gin.HandlerFunc(controller.ChannelSupervisorGuard))
 		case strings.Contains(route.path, ":id"):
 			handlers = slices.Insert(handlers, 0, gin.HandlerFunc(controller.ChannelOwnerGuard))
 		}
@@ -91,6 +93,15 @@ var rootOnlyChannelRoutes = []string{
 	http.MethodPost + " /fix",
 	http.MethodPost + " /upstream_updates/apply_all",
 	http.MethodPost + " /upstream_updates/detect_all",
+}
+
+// subAccountSupervisedChannelRoutes are the :id routes a top-level supplier
+// may also use on its sub-accounts' channels: reading one and enabling or
+// disabling it. Every other :id route stays limited to the caller's own
+// channels.
+var subAccountSupervisedChannelRoutes = []string{
+	http.MethodGet + " /:id",
+	http.MethodPost + " /:id/status",
 }
 
 // channelRateLimitedRoutes applies per-user critical rate limits (resistant to

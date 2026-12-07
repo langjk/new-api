@@ -293,6 +293,50 @@ func TestChannelKeyRootOnlyAndOwnerReadIsolation(t *testing.T) {
 			assert.NotContains(t, recorder.Body.String(), "private-channel")
 		}
 	}
+
+	// Supplier 2 reads its sub-account's channel without the key or the
+	// fields that can embed credentials, and cannot edit it; the sub-account
+	// keeps its full keyless view.
+	sub := &model.User{Id: 4, Username: "sub-supplier", Role: common.RoleAdminUser, ParentId: 2, AffCode: "SUB4"}
+	require.NoError(t, db.Create(sub).Error)
+	setting := `{"proxy":"http://proxy-user:proxy-secret@proxy.example:8080"}`
+	header := `{"Authorization":"Bearer header-secret"}`
+	subChannel := &model.Channel{Name: "sub-channel", Key: "sub-key", CreatorId: sub.Id, Setting: &setting, HeaderOverride: &header}
+	require.NoError(t, db.Create(subChannel).Error)
+	for _, reader := range []int{2, sub.Id} {
+		for _, route := range []struct {
+			path    string
+			handler gin.HandlerFunc
+		}{
+			{"/api/channel/1", GetChannel},
+			{"/api/channel/", GetAllChannels},
+			{"/api/channel/search?keyword=sub-channel", SearchChannels},
+		} {
+			recorder := httptest.NewRecorder()
+			ctx, _ := gin.CreateTestContext(recorder)
+			ctx.Set("id", reader)
+			ctx.Set("role", common.RoleAdminUser)
+			ctx.Params = gin.Params{{Key: "id", Value: fmt.Sprint(subChannel.Id)}}
+			ctx.Request = httptest.NewRequest(http.MethodGet, route.path, nil)
+			route.handler(ctx)
+			body := recorder.Body.String()
+			require.Contains(t, body, `"success":true`, route.path)
+			assert.Contains(t, body, "sub-channel", route.path)
+			assert.NotContains(t, body, "sub-key", route.path)
+			if reader == sub.Id {
+				assert.Contains(t, body, "proxy-secret", route.path)
+				assert.NotContains(t, body, "private-channel", route.path)
+			} else {
+				assert.NotContains(t, body, "proxy-secret", route.path)
+				assert.NotContains(t, body, "header-secret", route.path)
+			}
+		}
+	}
+	edited := putUpdateChannel(t, 2, common.RoleAdminUser, fmt.Sprintf(`{"id":%d,"name":"taken-over"}`, subChannel.Id))
+	assert.Contains(t, edited.Body.String(), `"success":false`)
+	var saved model.Channel
+	require.NoError(t, db.First(&saved, subChannel.Id).Error)
+	assert.Equal(t, "sub-channel", saved.Name)
 }
 
 func TestChannelDispatchNamesVisibleOnlyToRoot(t *testing.T) {

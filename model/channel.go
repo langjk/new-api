@@ -505,6 +505,8 @@ func SearchChannels(keyword string, group string, model string, idSort bool, sor
 	return SearchChannelsWithOwner(keyword, group, model, idSort, 0, true, sortOptions...)
 }
 
+// SearchChannelsWithOwner limits a non-root caller to the channels it may
+// read: its own and its sub-accounts'.
 func SearchChannelsWithOwner(keyword string, group string, model string, idSort bool, creatorId int, isRoot bool, sortOptions ...ChannelSortOptions) ([]*Channel, error) {
 	var channels []*Channel
 	modelsCol := "`models`"
@@ -525,7 +527,7 @@ func SearchChannelsWithOwner(keyword string, group string, model string, idSort 
 	// 构造基础查询
 	baseQuery := DB.Model(&Channel{}).Omit("key")
 	if !isRoot {
-		baseQuery = baseQuery.Where("creator_id = ?", creatorId)
+		baseQuery = WhereChannelOwnedBy(baseQuery, creatorId, true)
 	}
 
 	// 构造WHERE子句：非 Root 管理员不得按 key 字段探测
@@ -1192,6 +1194,8 @@ func SearchTags(keyword string, group string, model string, idSort bool) ([]*str
 	return SearchTagsWithOwner(keyword, group, model, idSort, 0, true)
 }
 
+// SearchTagsWithOwner limits a non-root caller to the tags of the channels it
+// may read: its own and its sub-accounts'.
 func SearchTagsWithOwner(keyword string, group string, model string, idSort bool, creatorId int, isRoot bool) ([]*string, error) {
 	var tags []*string
 	modelsCol := "`models`"
@@ -1215,7 +1219,7 @@ func SearchTagsWithOwner(keyword string, group string, model string, idSort bool
 	// 构造基础查询
 	baseQuery := DB.Model(&Channel{}).Omit("key")
 	if !isRoot {
-		baseQuery = baseQuery.Where("creator_id = ?", creatorId)
+		baseQuery = WhereChannelOwnedBy(baseQuery, creatorId, true)
 	}
 
 	// 构造WHERE子句：非 Root 管理员不得按 key 字段探测

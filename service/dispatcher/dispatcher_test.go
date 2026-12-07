@@ -376,6 +376,23 @@ func TestRunnerEndToEndDeliveryRepushBindingAndHealthLinkage(t *testing.T) {
 	require.NotNil(t, bound.RemoteChannelId)
 	assert.Equal(t, 999, *bound.RemoteChannelId)
 	assert.Equal(t, "ok", bound.Status)
+
+	// 8. A sub-account's channel is delivered under its top-level supplier's
+	// remark, not its own.
+	require.NoError(t, model.DB.Create(&model.User{Id: 3, Username: "sub", Password: "p", AffCode: "s", Remark: "sb", ParentId: 2}).Error)
+	ch3 := &model.Channel{Id: 3, CreatorId: 3, Type: 1, Name: "sub-ch", Key: "sk-3", Models: "gpt-4o", Status: 1, Group: "default"}
+	require.NoError(t, model.DB.Create(ch3).Error)
+	require.NoError(t, model.DB.Model(&model.Channel{}).Where("id = ?", 3).Update("group", "ds-gpt").Error)
+	require.NoError(t, runner.Tick(ctx, savedCfg))
+	assert.Equal(t, 3, postCount)
+	subMapping, err := model.GetDispatchMapping(3, "ds", "gpt")
+	require.NoError(t, err)
+	require.NotNil(t, subMapping)
+	require.NotNil(t, subMapping.RemoteChannelId)
+	mu.Lock()
+	subRemoteName := remotes[*subMapping.RemoteChannelId].Name
+	mu.Unlock()
+	assert.True(t, strings.HasPrefix(subRemoteName, "mang-al-"), subRemoteName)
 }
 
 func TestLegacyImportersYAMLAndSQLite(t *testing.T) {

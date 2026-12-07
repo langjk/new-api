@@ -182,7 +182,15 @@ func GetHubOverview(c *gin.Context) {
 		return
 	}
 
-	consumption := loadOverviewConsumption(isRoot, userID, now)
+	var visibleOwners []int
+	if !isRoot {
+		visibleOwners, err = model.SupervisedUserIDs(userID)
+		if err != nil {
+			common.ApiError(c, err)
+			return
+		}
+	}
+	consumption := loadOverviewConsumption(isRoot, visibleOwners, now)
 
 	payload := hubOverviewPayload{
 		Scope:         "own",
@@ -213,7 +221,7 @@ func loadOverviewChannels(isRoot bool, userID int, deadGroup string) (hubOvervie
 
 	query := model.DB.Model(&model.Channel{})
 	if !isRoot {
-		query = query.Where("creator_id = ?", userID)
+		query = model.WhereChannelOwnedBy(query, userID, true)
 	}
 	var rows []channelOverviewRow
 	if err := query.Find(&rows).Error; err != nil {
@@ -325,7 +333,9 @@ func loadOverviewChannels(isRoot bool, userID int, deadGroup string) (hubOvervie
 	return summary, alerts, nil
 }
 
-func loadOverviewConsumption(isRoot bool, userID int, now int64) hubOverviewConsumption {
+// loadOverviewConsumption sums every owner's usage for root and only the
+// usage of visibleOwners for everyone else.
+func loadOverviewConsumption(isRoot bool, visibleOwners []int, now int64) hubOverviewConsumption {
 	type snapshotPayload struct {
 		Metric      string              `json:"metric"`
 		UpdatedAt   int64               `json:"updated_at"`
@@ -367,7 +377,7 @@ func loadOverviewConsumption(isRoot bool, userID int, now int64) hubOverviewCons
 	sources := make(map[string]struct{})
 	suppliers := make(map[int]struct{})
 	for _, row := range data.Rows {
-		if !isRoot && row.UserID != userID {
+		if !isRoot && !slices.Contains(visibleOwners, row.UserID) {
 			continue
 		}
 		if row.Quota < 0 || row.RecentQuota < 0 {

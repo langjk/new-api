@@ -21,7 +21,10 @@ type channelUsageDownstream struct {
 }
 
 type channelUsageGroup struct {
-	UserID        int                      `json:"user_id"`
+	UserID int `json:"user_id"`
+	// ParentID is set on owner rows of supplier sub-accounts: the id of the
+	// top-level supplier the sub-account's usage rolls up to.
+	ParentID      int                      `json:"parent_id,omitempty"`
 	Username      string                   `json:"username"`
 	DisplayName   string                   `json:"display_name"`
 	Source        string                   `json:"source"`
@@ -184,11 +187,26 @@ func GetChannelUsageTotals(c *gin.Context) {
 		data = snapshot.Totals
 	}
 	allUsers := c.GetInt("role") >= common.RoleRootUser
+	parentIDs, err := model.SubAccountParentIDs()
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	// A top-level supplier sees its sub-accounts' raw usage next to its own;
+	// every party settles on the same quota at its own discount.
+	var visibleOwners []int
+	if !allUsers {
+		visibleOwners, err = model.SupervisedUserIDs(c.GetInt("id"))
+		if err != nil {
+			common.ApiError(c, err)
+			return
+		}
+	}
 	owners := map[int]*channelUsageGroup{}
 	sources := map[string]*channelUsageGroup{}
 	for _, user := range data.Users {
-		if allUsers || user.ID == c.GetInt("id") {
-			owners[user.ID] = &channelUsageGroup{UserID: user.ID, Username: user.Username, DisplayName: user.DisplayName, Downstreams: []channelUsageDownstream{}}
+		if allUsers || slices.Contains(visibleOwners, user.ID) {
+			owners[user.ID] = &channelUsageGroup{UserID: user.ID, ParentID: parentIDs[user.ID], Username: user.Username, DisplayName: user.DisplayName, Downstreams: []channelUsageDownstream{}}
 		}
 	}
 	selected := make([]channelUsageGroup, 0)
@@ -243,7 +261,7 @@ func GetChannelUsageTotals(c *gin.Context) {
 	for _, interval := range timelineIntervals {
 		hour := interval.Start - interval.Start%3600
 		for _, row := range interval.Rows {
-			if !allUsers && row.UserID != c.GetInt("id") {
+			if !allUsers && !slices.Contains(visibleOwners, row.UserID) {
 				continue
 			}
 			if row.Quota < 0 {
@@ -282,11 +300,11 @@ func GetChannelUsageTotals(c *gin.Context) {
 	})
 	for pass, rows := range [][]channelUsageGroup{data.Rows, selected} {
 		for _, row := range rows {
-			if !allUsers && row.UserID != c.GetInt("id") {
+			if !allUsers && !slices.Contains(visibleOwners, row.UserID) {
 				continue
 			}
 			if owners[row.UserID] == nil {
-				owners[row.UserID] = &channelUsageGroup{UserID: row.UserID, Username: row.Username, DisplayName: row.DisplayName, Downstreams: []channelUsageDownstream{}}
+				owners[row.UserID] = &channelUsageGroup{UserID: row.UserID, ParentID: parentIDs[row.UserID], Username: row.Username, DisplayName: row.DisplayName, Downstreams: []channelUsageDownstream{}}
 			}
 			if sources[row.Source] == nil {
 				sources[row.Source] = &channelUsageGroup{Source: row.Source, Downstreams: []channelUsageDownstream{}}

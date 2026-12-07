@@ -192,13 +192,14 @@ func buildChannelListQuery(group string, statusFilter int, typeFilter int) *gorm
 	return query
 }
 
-// applyChannelOwnerFilter restricts the query to channels owned by userId
-// when the caller is not a root user.
+// applyChannelOwnerFilter restricts a channel list query to the channels a
+// non-root caller may read: its own and its sub-accounts'. Edits stay limited
+// to the caller's own channels through callerOwnsChannels.
 func applyChannelOwnerFilter(query *gorm.DB, role int, userId int) *gorm.DB {
 	if role >= common.RoleRootUser {
 		return query
 	}
-	return query.Where("creator_id = ?", userId)
+	return model.WhereChannelOwnedBy(query, userId, true)
 }
 
 func GetChannelOps(c *gin.Context) {
@@ -366,6 +367,7 @@ func GetAllChannels(c *gin.Context) {
 	for _, datum := range channelData {
 		clearChannelInfo(datum)
 		redactChannelDispatchInfo(c, datum)
+		redactSubAccountChannel(c, datum)
 	}
 
 	countQuery := applyChannelOwnerFilter(buildChannelListQuery(groupFilter, statusFilter, -1), callerRole, callerId)
@@ -652,6 +654,7 @@ func SearchChannels(c *gin.Context) {
 	for _, datum := range pagedData {
 		clearChannelInfo(datum)
 		redactChannelDispatchInfo(c, datum)
+		redactSubAccountChannel(c, datum)
 	}
 
 	c.JSON(http.StatusOK, gin.H{
@@ -676,7 +679,7 @@ func GetChannel(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	if !callerOwnsChannels(c, id) {
+	if !callerSupervisesChannels(c, id) {
 		return
 	}
 	channel, err := model.GetChannelById(id, false)
@@ -695,6 +698,7 @@ func GetChannel(c *gin.Context) {
 		}
 		clearChannelInfo(channel)
 		redactChannelDispatchInfo(c, channel)
+		redactSubAccountChannel(c, channel)
 	}
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
@@ -1868,7 +1872,7 @@ func BatchUpdateChannelStatus(c *gin.Context) {
 		common.ApiErrorT(c, "Invalid parameters")
 		return
 	}
-	if !callerOwnsChannels(c, req.Ids...) {
+	if !callerSupervisesChannels(c, req.Ids...) {
 		return
 	}
 	var autoDisabledIDs []int

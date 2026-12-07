@@ -53,12 +53,23 @@ func outboundRequestContext(c *gin.Context) context.Context {
 	return ctx
 }
 
-// callerOwnsChannels enforces channel ownership: root may act on every
-// channel, other admins only on channels whose creator_id is their own id.
-// It writes the error response and returns false when access is denied;
+// callerOwnsChannels enforces channel ownership for edits: root may act on
+// every channel, other admins only on channels whose creator_id is their own
+// id. It writes the error response and returns false when access is denied;
 // channels owned by someone else are reported as missing so their existence
 // is not revealed.
 func callerOwnsChannels(c *gin.Context, ids ...int) bool {
+	return authorizeChannelOwnership(c, false, ids)
+}
+
+// callerSupervisesChannels is callerOwnsChannels widened to the channels of
+// the caller's sub-accounts. A top-level supplier may read and
+// enable/disable those channels, so only those routes use it.
+func callerSupervisesChannels(c *gin.Context, ids ...int) bool {
+	return authorizeChannelOwnership(c, true, ids)
+}
+
+func authorizeChannelOwnership(c *gin.Context, includeSubAccounts bool, ids []int) bool {
 	if c.GetInt("role") >= common.RoleRootUser {
 		return true
 	}
@@ -67,9 +78,8 @@ func callerOwnsChannels(c *gin.Context, ids ...int) bool {
 		return true
 	}
 	var owned int64
-	err := model.DB.Model(&model.Channel{}).
-		Where("id IN ? AND creator_id = ?", ids, c.GetInt("id")).
-		Count(&owned).Error
+	query := model.DB.Model(&model.Channel{}).Where("id IN ?", ids)
+	err := model.WhereChannelOwnedBy(query, c.GetInt("id"), includeSubAccounts).Count(&owned).Error
 	if err != nil {
 		common.ApiError(c, err)
 		return false
@@ -97,17 +107,40 @@ func callerOwnsChannels(c *gin.Context, ids ...int) bool {
 // ChannelOwnerGuard applies callerOwnsChannels to routes addressing a single
 // channel through the :id path parameter.
 func ChannelOwnerGuard(c *gin.Context) {
+	guardChannelRoute(c, false)
+}
+
+// ChannelSupervisorGuard applies callerSupervisesChannels to the :id routes a
+// top-level supplier may use on its sub-accounts' channels.
+func ChannelSupervisorGuard(c *gin.Context) {
+	guardChannelRoute(c, true)
+}
+
+func guardChannelRoute(c *gin.Context, includeSubAccounts bool) {
 	id, err := strconv.Atoi(c.Param("id"))
 	if err != nil {
 		common.ApiErrorT(c, "Invalid parameters")
 		c.Abort()
 		return
 	}
-	if !callerOwnsChannels(c, id) {
+	if !authorizeChannelOwnership(c, includeSubAccounts, []int{id}) {
 		c.Abort()
 		return
 	}
 	c.Next()
+}
+
+// redactSubAccountChannel hides the fields that may embed upstream
+// credentials (proxy URLs in setting, auth headers, override bodies) when a
+// top-level supplier reads a channel created by one of its sub-accounts.
+// Root and the channel's creator keep the full keyless view.
+func redactSubAccountChannel(c *gin.Context, channel *model.Channel) {
+	if channel == nil || c.GetInt("role") >= common.RoleRootUser || channel.CreatorId == c.GetInt("id") {
+		return
+	}
+	channel.Setting = nil
+	channel.ParamOverride = nil
+	channel.HeaderOverride = nil
 }
 
 func channelHasSensitiveChanges(channel *PatchChannel, origin *model.Channel, requestData map[string]any) bool {

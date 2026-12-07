@@ -2,6 +2,7 @@ package controller
 
 import (
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/model"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -13,9 +14,11 @@ import (
 )
 
 func TestChannelUsageTotalsOwnerIsolationAndSanitization(t *testing.T) {
+	db := setupOverviewTestDB(t)
+	require.NoError(t, db.Create(&model.User{Id: 4, Username: "carol", Role: common.RoleAdminUser, ParentId: 1, AffCode: "CAROL4"}).Error)
 	path := filepath.Join(t.TempDir(), "snapshot.json")
 	t.Setenv("DOWNSTREAM_USAGE_SNAPSHOT", path)
-	require.NoError(t, os.WriteFile(path, []byte(`{"channel_totals":{"metric":"channel_sync_delta","updated_at":1000,"window_start":700,"window_end":1000,"error":"dial tcp 10.0.0.5:8080: secret upstream error","recent_error":"raw internal failure","channels":{"private-key":"hidden"},"rows":[{"user_id":1,"username":"alice","source":"gpt-openai","quota":100,"recent_quota":5,"channel_count":1},{"user_id":2,"username":"bob","source":"gpt-openai","quota":200,"recent_quota":10,"channel_count":2}],"users":[{"id":1,"username":"alice"},{"id":2,"username":"bob"},{"id":3,"username":"zero"}]}}`), 0600))
+	require.NoError(t, os.WriteFile(path, []byte(`{"channel_totals":{"metric":"channel_sync_delta","updated_at":1000,"window_start":700,"window_end":1000,"error":"dial tcp 10.0.0.5:8080: secret upstream error","recent_error":"raw internal failure","channels":{"private-key":"hidden"},"rows":[{"user_id":1,"username":"alice","source":"gpt-openai","quota":100,"recent_quota":5,"channel_count":1},{"user_id":2,"username":"bob","source":"gpt-openai","quota":200,"recent_quota":10,"channel_count":2},{"user_id":4,"username":"carol","source":"gpt-openai","quota":40,"recent_quota":2,"channel_count":1}],"users":[{"id":1,"username":"alice"},{"id":2,"username":"bob"},{"id":3,"username":"zero"},{"id":4,"username":"carol"}]}}`), 0600))
 	for _, role := range []int{0, common.RoleCommonUser, common.RoleAdminUser, common.RoleRootUser} {
 		response := httptest.NewRecorder()
 		c, _ := gin.CreateTestContext(response)
@@ -27,13 +30,16 @@ func TestChannelUsageTotalsOwnerIsolationAndSanitization(t *testing.T) {
 		assert.NotContains(t, body, "private-key")
 		assert.NotContains(t, body, "hidden")
 		if role >= common.RoleRootUser {
-			assert.Contains(t, body, `"quota":300`)
-			assert.Contains(t, body, `"recent_quota":15`)
+			assert.Contains(t, body, `"quota":340`)
+			assert.Contains(t, body, `"recent_quota":17`)
 			assert.Contains(t, body, "zero")
 			assert.Contains(t, body, "secret upstream error")
 			assert.Contains(t, body, "raw internal failure")
 		} else if role >= common.RoleAdminUser {
+			// Alice sees the raw usage of her sub-account carol next to her own.
 			assert.Contains(t, body, `"quota":100`)
+			assert.Contains(t, body, `"user_id":4,"parent_id":1,"username":"carol"`)
+			assert.Contains(t, body, `"quota":140`)
 			assert.NotContains(t, body, "bob")
 			assert.NotContains(t, body, "zero")
 			assert.NotContains(t, body, "secret upstream error")
@@ -45,6 +51,19 @@ func TestChannelUsageTotalsOwnerIsolationAndSanitization(t *testing.T) {
 			assert.NotContains(t, body, "alice")
 		}
 	}
+
+	// The sub-account sees only its own usage, not its parent's.
+	response := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(response)
+	c.Set("id", 4)
+	c.Set("role", common.RoleAdminUser)
+	c.Request = httptest.NewRequest(http.MethodGet, "/api/data/channel-totals", nil)
+	GetChannelUsageTotals(c)
+	body := response.Body.String()
+	assert.Contains(t, body, `"username":"carol"`)
+	assert.Contains(t, body, `"quota":40`)
+	assert.NotContains(t, body, "alice")
+	assert.NotContains(t, body, "bob")
 }
 
 func TestChannelUsageTotalsMissingSnapshotIsUnavailable(t *testing.T) {
@@ -58,6 +77,7 @@ func TestChannelUsageTotalsMissingSnapshotIsUnavailable(t *testing.T) {
 }
 
 func TestChannelUsageTotalsRangeAndDownstreamIsolation(t *testing.T) {
+	setupOverviewTestDB(t)
 	path := filepath.Join(t.TempDir(), "snapshot.json")
 	t.Setenv("DOWNSTREAM_USAGE_SNAPSHOT", path)
 	require.NoError(t, os.WriteFile(path, []byte(`{"channel_totals":{"updated_at":1600,"rows":[{"user_id":1,"source":"gpt","quota":100,"downstreams":[{"downstream":"noah","quota":110},{"downstream":"__unattributed__","quota":-10}]},{"user_id":2,"source":"gpt","quota":999,"downstreams":[{"downstream":"private-site","quota":999}]}],"users":[{"id":1,"username":"alice"},{"id":2,"username":"bob"}],"history":[{"start":1000,"end":1300,"rows":[{"user_id":1,"source":"gpt","quota":20,"downstreams":[{"downstream":"noah","quota":25},{"downstream":"__unattributed__","quota":-5}]},{"user_id":2,"source":"gpt","quota":30}]},{"start":1300,"end":1600,"rows":[]}]}}`), 0600))
@@ -109,6 +129,7 @@ func TestChannelUsageTotalsRangeAndDownstreamIsolation(t *testing.T) {
 }
 
 func TestChannelUsageTotalsRejectsInvalidRangesAndMarksGaps(t *testing.T) {
+	setupOverviewTestDB(t)
 	path := filepath.Join(t.TempDir(), "snapshot.json")
 	t.Setenv("DOWNSTREAM_USAGE_SNAPSHOT", path)
 	require.NoError(t, os.WriteFile(path, []byte(`{"channel_totals":{"updated_at":1900,"history":[{"start":1000,"end":1300,"rows":[]},{"start":1300,"end":1600,"error":"counter_changed","rows":[]},{"start":1600,"end":1900,"rows":[]}]}}`), 0600))
@@ -139,6 +160,7 @@ func TestChannelUsageTotalsRejectsNonReconcilingBreakdown(t *testing.T) {
 }
 
 func TestChannelUsageTotalsTimelineAggregationAndOwnerIsolation(t *testing.T) {
+	setupOverviewTestDB(t)
 	path := filepath.Join(t.TempDir(), "snapshot.json")
 	t.Setenv("DOWNSTREAM_USAGE_SNAPSHOT", path)
 	require.NoError(t, os.WriteFile(path, []byte(`{"channel_totals":{"updated_at":7800,"rows":[{"user_id":1,"source":"gpt-azure","quota":100},{"user_id":1,"source":"claude-azure","quota":50},{"user_id":2,"source":"gpt-openai","quota":300}],"users":[{"id":1,"username":"alice"},{"id":2,"username":"bob"}],"history":[{"start":3600,"end":3900,"rows":[{"user_id":1,"source":"gpt-azure","quota":10},{"user_id":2,"source":"gpt-openai","quota":100}]},{"start":3900,"end":4200,"rows":[{"user_id":1,"source":"gpt-azure","quota":25},{"user_id":1,"source":"claude-azure","quota":15}]},{"start":4200,"end":4500,"error":"counter_changed","rows":[{"user_id":1,"source":"gpt-azure","quota":999}]},{"start":7200,"end":7500,"rows":[{"user_id":1,"source":"claude-azure","quota":35},{"user_id":2,"source":"gpt-azure","quota":40}]}]}}`), 0600))
