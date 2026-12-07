@@ -117,6 +117,10 @@ type User struct {
 	// and the generic update paths never write it.
 	ParentId         int                        `json:"parent_id" gorm:"type:int;not null;default:0;index;column:parent_id"`
 	AdminPermissions map[string]map[string]bool `json:"admin_permissions,omitempty" gorm:"-:all"`
+	// ParentUsername and SubAccountCount are filled only for the root user
+	// list, by FillSubAccountRelations; they are not stored.
+	ParentUsername  string `json:"parent_username,omitempty" gorm:"-:all"`
+	SubAccountCount int64  `json:"sub_account_count,omitempty" gorm:"-:all"`
 }
 
 func (user *User) ToBaseUser() *UserBase {

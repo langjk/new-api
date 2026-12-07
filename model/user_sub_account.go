@@ -66,6 +66,52 @@ func SubAccountParentIDs() (map[int]int, error) {
 	return parents, nil
 }
 
+// FillSubAccountRelations shows who belongs to whom in a page of the user
+// list: each sub-account gets its top-level supplier's username, soft-deleted
+// suppliers included, and each top-level supplier gets the number of its live
+// sub-accounts.
+func FillSubAccountRelations(users []*User) error {
+	if len(users) == 0 {
+		return nil
+	}
+	userIDs := make([]int, 0, len(users))
+	parentIDs := make([]int, 0)
+	for _, user := range users {
+		userIDs = append(userIDs, user.Id)
+		if user.ParentId > 0 {
+			parentIDs = append(parentIDs, user.ParentId)
+		}
+	}
+	if len(parentIDs) > 0 {
+		var parents []User
+		if err := DB.Unscoped().Select("id", "username").Where("id IN ?", parentIDs).Find(&parents).Error; err != nil {
+			return err
+		}
+		usernames := make(map[int]string, len(parents))
+		for _, parent := range parents {
+			usernames[parent.Id] = parent.Username
+		}
+		for _, user := range users {
+			user.ParentUsername = usernames[user.ParentId]
+		}
+	}
+	var counts []struct {
+		ParentId        int
+		SubAccountCount int64
+	}
+	if err := DB.Model(&User{}).Select("parent_id, COUNT(*) AS sub_account_count").Where("parent_id IN ?", userIDs).Group("parent_id").Find(&counts).Error; err != nil {
+		return err
+	}
+	byParent := make(map[int]int64, len(counts))
+	for _, row := range counts {
+		byParent[row.ParentId] = row.SubAccountCount
+	}
+	for _, user := range users {
+		user.SubAccountCount = byParent[user.Id]
+	}
+	return nil
+}
+
 // WhereChannelOwnedBy restricts a channel query to channels created by
 // userID and, when includeSubAccounts is set, to channels created by
 // userID's sub-accounts as well. A top-level supplier may read and

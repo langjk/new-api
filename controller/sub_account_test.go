@@ -112,6 +112,40 @@ func TestSupplierSubAccountLifecycle(t *testing.T) {
 	require.True(t, listed.Success)
 	assert.Equal(t, 1, listed.Data.Limit)
 
+	// Root's user list shows the sub-account under its supplier, and the
+	// supplier with its number of sub-accounts.
+	type listedUser struct {
+		Id              int    `json:"id"`
+		ParentUsername  string `json:"parent_username"`
+		SubAccountCount int64  `json:"sub_account_count"`
+	}
+	rootList := func(handler gin.HandlerFunc, query string) map[int]listedUser {
+		recorder := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(recorder)
+		c.Request = httptest.NewRequest(http.MethodGet, "/api/user/?"+query, nil)
+		handler(c)
+		var response struct {
+			Success bool   `json:"success"`
+			Message string `json:"message"`
+			Data    struct {
+				Items []listedUser `json:"items"`
+			} `json:"data"`
+		}
+		require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &response), recorder.Body.String())
+		require.True(t, response.Success, response.Message)
+		byID := make(map[int]listedUser, len(response.Data.Items))
+		for _, user := range response.Data.Items {
+			byID[user.Id] = user
+		}
+		return byID
+	}
+	allUsers := rootList(GetAllUsers, "p=1&page_size=50")
+	assert.Equal(t, "supplier-parent", allUsers[sub.Id].ParentUsername)
+	assert.EqualValues(t, 1, allUsers[parent.Id].SubAccountCount)
+	assert.Empty(t, allUsers[parent.Id].ParentUsername)
+	assert.Zero(t, allUsers[stranger.Id].SubAccountCount)
+	assert.Equal(t, "supplier-parent", rootList(SearchUsers, "keyword=sub-one&p=1&page_size=50")[sub.Id].ParentUsername)
+
 	// A disabled parent locks its sub-accounts out.
 	active, err := model.SubAccountParentActive(sub.Id)
 	require.NoError(t, err)
@@ -171,6 +205,10 @@ func TestSupplierSubAccountLifecycle(t *testing.T) {
 	assert.EqualValues(t, 1, deletedCount)
 	require.NoError(t, db.First(&channel, channel.Id).Error)
 	assert.Equal(t, parent.Id, channel.CreatorId)
+	// The deleted sub-account still names its supplier but no longer counts.
+	allUsers = rootList(GetAllUsers, "p=1&page_size=50")
+	assert.Equal(t, "supplier-parent", allUsers[sub.Id].ParentUsername)
+	assert.Zero(t, allUsers[parent.Id].SubAccountCount)
 	var critical int64
 	require.NoError(t, db.Model(&model.AuditLog{}).Where("action = ? AND severity = ?", "sub_account.manage", model.AuditSeverityCritical).Count(&critical).Error)
 	assert.EqualValues(t, 2, critical)

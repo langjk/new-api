@@ -219,20 +219,48 @@ export function useUsersColumns(): ColumnDef<User>[] {
         accessorKey: 'role',
         header: t('Role'),
         cell: ({ row }) => {
-          const roleValue = row.getValue('role') as number
-          const roleConfig = USER_ROLES[roleValue as keyof typeof USER_ROLES]
+          const user = row.original
+          const roleConfig = USER_ROLES[user.role as keyof typeof USER_ROLES]
 
           if (!roleConfig) {
             return null
           }
 
-          return <span className='text-sm'>{t(roleConfig.labelKey)}</span>
+          // A supplier sub-account names its top-level supplier; a top-level
+          // supplier shows how many sub-accounts it has.
+          let relation = ''
+          if (user.parent_id) {
+            relation = user.parent_username
+              ? t('Sub-account of {{username}} (ID: {{id}})', {
+                  username: user.parent_username,
+                  id: user.parent_id,
+                })
+              : t('Sub-account of ID {{id}}', { id: user.parent_id })
+          } else if (user.sub_account_count) {
+            relation = t('Sub-accounts: {{count}}', {
+              count: user.sub_account_count,
+            })
+          }
+
+          return (
+            <div className='flex min-w-0 flex-col gap-1'>
+              <span className='text-sm'>{t(roleConfig.labelKey)}</span>
+              {relation && (
+                <div
+                  data-table-text='secondary'
+                  className='text-muted-foreground max-w-[180px] text-xs font-normal'
+                >
+                  <LongText>{relation}</LongText>
+                </div>
+              )}
+            </div>
+          )
         },
         filterFn: (row, id, value) => {
           return value.includes(String(row.getValue(id)))
         },
         enableSorting: false,
-        size: 120,
+        size: 200,
         meta: { mobileOrder: 20 },
       },
       {
