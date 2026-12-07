@@ -84,7 +84,11 @@ export async function updateUserSettings(
     return { success: false, message: profile.message }
   }
   const settings = normalizeUserSettings(profile.data.setting)
-  const res = await api.put('/api/user/setting', { ...settings, ...data })
+  const res = await api.put('/api/user/setting', {
+    ...settings,
+    ...data,
+    record_ip_log: true,
+  })
   return res.data
 }
 

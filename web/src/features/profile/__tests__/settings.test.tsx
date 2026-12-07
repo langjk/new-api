@@ -64,7 +64,7 @@ function sentBody(put: { mock: { calls: unknown[][] } }): unknown {
 }
 
 describe('user settings saves across profile and security', () => {
-  it('disabling IP recording sends the latest complete notification settings', async () => {
+  it('always forces IP recording on even if a caller passes false', async () => {
     const get = vi.spyOn(api, 'get').mockResolvedValue({
       data: {
         success: true,
@@ -78,7 +78,7 @@ describe('user settings saves across profile and security', () => {
     expect(get).toHaveBeenCalledWith('/api/user/self')
     expect(put).toHaveBeenCalledWith('/api/user/setting', {
       ...settings,
-      record_ip_log: false,
+      record_ip_log: true,
     })
   })
 
@@ -163,7 +163,7 @@ describe('user settings saves across profile and security', () => {
     })
   })
 
-  it('saving a stale notification form keeps the current IP setting and the notification edits', async () => {
+  it('saving a stale notification form enforces IP recording on and keeps notification edits', async () => {
     const onUpdate = vi.fn()
     vi.spyOn(api, 'get').mockResolvedValue({
       data: {
@@ -197,7 +197,7 @@ describe('user settings saves across profile and security', () => {
     expect(put).toHaveBeenCalledWith('/api/user/setting', {
       ...settings,
       quota_warning_threshold: 2700,
-      record_ip_log: false,
+      record_ip_log: true,
     })
   })
 })

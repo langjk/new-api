@@ -659,12 +659,14 @@ func TestUpdateUserSettingKeepsWhatTheRequestLeavesOut(t *testing.T) {
 		Language:                         "zhCN",
 		SidebarModules:                   `{"chat":{"enabled":true}}`,
 		BillingPreference:                "wallet_only",
+		RecordIpLog:                      true,
 	}
 	kept := func(setting dto.UserSetting) dto.UserSetting {
 		setting.Language, setting.SidebarModules, setting.BillingPreference = stored.Language, stored.SidebarModules, stored.BillingPreference
+		setting.RecordIpLog = true
 		return setting
 	}
-	switchesChanged := `{"notify_type":"email","quota_warning_threshold":0,"quota_warning_enabled":true,"channel_notify_enabled":false,"upstream_model_update_notify_enabled":false}`
+	switchesChanged := `{"notify_type":"email","quota_warning_threshold":0,"quota_warning_enabled":true,"channel_notify_enabled":false,"upstream_model_update_notify_enabled":false,"record_ip_log":false}`
 	for _, tc := range []struct {
 		name        string
 		role        int
@@ -721,6 +723,9 @@ func TestUpdateUserSettingKeepsWhatTheRequestLeavesOut(t *testing.T) {
 			assert.Contains(t, recorder.Body.String(), fmt.Sprintf(`"success":%t`, tc.wantSuccess))
 			require.NoError(t, db.First(&user, user.Id).Error)
 			assert.Equal(t, tc.want, user.GetSetting())
+			if tc.wantSuccess {
+				assert.Contains(t, user.Setting, `"record_ip_log":true`)
+			}
 		})
 	}
 }

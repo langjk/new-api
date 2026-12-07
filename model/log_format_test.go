@@ -1,10 +1,13 @@
 package model
 
 import (
+	"net/http"
+	"net/http/httptest"
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
 
+	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -241,4 +244,52 @@ func TestLogFormattingPreservesLargeIntegerLexemes(t *testing.T) {
 		FormatAdminLogs(adminLogs)
 		assert.Equal(t, unprivileged, adminLogs[0].Other)
 	})
+}
+
+func TestRecordLogsAlwaysRecordClientIP(t *testing.T) {
+	require.NoError(t, DB.Exec("DELETE FROM logs").Error)
+	require.NoError(t, DB.Exec("DELETE FROM users").Error)
+
+	oldLogConsumeEnabled := common.LogConsumeEnabled
+	oldDataExportEnabled := common.DataExportEnabled
+	common.LogConsumeEnabled = true
+	common.DataExportEnabled = false
+	t.Cleanup(func() {
+		common.LogConsumeEnabled = oldLogConsumeEnabled
+		common.DataExportEnabled = oldDataExportEnabled
+	})
+
+	user := User{
+		Username: "ip-log-user",
+		Role:     common.RoleCommonUser,
+		Status:   common.UserStatusEnabled,
+		AffCode:  "ip-log-aff",
+		Setting:  `{"record_ip_log":false}`,
+	}
+	require.NoError(t, DB.Create(&user).Error)
+	assert.True(t, user.GetSetting().RecordIpLog)
+	assert.True(t, (&UserBase{Setting: `{"record_ip_log":false}`}).GetSetting().RecordIpLog)
+
+	gin.SetMode(gin.TestMode)
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	req.RemoteAddr = "203.0.113.42:54321"
+	c.Request = req
+	c.Set("username", user.Username)
+
+	RecordConsumeLog(c, user.Id, RecordConsumeLogParams{
+		ChannelId: 1,
+		ModelName: "gpt-4o",
+		TokenName: "test-token",
+		Content:   []*common.Message{common.NewMessage("ok")},
+	})
+	RecordErrorLog(c, user.Id, 1, "gpt-4o", "test-token", "upstream error", 0, 1, false, "default", nil)
+
+	var logs []Log
+	require.NoError(t, LOG_DB.Where("user_id = ?", user.Id).Order("id asc").Find(&logs).Error)
+	require.Len(t, logs, 2)
+	assert.Equal(t, LogTypeConsume, logs[0].Type)
+	assert.Equal(t, "203.0.113.42", logs[0].Ip)
+	assert.Equal(t, LogTypeError, logs[1].Type)
+	assert.Equal(t, "203.0.113.42", logs[1].Ip)
 }

@@ -171,6 +171,7 @@ func (user *User) GetSetting() dto.UserSetting {
 			common.SysLog(common.LogText("failed to unmarshal setting: %s", err.Error()))
 		}
 	}
+	setting.RecordIpLog = true
 	return setting
 }
 
