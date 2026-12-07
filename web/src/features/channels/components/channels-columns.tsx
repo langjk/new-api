@@ -824,19 +824,8 @@ export function useChannelsColumns(
                   )}
                   <UpstreamUpdateTags channel={channel} />
                 </div>
-                <div className='flex max-w-full flex-wrap items-center gap-1.5'>
-                  <StatusBadge
-                    label={
-                      sensitiveVisible
-                        ? channel.creator_username || t('Unknown')
-                        : SENSITIVE_MASK
-                    }
-                    className='max-w-full'
-                    variant='blue'
-                    size='sm'
-                    copyable={false}
-                  />
-                  {channel.key_duplicate && (
+                {channel.key_duplicate && (
+                  <div className='flex max-w-full flex-wrap items-center gap-1.5'>
                     <TooltipProvider delay={100}>
                       <Tooltip>
                         <TooltipTrigger
@@ -866,8 +855,8 @@ export function useChannelsColumns(
                         </TooltipContent>
                       </Tooltip>
                     </TooltipProvider>
-                  )}
-                </div>
+                  </div>
+                )}
                 {channel.remark && (
                   <TooltipProvider delay={200}>
                     <Tooltip>
@@ -890,6 +879,33 @@ export function useChannelsColumns(
         },
         size: 260,
         minSize: 200,
+      },
+
+      // Vendor (uploader) column
+      {
+        accessorKey: 'creator_username',
+        header: t('Vendor'),
+        enableSorting: false,
+        cell: ({ row }) => {
+          if (isTagAggregateRow(row.original)) {
+            return null
+          }
+          const creatorUsername = row.original.creator_username
+          return (
+            <StatusBadge
+              label={
+                sensitiveVisible
+                  ? creatorUsername || t('Unknown')
+                  : SENSITIVE_MASK
+              }
+              className='-ml-1.5 max-w-full'
+              variant='blue'
+              size='sm'
+              copyable={false}
+            />
+          )
+        },
+        size: 120,
       },
 
       // 中转状态列（dispatcher 写入，每个下游一枚徽章：状态+消耗）

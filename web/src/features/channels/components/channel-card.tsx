@@ -67,6 +67,7 @@ function ChannelCardComponent({
   const selectCell = renderCell('select')
   const typeCell = renderCell('type')
   const nameCell = renderCell('name')
+  const creatorCell = renderCell('creator_username')
   const statusCell = renderCell('status')
   const actionsCell = renderCell('actions')
   const priorityCell = renderCell('priority')
@@ -117,6 +118,11 @@ function ChannelCardComponent({
                 </div>
               )}
               {nameCell}
+              {!isTagRow && creatorCell && (
+                <div className='mt-1 [&_[data-slot=status-badge]]:!ml-0'>
+                  {creatorCell}
+                </div>
+              )}
             </div>
             <div
               data-column-id='priority'

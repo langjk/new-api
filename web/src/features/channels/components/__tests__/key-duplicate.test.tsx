@@ -22,7 +22,7 @@ import {
   getCoreRowModel,
   useReactTable,
 } from '@tanstack/react-table'
-import { render, screen } from '@testing-library/react'
+import { render, screen, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, expect, test } from 'vitest'
 
@@ -30,51 +30,103 @@ import { channelSchema, type Channel } from '../../types'
 import { useChannelsColumns } from '../channels-columns'
 import { ChannelsProvider, useChannels } from '../channels-provider'
 
-function ChannelName(props: { channel: Channel }) {
+function ChannelNameAndVendor(props: { channel: Channel }) {
   const { setSensitiveVisible } = useChannels()
+  const columns = useChannelsColumns({ enableSelection: false })
   const table = useReactTable({
     data: [props.channel],
-    columns: useChannelsColumns({ enableSelection: false }),
+    columns,
     getCoreRowModel: getCoreRowModel(),
   })
-  const cell = table
-    .getRowModel()
-    .rows[0]?.getAllCells()
-    .find((item) => item.column.id === 'name')
+  const headers = table.getHeaderGroups()[0]?.headers ?? []
+  const cells = table.getRowModel().rows[0]?.getAllCells() ?? []
+  const nameCell = cells.find((item) => item.column.id === 'name')
+  const vendorCell = cells.find((item) => item.column.id === 'creator_username')
+  const vendorHeader = headers.find(
+    (item) => item.column.id === 'creator_username'
+  )
   return (
     <>
       <button type='button' onClick={() => setSensitiveVisible(false)}>
         Hide sensitive details
       </button>
-      {cell ? flexRender(cell.column.columnDef.cell, cell.getContext()) : null}
+      <table>
+        <thead>
+          <tr>
+            {headers.map((header) => (
+              <th
+                key={header.id}
+                data-column-id={header.column.id}
+                data-sortable={String(header.column.getCanSort())}
+              >
+                {flexRender(
+                  header.column.columnDef.header,
+                  header.getContext()
+                )}
+              </th>
+            ))}
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td data-testid='name-cell'>
+              {nameCell
+                ? flexRender(
+                    nameCell.column.columnDef.cell,
+                    nameCell.getContext()
+                  )
+                : null}
+            </td>
+            <td
+              data-testid='vendor-cell'
+              aria-label={
+                typeof vendorHeader?.column.columnDef.header === 'string'
+                  ? vendorHeader.column.columnDef.header
+                  : undefined
+              }
+            >
+              {vendorCell
+                ? flexRender(
+                    vendorCell.column.columnDef.cell,
+                    vendorCell.getContext()
+                  )
+                : null}
+            </td>
+          </tr>
+        </tbody>
+      </table>
     </>
   )
 }
 
-function renderName(
+function renderChannelRow(
   duplicate?: boolean,
   ids?: number[],
-  username = 'uploader_alice'
+  username: string | null | undefined = 'uploader_alice',
+  extra?: Partial<Channel>
 ) {
-  const channel = channelSchema.parse({
-    id: 1,
-    type: 1,
-    key: '',
-    name: 'New channel',
-    status: 1,
-    created_time: 1,
-    test_time: 0,
-    response_time: 0,
-    balance_updated_time: 0,
-    key_duplicate: duplicate,
-    key_duplicate_ids: ids,
-    creator_username: username,
-  })
+  const channel = {
+    ...channelSchema.parse({
+      id: 1,
+      type: 1,
+      key: '',
+      name: 'New channel',
+      status: 1,
+      created_time: 1,
+      test_time: 0,
+      response_time: 0,
+      balance_updated_time: 0,
+      key_duplicate: duplicate,
+      key_duplicate_ids: ids,
+      creator_username: username,
+    }),
+    ...extra,
+  }
   const client = new QueryClient()
   return render(
     <QueryClientProvider client={client}>
       <ChannelsProvider>
-        <ChannelName channel={channel} />
+        <ChannelNameAndVendor channel={channel} />
       </ChannelsProvider>
     </QueryClientProvider>
   )
@@ -82,15 +134,35 @@ function renderName(
 
 afterEach(() => localStorage.clear())
 
-test('uploader username replaces the type next to the name and duplicate numbers remain', () => {
-  renderName(true, [39842, 39843])
-  expect(screen.getByText('uploader_alice')).toBeVisible()
-  expect(screen.queryByText('OpenAI')).not.toBeInTheDocument()
-  expect(screen.getByText('Duplicate key: 39842, 39843')).toBeVisible()
+test('vendor is rendered in its own column after name while duplicate numbers stay in name', () => {
+  renderChannelRow(true, [39842, 39843])
+  const columnIds = screen
+    .getAllByRole('columnheader')
+    .map((th) => th.getAttribute('data-column-id'))
+  expect(columnIds.indexOf('creator_username')).toBe(
+    columnIds.indexOf('name') + 1
+  )
+  expect(columnIds.indexOf('dispatch_info')).toBe(
+    columnIds.indexOf('creator_username') + 1
+  )
+
+  const vendorHeader = screen.getByRole('columnheader', { name: 'Vendor' })
+  expect(vendorHeader).toHaveAttribute('data-sortable', 'false')
+
+  const nameCell = screen.getByTestId('name-cell')
+  expect(within(nameCell).getByText('New channel')).toBeVisible()
+  expect(
+    within(nameCell).getByText('Duplicate key: 39842, 39843')
+  ).toBeVisible()
+  expect(within(nameCell).queryByText('uploader_alice')).not.toBeInTheDocument()
+  expect(within(nameCell).queryByText('OpenAI')).not.toBeInTheDocument()
+
+  const vendorCell = screen.getByTestId('vendor-cell')
+  expect(within(vendorCell).getByText('uploader_alice')).toBeVisible()
 })
 
 test('a duplicate key shows a warning next to the channel and explains the match by keyboard', async () => {
-  renderName(true)
+  renderChannelRow(true)
   expect(screen.getByText('New channel')).toBeVisible()
   const badge = screen.getByText('Duplicate key')
   expect(badge).toBeVisible()
@@ -107,30 +179,43 @@ test('a duplicate key shows a warning next to the channel and explains the match
 test.each([false, undefined])(
   'a channel with duplicate flag %s has no duplicate warning',
   (duplicate) => {
-    renderName(duplicate)
+    renderChannelRow(duplicate)
     expect(screen.getByText('New channel')).toBeVisible()
     expect(screen.queryByText('Duplicate key')).not.toBeInTheDocument()
   }
 )
 
-test('missing uploader is shown as unknown instead of inferred from channel type', () => {
-  renderName(false, undefined, '')
-  expect(screen.getByText('Unknown')).toBeVisible()
+test('missing uploader is shown as unknown in the vendor column instead of inferred from channel type', () => {
+  renderChannelRow(false, undefined, '')
+  const vendorCell = screen.getByTestId('vendor-cell')
+  expect(within(vendorCell).getByText('Unknown')).toBeVisible()
   expect(screen.queryByText('OpenAI')).not.toBeInTheDocument()
 })
 
-test('hiding sensitive details masks the uploader and duplicate channel numbers', async () => {
-  renderName(true, [39842])
+test('hiding sensitive details masks the vendor column and duplicate channel numbers', async () => {
+  renderChannelRow(true, [39842])
   await userEvent
     .setup()
     .click(screen.getByRole('button', { name: 'Hide sensitive details' }))
   expect(screen.queryByText('uploader_alice')).not.toBeInTheDocument()
   expect(screen.queryByText('Duplicate key: 39842')).not.toBeInTheDocument()
   expect(screen.queryByTitle('uploader_alice')).not.toBeInTheDocument()
+  expect(
+    within(screen.getByTestId('vendor-cell')).getByText('••••')
+  ).toBeVisible()
 })
 
-test('a long uploader username is preserved in the label tooltip', () => {
+test('a long uploader username is preserved in the vendor column label tooltip', () => {
   const username = 'uploader_with_a_long_username_0123456789'
-  renderName(false, undefined, username)
-  expect(screen.getByTitle(username)).toBeVisible()
+  renderChannelRow(false, undefined, username)
+  expect(
+    within(screen.getByTestId('vendor-cell')).getByTitle(username)
+  ).toBeVisible()
+})
+
+test('tag aggregate row leaves the vendor column empty', () => {
+  renderChannelRow(false, undefined, 'uploader_alice', {
+    children: [],
+  } as Partial<Channel>)
+  expect(screen.getByTestId('vendor-cell')).toBeEmptyDOMElement()
 })
