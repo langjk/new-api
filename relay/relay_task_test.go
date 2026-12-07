@@ -230,7 +230,10 @@ func newTaskSubmitContext(t *testing.T, originalModel, mapping string) (*gin.Con
 		c.Set("model_mapping", mapping)
 	}
 	c.Set("task_request", map[string]any{"prompt": "p"})
-	return c, &relaycommon.RelayInfo{TaskRelayInfo: &relaycommon.TaskRelayInfo{}}
+	return c, &relaycommon.RelayInfo{
+		TaskRelayInfo: &relaycommon.TaskRelayInfo{},
+		UserSetting:   kitdto.UserSetting{AcceptUnsetRatioModel: common.GetPointer(false)},
+	}
 }
 
 func TestRelayTaskSubmitMapsBeforeValidateWhenOriginSet(t *testing.T) {

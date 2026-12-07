@@ -236,7 +236,7 @@ func ListModels(c *gin.Context, modelType int) {
 		userId := c.GetInt("id")
 		if userId > 0 {
 			userSettings, _ := model.GetUserSetting(userId, false)
-			if userSettings.AcceptUnsetRatioModel {
+			if userSettings.AcceptsUnsetRatioModel() {
 				acceptUnsetRatioModel = true
 			}
 		}

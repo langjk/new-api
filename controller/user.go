@@ -1396,7 +1396,7 @@ type UpdateUserSettingRequest struct {
 	GotifyPriority                   int     `json:"gotify_priority,omitempty"`
 	UpstreamModelUpdateNotifyEnabled *bool   `json:"upstream_model_update_notify_enabled,omitempty"`
 	ChannelNotifyEnabled             *bool   `json:"channel_notify_enabled,omitempty"`
-	AcceptUnsetModelRatioModel       bool    `json:"accept_unset_model_ratio_model"`
+	AcceptUnsetModelRatioModel       *bool   `json:"accept_unset_model_ratio_model,omitempty"`
 	RecordIpLog                      bool    `json:"record_ip_log"`
 }
 
@@ -1497,7 +1497,9 @@ func UpdateUserSetting(c *gin.Context) {
 	settings := user.GetSetting()
 	settings.NotifyType = req.QuotaWarningType
 	settings.QuotaWarningThreshold = req.QuotaWarningThreshold
-	settings.AcceptUnsetRatioModel = req.AcceptUnsetModelRatioModel
+	if req.AcceptUnsetModelRatioModel != nil {
+		settings.AcceptUnsetRatioModel = req.AcceptUnsetModelRatioModel
+	}
 	// 强制开启使用和错误日志 IP 记录，忽略客户端关闭请求
 	settings.RecordIpLog = true
 	if req.QuotaWarningEnabled != nil {

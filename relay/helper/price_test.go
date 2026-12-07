@@ -694,10 +694,65 @@ func TestModelPriceHelperDeepSeekThinkingTailsBillAtBase(t *testing.T) {
 		assert.Equal(t, expression, info.TieredBillingSnapshot.ExprString, origin)
 	}
 
-	info := &relaycommon.RelayInfo{OriginModelName: "deepseek-v4-pro-max", UserGroup: "default", UsingGroup: "default"}
+	info := &relaycommon.RelayInfo{
+		OriginModelName: "deepseek-v4-pro-max",
+		UserGroup:       "default",
+		UsingGroup:      "default",
+		UserSetting:     dto.UserSetting{AcceptUnsetRatioModel: common.GetPointer(false)},
+	}
 	_, err := ModelPriceHelper(ctx, info, 1000, &types.TokenCountMeta{})
 	require.Error(t, err)
 	assert.Equal(t, "deepseek-v4-pro-max", info.GetBillingModelName())
+}
+
+func TestModelPriceHelperAcceptUnsetRatioModelDefaultOn(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	require.NoError(t, i18n.Init())
+	oldSelfUse := operation_setting.SelfUseModeEnabled
+	operation_setting.SelfUseModeEnabled = false
+	t.Cleanup(func() { operation_setting.SelfUseModeEnabled = oldSelfUse })
+
+	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	ctx.Set("group", "default")
+
+	for _, tc := range []struct {
+		name    string
+		setting *bool
+		wantErr bool
+	}{
+		{name: "unset defaults to enabled", setting: nil, wantErr: false},
+		{name: "explicitly enabled", setting: common.GetPointer(true), wantErr: false},
+		{name: "explicitly disabled", setting: common.GetPointer(false), wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			info := &relaycommon.RelayInfo{
+				OriginModelName: "zz-unpriced-default-on-model",
+				UserGroup:       "default",
+				UsingGroup:      "default",
+				UserSetting:     dto.UserSetting{AcceptUnsetRatioModel: tc.setting},
+			}
+			_, err := ModelPriceHelper(ctx, info, 1000, &types.TokenCountMeta{})
+			if tc.wantErr {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+			}
+
+			perCallInfo := &relaycommon.RelayInfo{
+				OriginModelName: "zz-unpriced-default-on-model",
+				UserGroup:       "default",
+				UsingGroup:      "default",
+				UserSetting:     dto.UserSetting{AcceptUnsetRatioModel: tc.setting},
+			}
+			_, err = ModelPriceHelperPerCall(ctx, perCallInfo)
+			if tc.wantErr {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
 }
 
 func TestModelPriceHelperNativeGeminiNoThinkingDoesNotAliasBillingModel(t *testing.T) {

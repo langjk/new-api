@@ -44,6 +44,7 @@ const profile: UserProfile = {
 const settings = {
   notify_type: 'webhook',
   quota_warning_threshold: 1200,
+  quota_warning_enabled: true,
   notification_email: '',
   webhook_url: 'https://example.com/notify',
   webhook_secret: 'webhook-secret',
@@ -101,7 +102,6 @@ describe('user settings saves across profile and security', () => {
       gotify_url: '',
       gotify_token: '',
       gotify_priority: 5,
-      accept_unset_model_ratio_model: false,
       record_ip_log: true,
       upstream_model_update_notify_enabled: false,
     })
@@ -240,11 +240,17 @@ describe('notifications a user receives', () => {
     { name: 'admin', role: ROLE.ADMIN, channel: undefined },
     { name: 'root', role: ROLE.SUPER_ADMIN, channel: true },
   ])(
-    'a $name who never chose sees the reminder on and the channel switch as $channel',
+    'a $name who never chose sees the reminder off and the channel switch as $channel',
     (row) => {
       renderNotificationTab(row.role, { notify_type: 'email' })
       expect(
         screen.getByRole('switch', { name: 'Low balance reminder' })
+      ).not.toBeChecked()
+      expect(
+        screen.queryByRole('spinbutton', { name: 'Reminder threshold (USD)' })
+      ).not.toBeInTheDocument()
+      expect(
+        screen.getByRole('switch', { name: 'Accept Unpriced Models' })
       ).toBeChecked()
       const channel = screen.queryByRole('switch', {
         name: 'Channel notifications',
@@ -295,8 +301,9 @@ describe('notifications a user receives', () => {
   })
 
   it('an empty threshold shows the site default and saves as the site default', async () => {
-    const put = mockSave(ROLE.USER, { notify_type: 'email' })
-    const onUpdate = renderNotificationTab(ROLE.USER, { notify_type: 'email' })
+    const setting = { notify_type: 'email', quota_warning_enabled: true }
+    const put = mockSave(ROLE.USER, setting)
+    const onUpdate = renderNotificationTab(ROLE.USER, setting)
     const threshold = screen.getByRole('spinbutton', {
       name: 'Reminder threshold (USD)',
     })
@@ -310,7 +317,11 @@ describe('notifications a user receives', () => {
   })
 
   it('an untouched threshold is saved as stored, in quota units', async () => {
-    const setting = { notify_type: 'email', quota_warning_threshold: 1234 }
+    const setting = {
+      notify_type: 'email',
+      quota_warning_enabled: true,
+      quota_warning_threshold: 1234,
+    }
     const put = mockSave(ROLE.USER, setting)
     const onUpdate = renderNotificationTab(ROLE.USER, setting)
     expect(
@@ -320,9 +331,26 @@ describe('notifications a user receives', () => {
     expect(sentBody(put)).toMatchObject({ quota_warning_threshold: 1234 })
   })
 
-  it('turning the reminder off hides its threshold and saves the switch', async () => {
+  it('turning the reminder on shows its threshold and saves the switch', async () => {
     const put = mockSave(ROLE.USER, { notify_type: 'email' })
     const onUpdate = renderNotificationTab(ROLE.USER, { notify_type: 'email' })
+    expect(
+      screen.queryByRole('spinbutton', { name: 'Reminder threshold (USD)' })
+    ).not.toBeInTheDocument()
+    fireEvent.click(
+      screen.getByRole('switch', { name: 'Low balance reminder' })
+    )
+    expect(
+      screen.getByRole('spinbutton', { name: 'Reminder threshold (USD)' })
+    ).toBeInTheDocument()
+    await save(onUpdate)
+    expect(sentBody(put)).toMatchObject({ quota_warning_enabled: true })
+  })
+
+  it('turning the reminder off hides its threshold and saves the switch', async () => {
+    const setting = { notify_type: 'email', quota_warning_enabled: true }
+    const put = mockSave(ROLE.USER, setting)
+    const onUpdate = renderNotificationTab(ROLE.USER, setting)
     fireEvent.click(
       screen.getByRole('switch', { name: 'Low balance reminder' })
     )
@@ -341,6 +369,22 @@ describe('notifications a user receives', () => {
     await save(onUpdate)
     expect(sentBody(put)).not.toHaveProperty('channel_notify_enabled')
     expect(sentBody(put)).not.toHaveProperty('quota_warning_enabled')
+    expect(sentBody(put)).not.toHaveProperty('accept_unset_model_ratio_model')
+  })
+
+  it('turning accept unpriced models off saves the switch', async () => {
+    const put = mockSave(ROLE.USER, { notify_type: 'email' })
+    const onUpdate = renderNotificationTab(ROLE.USER, { notify_type: 'email' })
+    const toggle = screen.getByRole('switch', {
+      name: 'Accept Unpriced Models',
+    })
+    expect(toggle).toBeChecked()
+    fireEvent.click(toggle)
+    expect(toggle).not.toBeChecked()
+    await save(onUpdate)
+    expect(sentBody(put)).toMatchObject({
+      accept_unset_model_ratio_model: false,
+    })
   })
 
   it('root turning channel notifications off saves the switch', async () => {

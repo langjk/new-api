@@ -25,8 +25,8 @@ import (
 // A low-balance reminder goes out once, on the charge that takes a wallet or
 // subscription balance below the threshold. A balance already below it earns
 // nothing more until a top-up lifts it back above the line. The site switch
-// and the user's switch both turn reminders off; a user who never chose gets
-// them.
+// and the user's switch must both be on; a user who never chose does not get
+// reminders.
 func TestQuotaReminderFiresOncePerDrop(t *testing.T) {
 	previousEnabled, previousThreshold := common.QuotaRemindEnabled, common.QuotaRemindThreshold
 	t.Cleanup(func() {
@@ -45,8 +45,16 @@ func TestQuotaReminderFiresOncePerDrop(t *testing.T) {
 		want        []bool
 	}{
 		{
-			name:        "never chosen: one reminder per drop, again after a top-up",
+			name:        "never chosen defaults to off",
 			siteEnabled: true,
+			start:       1500,
+			changes:     []int64{-600},
+			want:        []bool{false},
+		},
+		{
+			name:        "switched on with site default threshold: one reminder per drop, again after a top-up",
+			siteEnabled: true,
+			setting:     dto.UserSetting{QuotaWarningEnabled: &on},
 			start:       1500,
 			changes:     []int64{-400, -200, -300, +1500, -1200},
 			want:        []bool{false, true, false, true},
@@ -62,6 +70,7 @@ func TestQuotaReminderFiresOncePerDrop(t *testing.T) {
 		{
 			name:        "a charge that lands exactly on the threshold does not remind",
 			siteEnabled: true,
+			setting:     dto.UserSetting{QuotaWarningEnabled: &on},
 			start:       1200,
 			changes:     []int64{-200, -1},
 			want:        []bool{false, true},

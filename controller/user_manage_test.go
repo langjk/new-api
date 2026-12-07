@@ -682,7 +682,17 @@ func TestUpdateUserSettingKeepsWhatTheRequestLeavesOut(t *testing.T) {
 			want: kept(dto.UserSetting{
 				NotifyType: dto.NotifyTypeWebhook, WebhookUrl: "https://example.com/hook", WebhookSecret: "hook-secret",
 				QuotaWarningThreshold: 2000, QuotaWarningEnabled: &off, ChannelNotifyEnabled: &on, UpstreamModelUpdateNotifyEnabled: true,
-				AcceptUnsetRatioModel: true, RecordIpLog: true,
+				AcceptUnsetRatioModel: &on, RecordIpLog: true,
+			}),
+		},
+		{
+			name:        "user explicitly disables accept unset model ratio",
+			role:        common.RoleCommonUser,
+			body:        `{"notify_type":"email","quota_warning_threshold":0,"accept_unset_model_ratio_model":false}`,
+			wantSuccess: true,
+			want: kept(dto.UserSetting{
+				NotifyType: dto.NotifyTypeEmail, QuotaWarningEnabled: &off, ChannelNotifyEnabled: &on,
+				UpstreamModelUpdateNotifyEnabled: true, AcceptUnsetRatioModel: &off,
 			}),
 		},
 		{

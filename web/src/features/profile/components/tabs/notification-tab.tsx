@@ -123,11 +123,13 @@ export function NotificationTab({
   }
 
   const notifyType = settings.notify_type
-  // Switches the user never chose: reminders stay on, and root alone gets
-  // channel notifications.
-  const quotaWarningEnabled = settings.quota_warning_enabled ?? true
+  // Switches the user never chose: reminders stay off, unpriced models stay
+  // on, and root alone gets channel notifications.
+  const quotaWarningEnabled = settings.quota_warning_enabled ?? false
   const channelNotifyEnabled =
     settings.channel_notify_enabled ?? role >= ROLE.SUPER_ADMIN
+  const acceptUnsetModelRatioModel =
+    settings.accept_unset_model_ratio_model ?? true
   const tokensOnly = getCurrencyDisplay().meta.kind === 'tokens'
 
   return (
@@ -430,7 +432,7 @@ export function NotificationTab({
           <Switch
             id='acceptUnsetPrice'
             className='shrink-0'
-            checked={settings.accept_unset_model_ratio_model}
+            checked={acceptUnsetModelRatioModel}
             onCheckedChange={(checked) =>
               updateField('accept_unset_model_ratio_model', checked)
             }

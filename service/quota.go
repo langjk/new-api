@@ -540,7 +540,7 @@ func quotaReminderDue(userSetting dto.UserSetting, before int64, after int64) bo
 	if !common.QuotaRemindEnabled {
 		return false
 	}
-	if userSetting.QuotaWarningEnabled != nil && !*userSetting.QuotaWarningEnabled {
+	if userSetting.QuotaWarningEnabled == nil || !*userSetting.QuotaWarningEnabled {
 		return false
 	}
 	threshold := float64(common.QuotaRemindThreshold)

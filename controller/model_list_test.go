@@ -464,6 +464,16 @@ func TestListModelsIncludesTieredBillingModel(t *testing.T) {
 		Password: "password",
 		Group:    "default",
 		Status:   common.UserStatusEnabled,
+		AffCode:  "model-list-1001",
+		Setting:  `{"accept_unset_model_ratio_model":false}`,
+	}).Error)
+	require.NoError(t, db.Create(&model.User{
+		Id:       1002,
+		Username: "model-list-default-user",
+		Password: "password",
+		Group:    "default",
+		Status:   common.UserStatusEnabled,
+		AffCode:  "model-list-1002",
 	}).Error)
 	require.NoError(t, db.Create(&[]model.Ability{
 		{Group: "default", Model: "zz-tiered-visible-model", ChannelId: 1, Enabled: true},
@@ -484,6 +494,17 @@ func TestListModelsIncludesTieredBillingModel(t *testing.T) {
 	require.NotContains(t, ids, "zz-tiered-empty-expr-model")
 	require.NotContains(t, ids, "zz-tiered-missing-expr-model")
 	require.NotContains(t, ids, "zz-unpriced-model")
+
+	defaultRecorder := httptest.NewRecorder()
+	defaultCtx, _ := gin.CreateTestContext(defaultRecorder)
+	defaultCtx.Request = httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+	defaultCtx.Set("id", 1002)
+
+	ListModels(defaultCtx, constant.ChannelTypeOpenAI)
+
+	defaultIDs := decodeListModelsResponse(t, defaultRecorder)
+	require.Contains(t, defaultIDs, "zz-tiered-visible-model")
+	require.Contains(t, defaultIDs, "zz-unpriced-model")
 
 	pricingByName := pricingByModelName(model.GetPricing())
 	visiblePricing, ok := pricingByName["zz-tiered-visible-model"]

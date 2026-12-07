@@ -100,7 +100,7 @@ export interface UserSettings {
   notify_type?: NotifyType
   /** Quota warning threshold in quota units; 0 or absent uses the site default */
   quota_warning_threshold?: number
-  /** Receive low balance reminders; absent means on */
+  /** Receive low balance reminders; absent means off */
   quota_warning_enabled?: boolean
   /** Webhook URL */
   webhook_url?: string
@@ -116,7 +116,7 @@ export interface UserSettings {
   gotify_token?: string
   /** Gotify message priority (0-10) */
   gotify_priority?: number
-  /** Accept unset model ratio model */
+  /** Accept unset model ratio model; absent means on */
   accept_unset_model_ratio_model?: boolean
   /** Record IP log */
   record_ip_log?: boolean
