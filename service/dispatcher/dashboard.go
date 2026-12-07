@@ -600,6 +600,20 @@ func loadLocalUsageTotalsInputs() ([]ChannelUsageInputRow, []ChannelTotalsUser, 
 	return outRows, outUsers, nil
 }
 
+func LastChannelTotalsUpdatedAt() int64 {
+	raw, err := model.GetDispatchSnapshot(model.DispatchSnapshotChannelTotals)
+	if err != nil || raw == "" {
+		return 0
+	}
+	var parsed struct {
+		UpdatedAt int64 `json:"updated_at"`
+	}
+	if common.UnmarshalJsonStr(raw, &parsed) != nil || parsed.UpdatedAt <= 0 {
+		return 0
+	}
+	return parsed.UpdatedAt
+}
+
 // RunDashboardSyncOnce refreshes channel_totals and enabled downstream hourly usage snapshots,
 // persisting them into dispatch_snapshots (and optionally mirroring DOWNSTREAM_USAGE_SNAPSHOT).
 func RunDashboardSyncOnce(ctx context.Context, cfg model.DispatchConfig) error {
@@ -613,24 +627,31 @@ func RunDashboardSyncWithReport(ctx context.Context, cfg model.DispatchConfig) (
 	prevSites, prevTotals := loadPreviousDashboardSnapshots()
 	now := time.Now().Unix()
 
-	rows, users, err := loadLocalUsageTotalsInputs()
 	var nextTotals *ChannelTotalsSnapshot
-	if err == nil {
-		contributions, cErr := model.DispatchDownstreamContributions()
-		if cErr == nil {
-			nextTotals, err = AggregateChannelTotals(rows, users, prevTotals, now, contributions)
-		} else {
-			err = cErr
+	keepPrevTotals := prevTotals != nil && prevTotals.UpdatedAt > 0 && now-prevTotals.UpdatedAt >= 0 && now-prevTotals.UpdatedAt < 240
+	if keepPrevTotals {
+		// Avoid overwriting a fresh 5-minute baseline with a sampling_gap when triggered early
+		// (e.g. manual dashboard sync or container restart).
+		nextTotals = prevTotals
+	} else {
+		rows, users, err := loadLocalUsageTotalsInputs()
+		if err == nil {
+			contributions, cErr := model.DispatchDownstreamContributions()
+			if cErr == nil {
+				nextTotals, err = AggregateChannelTotals(rows, users, prevTotals, now, contributions)
+			} else {
+				err = cErr
+			}
 		}
-	}
-	if err != nil {
-		fallback := ChannelTotalsSnapshot{}
-		if prevTotals != nil {
-			fallback = *prevTotals
+		if err != nil {
+			fallback := ChannelTotalsSnapshot{}
+			if prevTotals != nil {
+				fallback = *prevTotals
+			}
+			fallback.Error = "Channel usage snapshot unavailable"
+			fallback.RecentError = "sync_failed"
+			nextTotals = &fallback
 		}
-		fallback.Error = "Channel usage snapshot unavailable"
-		fallback.RecentError = "sync_failed"
-		nextTotals = &fallback
 	}
 	if nextTotals != nil {
 		report.ChannelTotalsRows = len(nextTotals.Rows)
@@ -687,8 +708,10 @@ func RunDashboardSyncWithReport(ctx context.Context, cfg model.DispatchConfig) (
 	if err := model.SaveDispatchSnapshot(model.DispatchSnapshotSites, string(sitesEncoded), now); err != nil {
 		return report, err
 	}
-	if err := model.SaveDispatchSnapshot(model.DispatchSnapshotChannelTotals, string(totalsEncoded), now); err != nil {
-		return report, err
+	if !keepPrevTotals {
+		if err := model.SaveDispatchSnapshot(model.DispatchSnapshotChannelTotals, string(totalsEncoded), now); err != nil {
+			return report, err
+		}
 	}
 
 	if mirrorPath := strings.TrimSpace(os.Getenv("DOWNSTREAM_USAGE_SNAPSHOT")); mirrorPath != "" {

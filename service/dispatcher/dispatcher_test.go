@@ -1005,4 +1005,43 @@ func TestDeadSyncBackoffFairQuotaNotFoundFinalizeAndMutex(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, 0, dashReport.SiteTotal)
 	assert.Equal(t, 0, dashReport.SiteFailed)
+
+	// Re-running dashboard sync within <240s preserves previous channel_totals baseline (no sampling_gap).
+	freshTotals := ChannelTotalsSnapshot{
+		Metric:      "channel_sync_delta",
+		UpdatedAt:   now - 60,
+		WindowStart: now - 360,
+		WindowEnd:   now - 60,
+		RecentError: "",
+	}
+	encodedTotals, err := common.Marshal(freshTotals)
+	require.NoError(t, err)
+	require.NoError(t, model.SaveDispatchSnapshot(model.DispatchSnapshotChannelTotals, string(encodedTotals), now-60))
+
+	earlyReport, err := RunDashboardSyncWithReport(context.Background(), savedSkip)
+	require.NoError(t, err)
+	assert.Equal(t, "", earlyReport.RecentError)
+	assert.Equal(t, now-60, LastChannelTotalsUpdatedAt())
+
+	// Persistent dead-queue ordering puts oldest past-due unsettled channels ahead of newer/attempted ones.
+	rOld, rNew := 501, 502
+	require.NoError(t, model.DB.Create(&model.DispatchMapping{
+		ChannelId: 31, Downstream: "man", DownstreamGroup: "g",
+		Status: "dead", RemoteChannelId: &rOld, CreatedAt: now - 10*86400, UpdatedAt: now - 10*86400,
+	}).Error)
+	require.NoError(t, model.DB.Create(&model.DispatchMapping{
+		ChannelId: 32, Downstream: "man", DownstreamGroup: "g",
+		Status: "dead", RemoteChannelId: &rNew, CreatedAt: now - 2*86400, UpdatedAt: now - 2*86400,
+	}).Error)
+	require.NoError(t, model.DB.Create(&model.DispatchUsageSettlement{
+		Downstream: "man", RemoteChannelId: rOld, DueAt: now - 9*86400,
+	}).Error)
+	require.NoError(t, model.DB.Create(&model.DispatchUsageSettlement{
+		Downstream: "man", RemoteChannelId: rNew, DueAt: now - 1*86400,
+	}).Error)
+	manDead, err := model.DeadDispatchUsageRows(false, map[string]bool{"man": true})
+	require.NoError(t, err)
+	require.Len(t, manDead, 2)
+	assert.Equal(t, rOld, manDead[0].RemoteChannelId)
+	assert.Equal(t, rNew, manDead[1].RemoteChannelId)
 }

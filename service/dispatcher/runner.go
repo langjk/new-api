@@ -348,6 +348,13 @@ func (r *Runner) ensureInitialized() error {
 	if err := model.EnsureDispatchInstanceMeta(); err != nil {
 		return err
 	}
+	r.mu.Lock()
+	if r.lastDashboardSync.IsZero() {
+		if ts := LastChannelTotalsUpdatedAt(); ts > 0 {
+			r.lastDashboardSync = time.Unix(ts, 0)
+		}
+	}
+	r.mu.Unlock()
 	_, exists, err := model.GetDispatchMeta(model.DispatchMetaManualV1)
 	if err != nil || exists {
 		return err
@@ -1479,8 +1486,9 @@ func (r *Runner) scheduleManUsageSync(ctx context.Context, cfg model.DispatchCon
 				return b.remoteID - a.remoteID
 			})
 		}
+		// Active channels rotate by in-memory attempt time; dead channels preserve
+		// DB-backed priority order (unsettled past-due first, then oldest last_attempt_at).
 		sortByAttempt(liveMan)
-		sortByAttempt(deadMan)
 
 		// Reserve up to manUsageLiveQuota slots for active channels, giving unused slots to the other pool.
 		deadQuota := min(len(deadMan), manUsageBatchSize-manUsageLiveQuota)
@@ -1492,7 +1500,7 @@ func (r *Runner) scheduleManUsageSync(ctx context.Context, cfg model.DispatchCon
 		batch := make([]usageTarget, 0, liveQuota+deadQuota)
 		batch = append(batch, liveMan[:liveQuota]...)
 		batch = append(batch, deadMan[:deadQuota]...)
-		for _, t := range batch {
+		for _, t := range liveMan[:liveQuota] {
 			r.manUsageAttempted[t.remoteID] = nowSec
 		}
 		r.mu.Unlock()
@@ -1571,30 +1579,29 @@ func (r *Runner) collectUsageTargetsSplit(cfg model.DispatchConfig, onlyMan bool
 		}
 	}
 	deadSeen := make(map[usageTarget]bool)
+	deadList := make([]usageTarget, 0)
 	if deadRows, err := model.DeadDispatchUsageRows(false, enabled); err == nil {
 		for _, d := range deadRows {
 			if enabled[d.Downstream] {
 				key := usageTarget{downstream: d.Downstream, remoteID: d.RemoteChannelId}
-				if !liveSeen[key] {
+				if !liveSeen[key] && !deadSeen[key] {
 					deadSeen[key] = true
+					deadList = append(deadList, key)
 				}
 			}
 		}
 	}
-	toSorted := func(set map[usageTarget]bool) []usageTarget {
-		list := make([]usageTarget, 0, len(set))
-		for t := range set {
-			list = append(list, t)
-		}
-		slices.SortFunc(list, func(a, b usageTarget) int {
-			if a.downstream != b.downstream {
-				return strings.Compare(a.downstream, b.downstream)
-			}
-			return a.remoteID - b.remoteID
-		})
-		return list
+	liveList := make([]usageTarget, 0, len(liveSeen))
+	for t := range liveSeen {
+		liveList = append(liveList, t)
 	}
-	return toSorted(liveSeen), toSorted(deadSeen)
+	slices.SortFunc(liveList, func(a, b usageTarget) int {
+		if a.downstream != b.downstream {
+			return strings.Compare(a.downstream, b.downstream)
+		}
+		return a.remoteID - b.remoteID
+	})
+	return liveList, deadList
 }
 
 func (r *Runner) fetchUsageBatch(ctx context.Context, cfg model.DispatchConfig, targets []usageTarget, workers int) map[usageTarget]ChannelStatsFetch {
@@ -2120,6 +2127,10 @@ func (r *Runner) UsageSync(ctx context.Context, cfg model.DispatchConfig, force 
 					}
 				}
 			}
+		} else if !remoteActive {
+			// Advance last_attempt_at even when settlement is not ready (e.g. UsageFinal=false)
+			// so persistent dead-queue ordering rotates past this channel instead of starving older ones.
+			_ = model.RecordDispatchSettlementAttempt(h.Downstream, h.RemoteChannelId, nowSec)
 		}
 		if entry, ok := buildChannelSyncLog(syncedAt, h.ChannelId, h.Downstream, h.DownstreamGroup, h.RemoteChannelId, h.SourceTable, h.UsedQuota, h.BanReason, h.BanTime, stats, eventOverride, ""); ok {
 			report.ChannelLogs = append(report.ChannelLogs, entry)

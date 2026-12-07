@@ -8,6 +8,7 @@ import (
 	"math"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -256,17 +257,19 @@ type DispatchDisplayRow struct {
 
 // DispatchDeadUsageRow represents a dead current or historical leg queued for settlement or daily audit.
 type DispatchDeadUsageRow struct {
-	SourceTable           string // "dispatch" | "dispatch_history"
-	HistoryId             int
-	ChannelId             int
-	Downstream            string
-	DownstreamGroup       string
-	RemoteChannelId       int
-	UsedQuota             *int64
-	BanReason             *string
-	BanTime               *int64
-	SettlementCompletedAt *int64
-	SettlementStableSince *int64
+	SourceTable             string // "dispatch" | "dispatch_history"
+	HistoryId               int
+	ChannelId               int
+	Downstream              string
+	DownstreamGroup         string
+	RemoteChannelId         int
+	UsedQuota               *int64
+	BanReason               *string
+	BanTime                 *int64
+	SettlementDueAt         int64
+	SettlementCompletedAt   *int64
+	SettlementStableSince   *int64
+	SettlementLastAttemptAt *int64
 }
 
 // DispatchHealthObservation captures one polled downstream channel observation.
@@ -1369,8 +1372,10 @@ func DeadDispatchUsageRows(force bool, downstreams map[string]bool) ([]DispatchD
 				return
 			}
 		}
+		row.SettlementDueAt = settlement.DueAt
 		row.SettlementCompletedAt = completedAt
 		row.SettlementStableSince = stableSince
+		row.SettlementLastAttemptAt = settlement.LastAttemptAt
 		if force || completedAt == nil || *completedAt <= cutoff || !healthSeen[key] {
 			rows = append(rows, row)
 		}
@@ -1456,12 +1461,74 @@ func DeadDispatchUsageRows(force bool, downstreams map[string]bool) ([]DispatchD
 			break
 		}
 	}
-	filtered := make([]DispatchDeadUsageRow, 0, len(rows))
+	unsettled := make([]DispatchDeadUsageRow, 0)
+	selectedSettled := make([]DispatchDeadUsageRow, 0, len(selected))
 	for _, r := range rows {
-		if r.SettlementCompletedAt == nil || selected[remoteKey{ds: r.Downstream, rid: r.RemoteChannelId}] {
-			filtered = append(filtered, r)
+		if r.SettlementCompletedAt == nil {
+			unsettled = append(unsettled, r)
+		} else if selected[remoteKey{ds: r.Downstream, rid: r.RemoteChannelId}] {
+			selectedSettled = append(selectedSettled, r)
 		}
 	}
+	// Order unsettled rows persistently: past-due first, then never/oldest attempted, then oldest due_at.
+	slices.SortFunc(unsettled, func(a, b DispatchDeadUsageRow) int {
+		aPastDue := a.SettlementDueAt <= now
+		bPastDue := b.SettlementDueAt <= now
+		if aPastDue != bPastDue {
+			if aPastDue {
+				return -1
+			}
+			return 1
+		}
+		var aAttempt, bAttempt int64
+		if a.SettlementLastAttemptAt != nil {
+			aAttempt = *a.SettlementLastAttemptAt
+		}
+		if b.SettlementLastAttemptAt != nil {
+			bAttempt = *b.SettlementLastAttemptAt
+		}
+		if aAttempt != bAttempt {
+			if aAttempt < bAttempt {
+				return -1
+			}
+			return 1
+		}
+		if a.SettlementDueAt != b.SettlementDueAt {
+			if a.SettlementDueAt < b.SettlementDueAt {
+				return -1
+			}
+			return 1
+		}
+		if a.Downstream != b.Downstream {
+			return strings.Compare(a.Downstream, b.Downstream)
+		}
+		return a.RemoteChannelId - b.RemoteChannelId
+	})
+	slices.SortFunc(selectedSettled, func(a, b DispatchDeadUsageRow) int {
+		var aAttempt, bAttempt int64
+		if a.SettlementLastAttemptAt != nil {
+			aAttempt = *a.SettlementLastAttemptAt
+		}
+		if b.SettlementLastAttemptAt != nil {
+			bAttempt = *b.SettlementLastAttemptAt
+		}
+		if aAttempt != bAttempt {
+			if aAttempt < bAttempt {
+				return -1
+			}
+			return 1
+		}
+		if *a.SettlementCompletedAt != *b.SettlementCompletedAt {
+			if *a.SettlementCompletedAt < *b.SettlementCompletedAt {
+				return -1
+			}
+			return 1
+		}
+		return a.RemoteChannelId - b.RemoteChannelId
+	})
+	filtered := make([]DispatchDeadUsageRow, 0, len(unsettled)+len(selectedSettled))
+	filtered = append(filtered, unsettled...)
+	filtered = append(filtered, selectedSettled...)
 	return filtered, nil
 }
 
