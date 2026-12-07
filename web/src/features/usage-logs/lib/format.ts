@@ -583,6 +583,11 @@ const AUDIT_TEMPLATES: Record<string, string> = {
   'log.clear': 'Cleared historical logs',
   'log.cleanup_start': 'Log cleanup task started.',
   'log.export': 'Exported system logs',
+  // Automatic responses to repeated high-risk operations
+  'security.auto_disable':
+    'Account disabled automatically after {{count}} high-risk operations within {{window_minutes}} minutes',
+  'security.root_cooldown':
+    'Entered a {{cooldown_minutes}}-minute write cooldown after {{count}} high-risk operations within {{window_minutes}} minutes',
   // Security monitoring & auth failures
   'login.failed': 'Failed sign-in attempt via {{method}}',
   'user.security_verify_failed': 'Failed security verification ({{scope}})',

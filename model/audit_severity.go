@@ -16,6 +16,11 @@ const (
 	AuditSeverityHigh     = "high"
 	AuditSeverityMedium   = "medium"
 	AuditSeverityInfo     = "info"
+
+	// Actions the system records when it responds automatically to repeated
+	// high-risk operations by one account.
+	AuditActionAutoDisable  = "security.auto_disable"
+	AuditActionRootCooldown = "security.root_cooldown"
 )
 
 func ValidAuditSeverity(severity string) bool {
@@ -184,6 +189,12 @@ func ClassifyAuditOperation(entry AuditLog, action string, params map[string]any
 	case "log.export":
 		return AuditSeverityHigh, "sensitive_data_export", true
 
+	// Automatic responses to repeated high-risk operations.
+	case AuditActionAutoDisable:
+		return AuditSeverityCritical, "security_auto_disable", true
+	case AuditActionRootCooldown:
+		return AuditSeverityCritical, "security_root_cooldown", true
+
 	// Supplier (non-root admin) channel changes that alter what downstream
 	// sites receive: replaced credentials, model substitution through a model
 	// mapping, and channels the system disabled being put back into service.
@@ -209,13 +220,13 @@ func ClassifyAuditOperation(entry AuditLog, action string, params map[string]any
 		to, _ := auditParamInt64(params["status"])
 		if entry.ActorRole == common.RoleAdminUser && isTruthyAuditParam(params["changed"]) &&
 			from == common.ChannelStatusAutoDisabled && to == common.ChannelStatusEnabled {
-			return AuditSeverityHigh, "supplier_channel_reenable", true
+			return AuditSeverityMedium, "supplier_channel_reenable", true
 		}
 		return "", "", false
 	case "channel.status_update_batch":
 		count, _ := auditParamInt64(params["reenabled_auto_disabled_count"])
 		if entry.ActorRole == common.RoleAdminUser && count > 0 {
-			return AuditSeverityHigh, "supplier_channel_reenable", true
+			return AuditSeverityMedium, "supplier_channel_reenable", true
 		}
 		return "", "", false
 	default:

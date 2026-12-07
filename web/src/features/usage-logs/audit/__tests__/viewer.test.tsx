@@ -1044,6 +1044,26 @@ it('defaults to Core audit excluding access token calls, displays severity tiers
             status: 200,
             success: true,
           },
+          {
+            event_id: 'auto-disable-1',
+            created_at: 1788600300,
+            username: 'supplier',
+            actor_role: 10,
+            category: 'security',
+            severity: 'critical',
+            severity_reason: 'security_auto_disable',
+            action: 'security.auto_disable',
+            content:
+              'Account disabled automatically after 5 high-risk operations within 10 minutes',
+            other: {
+              op: {
+                action: 'security.auto_disable',
+                params: { count: 5, window_minutes: 10 },
+              },
+            },
+            status: 200,
+            success: true,
+          },
         ],
       },
     },
@@ -1080,6 +1100,13 @@ it('defaults to Core audit excluding access token calls, displays severity tiers
   const medRow = screen.getByRole('row', { name: /Created channel supplier-az/ })
   expect(medRow).toHaveTextContent('Medium risk')
   expect(medRow).toHaveTextContent('Supplier configured model mapping')
+  const autoDisableRow = screen.getByRole('row', {
+    name: /Account disabled automatically after 5 high-risk operations within 10 minutes/,
+  })
+  expect(autoDisableRow).toHaveTextContent('Critical')
+  expect(autoDisableRow).toHaveTextContent(
+    'Account auto-disabled for repeated high-risk operations'
+  )
 
   await user.click(within(critRow).getByRole('button', { name: 'Details' }))
   const dialog = await screen.findByRole('dialog', { name: 'Log Details' })

@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -89,6 +90,29 @@ func authHelper(c *gin.Context, minRole int) {
 	setDashboardAuthContext(c, user, identity, useAccessToken)
 	if lookup != nil {
 		setAccessTokenContext(c, lookup)
+	}
+
+	// Root in a security cooldown keeps read access but cannot change anything.
+	// The refusal is recorded as a medium denial, outside the high-risk count.
+	method := c.Request.Method
+	isWrite := method == "POST" || method == "PUT" || method == "PATCH" || method == "DELETE"
+	if user.Role >= common.RoleRootUser && isWrite {
+		if remaining, cooling := service.RootCooldownRemaining(user.Id); cooling {
+			authMethod := "session"
+			if useAccessToken {
+				authMethod = "access_token"
+			}
+			recordAuthzDeniedAudit(c, user.Id, user.Username, user.Role, authMethod, map[string]any{
+				"reason": "root_cooldown",
+				"method": method,
+				"route":  c.FullPath(),
+			})
+			abortWithWebMessage(c, http.StatusForbidden, "AUTH_ROOT_COOLDOWN", common.NewMessage(
+				"Security cooldown after repeated high-risk operations: write operations are paused for {{minutes}} more minutes",
+				map[string]any{"minutes": int((remaining + time.Minute - 1) / time.Minute)},
+			))
+			return
+		}
 	}
 
 	// 管理/root 写操作审计兜底：内聚在鉴权链路里，保证任何经过 AdminAuth/RootAuth

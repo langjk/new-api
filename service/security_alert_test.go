@@ -368,13 +368,13 @@ func TestSecurityAlertSupplierChannelRules(t *testing.T) {
 		{name: "supplier creates without a model mapping", role: common.RoleAdminUser, action: "channel.create",
 			params: map[string]any{"name": "plain"}},
 		{name: "supplier re-enables an automatically disabled channel", role: common.RoleAdminUser, action: "channel.status_update",
-			params: map[string]any{"from_status": 3, "status": 1, "changed": true}, wantRule: "supplier_channel_reenable", wantSeverity: SecuritySeverityHigh},
+			params: map[string]any{"from_status": 3, "status": 1, "changed": true}, wantRule: "supplier_channel_reenable", wantSeverity: SecuritySeverityMedium},
 		{name: "supplier re-enables a manually disabled channel", role: common.RoleAdminUser, action: "channel.status_update",
 			params: map[string]any{"from_status": 2, "status": 1, "changed": true}},
 		{name: "supplier status request that changed nothing", role: common.RoleAdminUser, action: "channel.status_update",
 			params: map[string]any{"from_status": 3, "status": 1, "changed": false}},
 		{name: "supplier batch re-enables automatically disabled channels", role: common.RoleAdminUser, action: "channel.status_update_batch",
-			params: map[string]any{"reenabled_auto_disabled_count": 2}, wantRule: "supplier_channel_reenable", wantSeverity: SecuritySeverityHigh},
+			params: map[string]any{"reenabled_auto_disabled_count": 2}, wantRule: "supplier_channel_reenable", wantSeverity: SecuritySeverityMedium},
 		{name: "root batch re-enables automatically disabled channels", role: common.RoleRootUser, action: "channel.status_update_batch",
 			params: map[string]any{"reenabled_auto_disabled_count": 2}},
 	} {
@@ -497,4 +497,110 @@ func TestFeishuBotSecurityWebhookCardSigningAndResponseValidation(t *testing.T) 
 	err = sendEnvSecurityWebhook(feishuURL, secret, payload)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "status_code=19024")
+}
+
+func TestSecurityAutoResponse(t *testing.T) {
+	truncate(t)
+	model.RegisterAuditLogHook(HandleAuditLogEvent)
+	t.Cleanup(func() {
+		model.RegisterAuditLogHook(nil)
+		model.LOG_DB.Exec("DELETE FROM audit_logs")
+		model.DB.Exec("DELETE FROM user_sessions")
+		rootCooldownUntil.Clear()
+	})
+
+	createUser := func(t *testing.T, username string, role int) *model.User {
+		user := &model.User{Username: username, Role: role, Status: common.UserStatusEnabled, Group: "default", AffCode: "auto-response-" + username}
+		require.NoError(t, model.DB.Create(user).Error)
+		return user
+	}
+	// A supplier replacing a channel key is classified high.
+	replaceChannelKey := func(user *model.User) {
+		model.RecordOperationAuditLog(user.Id, user.Role, "Updated channel", "203.0.113.7", "channel.update",
+			map[string]any{"changed_fields": []string{"key"}}, &model.AuditAdminInfo{AdminID: user.Id}, nil)
+	}
+	statusOf := func(t *testing.T, user *model.User) int {
+		reloaded, err := model.GetUserById(user.Id, false)
+		require.NoError(t, err)
+		return reloaded.Status
+	}
+	responses := func(t *testing.T, user *model.User, action string) []model.AuditLog {
+		var rows []model.AuditLog
+		require.NoError(t, model.LOG_DB.Where("user_id = ? AND action = ?", user.Id, action).Find(&rows).Error)
+		return rows
+	}
+	insertPastEvent := func(t *testing.T, user *model.User, action, severity string, age time.Duration) {
+		require.NoError(t, model.LOG_DB.Create(&model.AuditLog{
+			EventId: common.NewRequestId(), UserId: user.Id, ActorRole: user.Role,
+			CreatedAt: time.Now().Add(-age).Unix(), Severity: severity, Action: action,
+		}).Error)
+	}
+
+	t.Run("a supplier is disabled on the fifth high-risk operation within ten minutes", func(t *testing.T) {
+		supplier := createUser(t, "auto-disable-supplier", common.RoleAdminUser)
+		for range 4 {
+			replaceChannelKey(supplier)
+		}
+		require.Equal(t, common.UserStatusEnabled, statusOf(t, supplier))
+		assert.Empty(t, responses(t, supplier, model.AuditActionAutoDisable))
+
+		replaceChannelKey(supplier)
+		assert.Equal(t, common.UserStatusDisabled, statusOf(t, supplier))
+		disabled := responses(t, supplier, model.AuditActionAutoDisable)
+		require.Len(t, disabled, 1)
+		assert.Equal(t, model.AuditSeverityCritical, disabled[0].Severity)
+	})
+
+	t.Run("routine operations on one's own account do not count toward disabling", func(t *testing.T) {
+		supplier := createUser(t, "self-service-supplier", common.RoleAdminUser)
+		for range 5 {
+			model.RecordOperationAuditLog(supplier.Id, supplier.Role, "Account password change", "203.0.113.7", "user.password_change",
+				map[string]any{"success": true}, nil, nil)
+		}
+		for range 4 {
+			replaceChannelKey(supplier)
+		}
+		assert.Equal(t, common.UserStatusEnabled, statusOf(t, supplier))
+	})
+
+	t.Run("operations older than ten minutes do not count", func(t *testing.T) {
+		supplier := createUser(t, "stale-events-supplier", common.RoleAdminUser)
+		for range 4 {
+			insertPastEvent(t, supplier, "channel.update", model.AuditSeverityHigh, 11*time.Minute)
+		}
+		replaceChannelKey(supplier)
+		assert.Equal(t, common.UserStatusEnabled, statusOf(t, supplier))
+	})
+
+	t.Run("root enters a thirty-minute write cooldown on the tenth operation and stays enabled", func(t *testing.T) {
+		root := createUser(t, "auto-cooldown-root", common.RoleRootUser)
+		changeGroupRatio := func() {
+			model.RecordOperationAuditLog(root.Id, root.Role, "Updated system setting", "203.0.113.8", "option.update",
+				map[string]any{"key": "GroupRatio"}, &model.AuditAdminInfo{AdminID: root.Id}, nil)
+		}
+		for range 9 {
+			changeGroupRatio()
+		}
+		_, cooling := RootCooldownRemaining(root.Id)
+		require.False(t, cooling)
+
+		changeGroupRatio()
+		remaining, cooling := RootCooldownRemaining(root.Id)
+		require.True(t, cooling)
+		assert.InDelta(t, (30 * time.Minute).Seconds(), remaining.Seconds(), 5)
+		assert.Equal(t, common.UserStatusEnabled, statusOf(t, root))
+		assert.Len(t, responses(t, root, model.AuditActionRootCooldown), 1)
+
+		// Another node has no cached deadline and reads it from the audit log.
+		rootCooldownUntil.Delete(root.Id)
+		_, cooling = RootCooldownRemaining(root.Id)
+		assert.True(t, cooling)
+	})
+
+	t.Run("a root cooldown older than thirty minutes has ended", func(t *testing.T) {
+		root := createUser(t, "cooled-down-root", common.RoleRootUser)
+		insertPastEvent(t, root, model.AuditActionRootCooldown, model.AuditSeverityCritical, 31*time.Minute)
+		_, cooling := RootCooldownRemaining(root.Id)
+		assert.False(t, cooling)
+	})
 }

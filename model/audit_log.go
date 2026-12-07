@@ -331,6 +331,41 @@ func GetAuditLogs(filter AuditLogFilter, start, limit, viewerRole int) ([]*Audit
 	return logs, total, nil
 }
 
+// CountUserHighRiskAuditEvents counts the high and critical audit events the
+// user performed at or after since, leaving out excludeActions.
+func CountUserHighRiskAuditEvents(userId int, since int64, excludeActions []string) (int64, error) {
+	if LOG_DB == nil {
+		return 0, errors.New("log database unavailable")
+	}
+	query := LOG_DB.Model(&AuditLog{}).
+		Where("user_id = ? AND created_at >= ?", userId, since).
+		Where("severity IN ?", []string{AuditSeverityHigh, AuditSeverityCritical})
+	if len(excludeActions) > 0 {
+		query = query.Where("action NOT IN ?", excludeActions)
+	}
+	var count int64
+	err := query.Count(&count).Error
+	return count, err
+}
+
+// LatestUserAuditEventAt returns when the user's newest audit event with the
+// given action happened at or after since, or 0 when there is none.
+func LatestUserAuditEventAt(userId int, action string, since int64) (int64, error) {
+	if LOG_DB == nil {
+		return 0, errors.New("log database unavailable")
+	}
+	var createdAt []int64
+	err := LOG_DB.Model(&AuditLog{}).
+		Where("user_id = ? AND action = ? AND created_at >= ?", userId, action, since).
+		Order("created_at DESC").
+		Limit(1).
+		Pluck("created_at", &createdAt).Error
+	if err != nil || len(createdAt) == 0 {
+		return 0, err
+	}
+	return createdAt[0], nil
+}
+
 // UserAccessTokenStatus describes the legacy users.access_token credential.
 //
 // Deprecated: 旧版面板访问令牌，仅在升级后的过渡期内使用；删除 users.access_token 列时一并移除。

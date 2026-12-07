@@ -117,9 +117,11 @@ func newSecurityAlertEngine() *securityAlertEngine {
 
 // HandleAuditLogEvent processes every normalized audit log event: emits a
 // structured JSON security log when enabled, evaluates real-time alert rules,
-// and queues out-of-band delivery asynchronously.
+// queues out-of-band delivery asynchronously, and applies the automatic
+// response to repeated high-risk operations.
 func HandleAuditLogEvent(entry model.AuditLog) {
 	defaultSecurityAlertEngine.handle(entry)
+	enforceSecurityAutoResponse(entry)
 }
 
 // SendTestSecurityAlert sends a synchronous test alert across all active

@@ -487,6 +487,63 @@ func TestSupplierAdminRequestsAreAudited(t *testing.T) {
 	assert.Empty(t, actionsOf(root.Id), "root reads are not written by the supplier audit")
 }
 
+func TestRootSecurityCooldownBlocksWrites(t *testing.T) {
+	setupDashboardAuthMiddlewareTest(t)
+	gin.SetMode(gin.TestMode)
+
+	userWithRole := func(username string, role int, cooldownAge time.Duration) string {
+		user := createMiddlewarePATUser(t, username, username+"-legacy")
+		require.NoError(t, model.DB.Model(user).Update("role", role).Error)
+		require.NoError(t, model.LOG_DB.Create(&model.AuditLog{
+			EventId: common.NewRequestId(), UserId: user.Id, ActorRole: role, CreatedAt: time.Now().Add(-cooldownAge).Unix(),
+			Severity: model.AuditSeverityCritical, Action: model.AuditActionRootCooldown,
+		}).Error)
+		bundle, err := service.CreateLoginSession(user.Id, "password", "127.0.0.1", "root-cooldown-test")
+		require.NoError(t, err)
+		return bundle.AccessToken
+	}
+	coolingRoot := userWithRole("cooling-root", common.RoleRootUser, time.Minute)
+	cooledRoot := userWithRole("cooled-root", common.RoleRootUser, 31*time.Minute)
+	supplier := userWithRole("cooldown-supplier", common.RoleAdminUser, time.Minute)
+
+	ok := func(c *gin.Context) { c.JSON(http.StatusOK, gin.H{"success": true}) }
+	router := gin.New()
+	router.GET("/api/option/", RootAuth(), ok)
+	router.PUT("/api/option/", RootAuth(), ok)
+	router.POST("/api/channel/", AdminAuth(), ok)
+	send := func(method, path, token string) *httptest.ResponseRecorder {
+		request := httptest.NewRequest(method, path, nil)
+		request.Header.Set("Authorization", "Bearer "+token)
+		response := httptest.NewRecorder()
+		router.ServeHTTP(response, request)
+		return response
+	}
+
+	for _, test := range []struct {
+		name, method, path, token string
+		status                    int
+	}{
+		{name: "cooling root can still read", method: http.MethodGet, path: "/api/option/", token: coolingRoot, status: http.StatusOK},
+		{name: "cooling root cannot write", method: http.MethodPut, path: "/api/option/", token: coolingRoot, status: http.StatusForbidden},
+		{name: "root writes again after thirty minutes", method: http.MethodPut, path: "/api/option/", token: cooledRoot, status: http.StatusOK},
+		{name: "the cooldown applies only to root", method: http.MethodPost, path: "/api/channel/", token: supplier, status: http.StatusOK},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			response := send(test.method, test.path, test.token)
+			assert.Equal(t, test.status, response.Code, response.Body.String())
+			if test.status == http.StatusForbidden {
+				assert.Contains(t, response.Body.String(), `"code":"AUTH_ROOT_COOLDOWN"`)
+			}
+		})
+	}
+
+	var denial model.AuditLog
+	require.NoError(t, model.LOG_DB.Where("action = ?", "authz.denied").First(&denial).Error)
+	assert.Equal(t, model.AuditSeverityMedium, denial.Severity, "a refused write must not count as another high-risk operation")
+	require.NotNil(t, denial.Other.Op)
+	assert.Equal(t, "root_cooldown", model.AuditParamString(denial.Other.Op.Params["reason"]))
+}
+
 func TestClaimSupplierReadAuditWindow(t *testing.T) {
 	supplierReadMu.Lock()
 	supplierReadWindows = make(map[string]*supplierReadWindow)
