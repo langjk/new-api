@@ -359,7 +359,7 @@ func GetAllChannels(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	if err := model.AnnotateChannelKeyDuplicates(channelData, c.GetInt("id"), c.GetInt("role") >= common.RoleRootUser); err != nil {
+	if err := model.AnnotateChannelKeyDuplicates(channelData, c.GetInt("role") >= common.RoleRootUser); err != nil {
 		common.ApiError(c, err)
 		return
 	}
@@ -645,7 +645,7 @@ func SearchChannels(c *gin.Context) {
 
 	pagedData := channelData[startIdx:endIdx]
 
-	if err := model.AnnotateChannelKeyDuplicates(pagedData, c.GetInt("id"), c.GetInt("role") >= common.RoleRootUser); err != nil {
+	if err := model.AnnotateChannelKeyDuplicates(pagedData, c.GetInt("role") >= common.RoleRootUser); err != nil {
 		common.ApiError(c, err)
 		return
 	}
@@ -689,7 +689,7 @@ func GetChannel(c *gin.Context) {
 			common.ApiError(c, err)
 			return
 		}
-		if err := model.AnnotateChannelKeyDuplicates([]*model.Channel{channel}, c.GetInt("id"), c.GetInt("role") >= common.RoleRootUser); err != nil {
+		if err := model.AnnotateChannelKeyDuplicates([]*model.Channel{channel}, c.GetInt("role") >= common.RoleRootUser); err != nil {
 			common.ApiError(c, err)
 			return
 		}
@@ -1799,7 +1799,7 @@ func UpdateChannel(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	if err := model.AnnotateChannelKeyDuplicates([]*model.Channel{&channel.Channel}, c.GetInt("id"), c.GetInt("role") >= common.RoleRootUser); err != nil {
+	if err := model.AnnotateChannelKeyDuplicates([]*model.Channel{&channel.Channel}, c.GetInt("role") >= common.RoleRootUser); err != nil {
 		common.ApiError(c, err)
 		return
 	}

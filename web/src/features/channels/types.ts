@@ -63,12 +63,22 @@ export type ChannelBalanceWindow = z.infer<typeof channelBalanceWindowSchema>
 export type ChannelBalanceResult = z.infer<typeof channelBalanceResultSchema>
 export type ChannelBalanceDetail = z.infer<typeof channelBalanceDetailSchema>
 
+export const channelKeyDuplicateRefSchema = z.object({
+  id: z.number().int().positive(),
+  creator_username: z.string().nullish(),
+})
+
+export type ChannelKeyDuplicateRef = z.infer<
+  typeof channelKeyDuplicateRefSchema
+>
+
 export const channelSchema = z.object({
   id: z.number(),
   type: z.number(),
   key: z.string(),
   key_duplicate: z.boolean().optional(),
   key_duplicate_ids: z.array(z.number().int().positive()).nullish(),
+  key_duplicates: z.array(channelKeyDuplicateRefSchema).nullish(),
   creator_username: z.string().nullish(),
   openai_organization: z.string().nullish(),
   test_model: z.string().nullish(),

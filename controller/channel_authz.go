@@ -189,6 +189,7 @@ var channelReadOnlyFields = map[string]struct{}{
 	"creator_username":     {}, // computed from the uploader's user record
 	"key_duplicate":        {}, // computed for responses, never persisted
 	"key_duplicate_ids":    {}, // visible matching IDs, computed for responses
+	"key_duplicates":       {}, // visible matching channels and owners, computed for responses
 }
 
 func clearChannelReadOnlyFields(channel *PatchChannel) {
@@ -198,6 +199,7 @@ func clearChannelReadOnlyFields(channel *PatchChannel) {
 	channel.CreatorUsername = ""
 	channel.KeyDuplicate = false
 	channel.KeyDuplicateIDs = nil
+	channel.KeyDuplicates = nil
 	channel.CreatedTime = 0
 	channel.TestTime = 0
 	channel.ResponseTime = 0
@@ -232,6 +234,7 @@ func clearNewChannelServerFields(channel *model.Channel) {
 	channel.CreatorUsername = ""
 	channel.KeyDuplicate = false
 	channel.KeyDuplicateIDs = nil
+	channel.KeyDuplicates = nil
 	channel.ChannelInfo = model.ChannelInfo{}
 }
 

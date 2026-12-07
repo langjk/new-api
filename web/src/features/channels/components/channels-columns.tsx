@@ -54,11 +54,13 @@ import {
 } from '@/lib/currency'
 import { formatTimestampToDate } from '@/lib/format'
 import { handleServerError } from '@/lib/handle-server-error'
+import { ROLE } from '@/lib/roles'
 import {
   createServerError,
   translateServerText,
 } from '@/lib/server-error-message'
 import { truncateText } from '@/lib/utils'
+import { useAuthStore } from '@/stores/auth-store'
 
 import { getCodexUsage, updateChannelBalance } from '../api'
 import {
@@ -678,12 +680,16 @@ export function useChannelsColumns(
 ): ColumnDef<Channel>[] {
   const { t, i18n } = useTranslation()
   const { sensitiveVisible } = useChannels()
+  const isRoot = useAuthStore(
+    (state) => state.auth.user?.role === ROLE.SUPER_ADMIN
+  )
   const enableSelection = options.enableSelection ?? true
   const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
   // The column definitions only depend on the translation function, the active
-  // locale, and sensitive-data visibility. Memoizing keeps the array (and every
-  // cell renderer reference) stable across unrelated re-renders, so react-table
-  // does not invalidate the whole row model on each parent render.
+  // locale, sensitive-data visibility, and root-only column markers. Memoizing
+  // keeps the array (and every cell renderer reference) stable across unrelated
+  // re-renders, so react-table does not invalidate the whole row model on each
+  // parent render.
   return useMemo<ColumnDef<Channel>[]>(
     () => [
       // Checkbox column
@@ -783,6 +789,24 @@ export function useChannelsColumns(
           const settings = parseChannelSettings(channel.setting)
           const isPassThrough = settings.pass_through_body_enabled === true
           const hasParamOverride = Boolean(channel.param_override?.trim())
+          const duplicateRefs = channel.key_duplicates ?? []
+          const duplicateIds = channel.key_duplicate_ids ?? []
+          let duplicateLabel = t('Duplicate key')
+          if (duplicateRefs.length > 0 || duplicateIds.length > 0) {
+            let idsText = SENSITIVE_MASK
+            if (sensitiveVisible) {
+              idsText =
+                duplicateRefs.length > 0
+                  ? duplicateRefs
+                      .map(
+                        (item) =>
+                          `${item.id} (${item.creator_username || t('Unknown')})`
+                      )
+                      .join(', ')
+                  : duplicateIds.join(', ')
+            }
+            duplicateLabel = t('Duplicate key: {{ids}}', { ids: idsText })
+          }
 
           return (
             <div className='flex max-w-full min-w-0 items-center gap-2'>
@@ -825,22 +849,14 @@ export function useChannelsColumns(
                   )}
                   <UpstreamUpdateTags channel={channel} />
                 </div>
-                {channel.key_duplicate && (
+                {isRoot && channel.key_duplicate && (
                   <div className='flex max-w-full flex-wrap items-center gap-1.5'>
                     <TooltipProvider delay={100}>
                       <Tooltip>
                         <TooltipTrigger
                           render={
                             <StatusBadge
-                              label={
-                                channel.key_duplicate_ids?.length
-                                  ? t('Duplicate key: {{ids}}', {
-                                      ids: sensitiveVisible
-                                        ? channel.key_duplicate_ids.join(', ')
-                                        : SENSITIVE_MASK,
-                                    })
-                                  : t('Duplicate key')
-                              }
+                              label={duplicateLabel}
                               variant='warning'
                               size='sm'
                               copyable={false}
@@ -1444,6 +1460,6 @@ export function useChannelsColumns(
         meta: { pinned: 'right' as const },
       },
     ],
-    [enableSelection, t, locale, sensitiveVisible]
+    [enableSelection, t, locale, sensitiveVisible, isRoot]
   )
 }

@@ -9,14 +9,23 @@ import (
 	"github.com/QuantumNous/new-api/common"
 )
 
-// AnnotateChannelKeyDuplicates compares against all saved channels, including
-// other owners and disabled channels. It only annotates the caller's visible
-// records. Matching IDs obey the same owner boundary as channel reads; key
-// fingerprints never leave this function.
+// AnnotateChannelKeyDuplicates marks channels that share any key with another
+// saved channel (including other owners and disabled channels) and lists the
+// matching channel IDs together with each matching channel's creator username.
+// Duplicate annotations are restricted to root callers; non-root callers always
+// receive cleared values without scanning the table.
+// Key fingerprints never leave this function.
 // No persisted index or cache is used, so edits and deletes are reflected on the
 // next read without a schema migration or stale markers.
-func AnnotateChannelKeyDuplicates(channels []*Channel, callerID int, isRoot bool) error {
-	if len(channels) == 0 {
+func AnnotateChannelKeyDuplicates(channels []*Channel, isRoot bool) error {
+	for _, channel := range channels {
+		if channel != nil {
+			channel.KeyDuplicate = false
+			channel.KeyDuplicateIDs = []int{}
+			channel.KeyDuplicates = []ChannelKeyDuplicateRef{}
+		}
+	}
+	if !isRoot || len(channels) == 0 {
 		return nil
 	}
 	rows, err := DB.Model(&Channel{}).Select([]string{"id", "key", "channel_info", "creator_id"}).Rows()
@@ -76,26 +85,57 @@ func AnnotateChannelKeyDuplicates(channels []*Channel, callerID int, isRoot bool
 	if err := rows.Err(); err != nil {
 		return err
 	}
-	for _, channel := range channels {
-		if channel != nil {
-			channel.KeyDuplicate = false
-			channel.KeyDuplicateIDs = []int{}
-			ids := make(map[int]bool)
-			for _, fingerprint := range fingerprints[channel.Id] {
-				for _, other := range matches[fingerprint] {
-					if other.id == channel.Id {
-						continue
-					}
-					channel.KeyDuplicate = true
-					if isRoot || (callerID > 0 && other.owner == callerID) {
-						ids[other.id] = true
-					}
+
+	matchedByChannel := make([]map[int]int, len(channels))
+	creatorIDs := make([]int, 0)
+	seenCreators := make(map[int]bool)
+	for i, channel := range channels {
+		if channel == nil {
+			continue
+		}
+		matchedOwners := make(map[int]int)
+		for _, fingerprint := range fingerprints[channel.Id] {
+			for _, other := range matches[fingerprint] {
+				if other.id == channel.Id {
+					continue
+				}
+				channel.KeyDuplicate = true
+				matchedOwners[other.id] = other.owner
+				if other.owner > 0 && !seenCreators[other.owner] {
+					seenCreators[other.owner] = true
+					creatorIDs = append(creatorIDs, other.owner)
 				}
 			}
-			for id := range ids {
-				channel.KeyDuplicateIDs = append(channel.KeyDuplicateIDs, id)
-			}
-			slices.Sort(channel.KeyDuplicateIDs)
+		}
+		matchedByChannel[i] = matchedOwners
+	}
+
+	creatorNames := make(map[int]string, len(creatorIDs))
+	if len(creatorIDs) > 0 {
+		var users []User
+		if err := DB.Select("id", "username").Where("id IN ?", creatorIDs).Find(&users).Error; err != nil {
+			return err
+		}
+		for _, user := range users {
+			creatorNames[user.Id] = user.Username
+		}
+	}
+
+	for i, channel := range channels {
+		if channel == nil || len(matchedByChannel[i]) == 0 {
+			continue
+		}
+		matchedOwners := matchedByChannel[i]
+		for id := range matchedOwners {
+			channel.KeyDuplicateIDs = append(channel.KeyDuplicateIDs, id)
+		}
+		slices.Sort(channel.KeyDuplicateIDs)
+		channel.KeyDuplicates = make([]ChannelKeyDuplicateRef, 0, len(channel.KeyDuplicateIDs))
+		for _, id := range channel.KeyDuplicateIDs {
+			channel.KeyDuplicates = append(channel.KeyDuplicates, ChannelKeyDuplicateRef{
+				Id:              id,
+				CreatorUsername: creatorNames[matchedOwners[id]],
+			})
 		}
 	}
 	return nil

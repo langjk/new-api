@@ -24,7 +24,10 @@ import {
 } from '@tanstack/react-table'
 import { render, screen, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
-import { afterEach, expect, test } from 'vitest'
+import { afterEach, beforeEach, expect, test } from 'vitest'
+
+import { ROLE } from '@/lib/roles'
+import { useAuthStore } from '@/stores/auth-store'
 
 import { channelSchema, type Channel } from '../../types'
 import { useChannelsColumns } from '../channels-columns'
@@ -139,7 +142,16 @@ function renderChannelRow(
   )
 }
 
-afterEach(() => localStorage.clear())
+beforeEach(() => {
+  useAuthStore
+    .getState()
+    .auth.setUser({ id: 1, username: 'root', role: ROLE.SUPER_ADMIN })
+})
+
+afterEach(() => {
+  localStorage.clear()
+  useAuthStore.getState().auth.reset()
+})
 
 test('vendor is rendered in its own column after name while duplicate numbers stay in name', () => {
   renderChannelRow(true, [39842, 39843])
@@ -204,11 +216,53 @@ test.each([false, undefined])(
   }
 )
 
+test.each([
+  ['admin', ROLE.ADMIN],
+  ['common user', ROLE.USER],
+  ['anonymous', undefined],
+])(
+  'duplicate key warnings are hidden for %s even when duplicate fields are present',
+  (_label, role) => {
+    if (role === undefined) {
+      useAuthStore.getState().auth.reset()
+    } else {
+      useAuthStore.getState().auth.setUser({ id: 2, username: 'viewer', role })
+    }
+    renderChannelRow(true, [39842, 39843])
+    const nameCell = screen.getByTestId('name-cell')
+    expect(within(nameCell).getByText('New channel')).toBeVisible()
+    expect(
+      within(nameCell).queryByText(/Duplicate key/)
+    ).not.toBeInTheDocument()
+  }
+)
+
 test('missing uploader is shown as unknown in the vendor column instead of inferred from channel type', () => {
   renderChannelRow(false, undefined, '')
   const vendorCell = screen.getByTestId('vendor-cell')
   expect(within(vendorCell).getByText('Unknown')).toBeVisible()
   expect(screen.queryByText('OpenAI')).not.toBeInTheDocument()
+})
+
+test('duplicate key badge shows owner usernames alongside matching channel IDs and masks them when hidden', async () => {
+  renderChannelRow(true, [39842, 39843], 'uploader_alice', {
+    key_duplicates: [
+      { id: 39842, creator_username: 'uploader_bob' },
+      { id: 39843, creator_username: '' },
+    ],
+  })
+  const nameCell = screen.getByTestId('name-cell')
+  expect(
+    within(nameCell).getByText(
+      'Duplicate key: 39842 (uploader_bob), 39843 (Unknown)'
+    )
+  ).toBeVisible()
+
+  await userEvent
+    .setup()
+    .click(screen.getByRole('button', { name: 'Hide sensitive details' }))
+  expect(within(nameCell).queryByText(/uploader_bob/)).not.toBeInTheDocument()
+  expect(within(nameCell).getByText('Duplicate key: ••••')).toBeVisible()
 })
 
 test('hiding sensitive details masks the vendor column and duplicate channel numbers', async () => {
