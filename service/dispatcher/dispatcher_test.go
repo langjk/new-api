@@ -1045,3 +1045,112 @@ func TestDeadSyncBackoffFairQuotaNotFoundFinalizeAndMutex(t *testing.T) {
 	assert.Equal(t, rOld, manDead[0].RemoteChannelId)
 	assert.Equal(t, rNew, manDead[1].RemoteChannelId)
 }
+
+func TestSupplierDeadSettlementFallbackAndNoReopen(t *testing.T) {
+	setupDispatcherTestDB(t)
+
+	now := time.Now().Unix()
+	cfg := model.DefaultDispatchConfig()
+	cfg.Enabled = true
+	cfg.Downstreams = []model.DispatchDownstreamConfig{
+		{Name: "man", BaseURL: "http://man.local", AuthMode: "token", Token: "tok", UserID: "1", Enabled: true, StatisticsMode: "none"},
+	}
+	cfg.RoutePrefixes = map[string]string{"man": "man"}
+	savedCfg, err := model.SaveDispatchConfig(cfg, false)
+	require.NoError(t, err)
+
+	seedManDead := func(cid int, rid int, prevQuota *int64, dueAt int64, completedAt *int64, stableSince *int64) {
+		require.NoError(t, model.DB.Create(&model.Channel{Id: cid, Name: fmt.Sprintf("ch-%d", cid), Type: 1, Group: "man-g", Status: 1, Key: "k"}).Error)
+		r := rid
+		require.NoError(t, model.DB.Create(&model.DispatchMapping{
+			ChannelId: cid, Downstream: "man", DownstreamGroup: "g",
+			Status: "dead", RemoteChannelId: &r, UsedQuota: prevQuota,
+			CreatedAt: dueAt - 1800, UpdatedAt: dueAt - 1800,
+		}).Error)
+		require.NoError(t, model.DB.Create(&model.DispatchUsageSettlement{
+			Downstream: "man", RemoteChannelId: rid,
+			DueAt: dueAt, CompletedAt: completedAt, StableSince: stableSince,
+		}).Error)
+	}
+
+	// 601: already settled 12h ago (still within 24h of due), now man transiently returns updating + confirmed_quota=null.
+	// Must NOT wipe completed_at / stable_since.
+	q601 := int64(287806225)
+	c601 := now - 12*3600
+	s601 := now - 12*3600
+	seedManDead(61, 601, &q601, now-13*3600, &c601, &s601)
+
+	// 602: unsettled within 24h of due, man returns partial + pending_count=14 -> must wait (not settle early).
+	q602 := int64(5000)
+	seedManDead(62, 602, &q602, now-3600, nil, nil)
+
+	// 603: unsettled >24h past due, man stuck in updating + pending_count=38 + confirmed_quota=989517835 -> fallback settle & update quota.
+	q603 := int64(100000)
+	seedManDead(63, 603, &q603, now-5*86400, nil, nil)
+
+	// 604: unsettled >24h past due, man stuck in updating + confirmed_quota=null -> fallback settle & preserve existing quota.
+	q604 := int64(0)
+	seedManDead(64, 604, &q604, now-10*86400, nil, nil)
+
+	nowMs := now * 1000
+	st3 := 3
+	q602New := int64(5386800)
+	q603New := int64(989517835)
+	snapshot := map[usageTarget]ChannelStatsFetch{
+		{downstream: "man", remoteID: 601}: {Stats: &ChannelStats{Status: &st3, UsedQuota: nil, UsageFinal: false, UsageSnapshotMs: &nowMs, FetchedAtMs: nowMs}},
+		{downstream: "man", remoteID: 602}: {Stats: &ChannelStats{Status: &st3, UsedQuota: &q602New, UsageFinal: false, UsageSnapshotMs: &nowMs, FetchedAtMs: nowMs}},
+		{downstream: "man", remoteID: 603}: {Stats: &ChannelStats{Status: &st3, UsedQuota: &q603New, UsageFinal: false, UsageSnapshotMs: &nowMs, FetchedAtMs: nowMs}},
+		{downstream: "man", remoteID: 604}: {Stats: &ChannelStats{Status: &st3, UsedQuota: nil, UsageFinal: false, UsageSnapshotMs: &nowMs, FetchedAtMs: nowMs}},
+	}
+
+	runner := NewRunner()
+	defer runner.closeClients()
+	report, err := runner.UsageSync(context.Background(), savedCfg, true, snapshot)
+	require.NoError(t, err)
+	assert.Equal(t, 2, report.Settled)
+
+	// 601: settlement preserved, NOT wiped back to nil; last_attempt_at updated; used_quota preserved.
+	var row601 model.DispatchUsageSettlement
+	require.NoError(t, model.DB.Where("downstream = ? AND remote_channel_id = ?", "man", 601).First(&row601).Error)
+	require.NotNil(t, row601.CompletedAt)
+	assert.Equal(t, c601, *row601.CompletedAt)
+	require.NotNil(t, row601.StableSince)
+	assert.Equal(t, s601, *row601.StableSince)
+	require.NotNil(t, row601.LastAttemptAt)
+	m601, err := model.GetDispatchMapping(61, "man", "g")
+	require.NoError(t, err)
+	require.NotNil(t, m601.UsedQuota)
+	assert.Equal(t, q601, *m601.UsedQuota)
+
+	// 602: still unsettled within 24h grace window, but confirmed_quota updated and last_attempt_at advanced.
+	var row602 model.DispatchUsageSettlement
+	require.NoError(t, model.DB.Where("downstream = ? AND remote_channel_id = ?", "man", 602).First(&row602).Error)
+	assert.Nil(t, row602.CompletedAt)
+	require.NotNil(t, row602.LastAttemptAt)
+	m602, err := model.GetDispatchMapping(62, "man", "g")
+	require.NoError(t, err)
+	require.NotNil(t, m602.UsedQuota)
+	assert.Equal(t, q602New, *m602.UsedQuota)
+
+	// 603: >24h past due -> settled with confirmed_quota persisted and 7-day stable_since started.
+	var row603 model.DispatchUsageSettlement
+	require.NoError(t, model.DB.Where("downstream = ? AND remote_channel_id = ?", "man", 603).First(&row603).Error)
+	require.NotNil(t, row603.CompletedAt)
+	require.NotNil(t, row603.StableSince)
+	assert.Nil(t, row603.FinalizedAt)
+	m603, err := model.GetDispatchMapping(63, "man", "g")
+	require.NoError(t, err)
+	require.NotNil(t, m603.UsedQuota)
+	assert.Equal(t, q603New, *m603.UsedQuota)
+
+	// 604: >24h past due with confirmed_quota=null -> settled while preserving existing used_quota=0.
+	var row604 model.DispatchUsageSettlement
+	require.NoError(t, model.DB.Where("downstream = ? AND remote_channel_id = ?", "man", 604).First(&row604).Error)
+	require.NotNil(t, row604.CompletedAt)
+	require.NotNil(t, row604.StableSince)
+	assert.Nil(t, row604.FinalizedAt)
+	m604, err := model.GetDispatchMapping(64, "man", "g")
+	require.NoError(t, err)
+	require.NotNil(t, m604.UsedQuota)
+	assert.Equal(t, int64(0), *m604.UsedQuota)
+}

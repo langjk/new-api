@@ -1705,7 +1705,7 @@ func dispatchStatsChanged(prevQuota *int64, prevReason *string, prevTime *int64,
 	if stats == nil {
 		return false
 	}
-	if !equalInt64Ptr(prevQuota, stats.UsedQuota) {
+	if stats.UsedQuota != nil && !equalInt64Ptr(prevQuota, stats.UsedQuota) {
 		return true
 	}
 	if !equalStringPtr(prevReason, stats.BanReason) {
@@ -1782,6 +1782,10 @@ func buildChannelSyncLog(
 	if group == "" {
 		group = stats.Group
 	}
+	loggedQuota := cloneInt64Ptr(stats.UsedQuota)
+	if loggedQuota == nil {
+		loggedQuota = cloneInt64Ptr(prevQuota)
+	}
 	return model.DispatchChannelSyncLog{
 		SyncedAt:          syncedAt,
 		ChannelId:         channelID,
@@ -1793,7 +1797,7 @@ func buildChannelSyncLog(
 		Status:            model.DispatchSyncStatusSuccess,
 		Event:             event,
 		PrevUsedQuota:     cloneInt64Ptr(prevQuota),
-		UsedQuota:         cloneInt64Ptr(stats.UsedQuota),
+		UsedQuota:         loggedQuota,
 		DeltaQuota:        delta,
 		RemoteStatus:      cloneIntPtr(stats.Status),
 		BanReason:         ptrStringValue(stats.BanReason),
@@ -2082,9 +2086,12 @@ func (r *Runner) UsageSync(ctx context.Context, cfg model.DispatchConfig, force 
 			_ = model.ReopenDispatchSettlement(h.Downstream, h.RemoteChannelId, due)
 		}
 		usageFinal := stats.UsageFinal && (stats.UsageSnapshotMs == nil || *stats.UsageSnapshotMs >= due*1000)
-		if !usageFinal {
-			_ = model.ReopenDispatchSettlement(h.Downstream, h.RemoteChannelId, due)
-		}
+		// Supplier downstreams (e.g. man) can leave historical dead channels in "updating"/"partial"
+		// indefinitely (orphaned pending_count or evicted cache). Keep strict finality for 24h after
+		// due_at, then allow entering the 7-day stabilization window where late quota updates still
+		// land and reset the 7-day countdown. Do not reopen already-settled rows on transient !usageFinal.
+		const deadUsageFinalFallbackSeconds int64 = 24 * 3600
+		fallbackSettle := fetchedSec >= due+deadUsageFinalFallbackSeconds
 		if dispatchStatsChanged(h.UsedQuota, h.BanReason, h.BanTime, stats) {
 			if h.SourceTable == "dispatch_history" {
 				_ = model.UpdateDispatchHistoryStats(h.HistoryId, stats.UsedQuota, stats.BanReason, stats.BanTime, "dead")
@@ -2107,7 +2114,7 @@ func (r *Runner) UsageSync(ctx context.Context, cfg model.DispatchConfig, force 
 			recomputeCIDs[h.ChannelId] = true
 		}
 		report.DeadRefreshed++
-		if remoteDisabled && stats.UsedQuota != nil && fetchedSec >= due && usageFinal {
+		if remoteDisabled && fetchedSec >= due && ((stats.UsedQuota != nil && usageFinal) || fallbackSettle) {
 			finalized, firstSettled, sErr := model.SettleDispatchUsage(h.Downstream, h.RemoteChannelId, nowSec, usageChanged)
 			if sErr == nil {
 				report.Settled++
