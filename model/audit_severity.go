@@ -135,6 +135,16 @@ func ClassifyAuditOperation(entry AuditLog, action string, params map[string]any
 		return AuditSeverityHigh, "admin_user_create", true
 	case "user.manage":
 		return AuditSeverityCritical, "privilege_account_change", true
+
+	// A top-level supplier managing login accounts for its own suppliers.
+	case "sub_account.create":
+		return AuditSeverityHigh, "supplier_sub_account_change", true
+	case "sub_account.manage":
+		switch AuditParamString(params["action"]) {
+		case "reset_password", "delete":
+			return AuditSeverityCritical, "supplier_sub_account_change", true
+		}
+		return AuditSeverityHigh, "supplier_sub_account_change", true
 	case "user.update":
 		if isTruthyAuditParam(params["password_reset"]) || isTruthyAuditParam(params["admin_permissions_updated"]) || hasAuditParam(params, "role") {
 			return AuditSeverityCritical, "privilege_account_change", true

@@ -539,7 +539,7 @@ func GetSelfUserById(id int) (*User, error) {
 		"github_id", "discord_id", "oidc_id", "wechat_id", "telegram_id",
 		"group", "quota", "used_quota", "request_count", "aff_code", "aff_count",
 		"aff_quota", "aff_history", "inviter_id", "linux_do_id", "setting",
-		"stripe_customer", "auth_version", "must_change_password",
+		"stripe_customer", "auth_version", "must_change_password", "parent_id",
 		"CASE WHEN password <> '' THEN 1 ELSE 0 END AS has_password",
 	}).First(&profile, "id = ?", id).Error
 	profile.User.HasPassword = profile.HasPassword
@@ -953,15 +953,17 @@ func (user *User) ClearBinding(bindingType string) error {
 }
 
 func (user *User) Delete() (int64, error) {
-	return user.delete(nil)
+	return user.delete(nil, nil)
 }
 
 func DeleteUserForSession(identity AuthSessionIdentity) (int64, error) {
 	user := User{Id: identity.UserID}
-	return user.delete(&identity)
+	return user.delete(&identity, nil)
 }
 
-func (user *User) delete(identity *AuthSessionIdentity) (int64, error) {
+// delete soft-deletes the user; withinTx, when set, runs in the same
+// transaction just before the user row is deleted.
+func (user *User) delete(identity *AuthSessionIdentity, withinTx func(tx *gorm.DB) error) (int64, error) {
 	if user.Id == 0 {
 		return 0, common.NewMessage("ID is empty!")
 	}
@@ -988,6 +990,11 @@ func (user *User) delete(identity *AuthSessionIdentity) (int64, error) {
 		revokedAccessTokens, err = DeleteUserAccessTokensWithTx(tx, user.Id)
 		if err != nil {
 			return err
+		}
+		if withinTx != nil {
+			if err := withinTx(tx); err != nil {
+				return err
+			}
 		}
 		return tx.Delete(user).Error
 	}); err != nil {

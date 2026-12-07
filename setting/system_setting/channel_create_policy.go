@@ -16,9 +16,14 @@ const (
 	ChannelCreatePolicyOptionPrefix = "channel_create_policy."
 	ChannelCreatePolicyProvidersKey = "channel_create_policy.providers"
 	ChannelCreatePolicyMaxBatchKey  = "channel_create_policy.max_batch_size"
+	// ChannelCreatePolicyMaxSubAccountsKey caps how many supplier
+	// sub-accounts one top-level supplier may own.
+	ChannelCreatePolicyMaxSubAccountsKey = "channel_create_policy.max_sub_accounts"
 
 	DefaultChannelCreateMaxBatchSize = 100
 	MaxChannelCreateMaxBatchSize     = 1000
+	DefaultMaxSubAccounts            = 10
+	MaxMaxSubAccounts                = 1000
 )
 
 type ChannelBaseURLMode string
@@ -36,13 +41,15 @@ type ChannelProviderPolicy struct {
 }
 
 type ChannelCreatePolicySetting struct {
-	Providers    []ChannelProviderPolicy `json:"providers"`
-	MaxBatchSize int                     `json:"max_batch_size"`
+	Providers      []ChannelProviderPolicy `json:"providers"`
+	MaxBatchSize   int                     `json:"max_batch_size"`
+	MaxSubAccounts int                     `json:"max_sub_accounts"`
 }
 
 func DefaultChannelCreatePolicy() ChannelCreatePolicySetting {
 	return ChannelCreatePolicySetting{
-		MaxBatchSize: DefaultChannelCreateMaxBatchSize,
+		MaxBatchSize:   DefaultChannelCreateMaxBatchSize,
+		MaxSubAccounts: DefaultMaxSubAccounts,
 		Providers: []ChannelProviderPolicy{
 			{
 				Type:           constant.ChannelTypeOpenAI,
@@ -114,8 +121,9 @@ func cloneChannelCreatePolicy(src ChannelCreatePolicySetting) ChannelCreatePolic
 		maxBatch = MaxChannelCreateMaxBatchSize
 	}
 	return ChannelCreatePolicySetting{
-		Providers:    providers,
-		MaxBatchSize: maxBatch,
+		Providers:      providers,
+		MaxBatchSize:   maxBatch,
+		MaxSubAccounts: min(max(src.MaxSubAccounts, 0), MaxMaxSubAccounts),
 	}
 }
 
@@ -270,6 +278,12 @@ func ValidateChannelCreatePolicyOption(key, value string) error {
 			return fmt.Errorf("channel create policy max batch size must be between 1 and %d", MaxChannelCreateMaxBatchSize)
 		}
 		return nil
+	case ChannelCreatePolicyMaxSubAccountsKey:
+		n, err := strconv.Atoi(strings.TrimSpace(value))
+		if err != nil || n < 0 || n > MaxMaxSubAccounts {
+			return fmt.Errorf("channel create policy max sub-accounts must be between 0 and %d", MaxMaxSubAccounts)
+		}
+		return nil
 	case ChannelCreatePolicyProvidersKey:
 		var providers []ChannelProviderPolicy
 		if err := common.UnmarshalJsonStr(value, &providers); err != nil {
@@ -281,4 +295,3 @@ func ValidateChannelCreatePolicyOption(key, value string) error {
 		return nil
 	}
 }
-

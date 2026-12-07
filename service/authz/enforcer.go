@@ -1,6 +1,7 @@
 package authz
 
 import (
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -14,6 +15,11 @@ import (
 var (
 	enforcerMu sync.RWMutex
 	enforcer   *casbin.SyncedEnforcer
+	// subjectDB is the database Init loaded the policy from; Can reads
+	// supplier sub-account parent links from it.
+	subjectDB *gorm.DB
+
+	errAuthzNotInitialized = errors.New("authz enforcer is not initialized")
 )
 
 const modelText = `
@@ -52,6 +58,7 @@ func Init(db *gorm.DB) error {
 
 	enforcerMu.Lock()
 	enforcer = e
+	subjectDB = db
 	enforcerMu.Unlock()
 
 	if !common.IsMasterNode {
@@ -64,6 +71,12 @@ func currentEnforcer() *casbin.SyncedEnforcer {
 	enforcerMu.RLock()
 	defer enforcerMu.RUnlock()
 	return enforcer
+}
+
+func currentSubjectDB() *gorm.DB {
+	enforcerMu.RLock()
+	defer enforcerMu.RUnlock()
+	return subjectDB
 }
 
 func ReloadPolicy() error {

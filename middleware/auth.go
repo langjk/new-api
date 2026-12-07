@@ -63,6 +63,19 @@ func authHelper(c *gin.Context, minRole int) {
 		abortWithWebMessage(c, http.StatusUnauthorized, "AUTH_USER_DISABLED", common.NewMessage("User has been banned"))
 		return
 	}
+	// A supplier sub-account is locked out with its top-level supplier: a
+	// disabled, deleted or demoted parent blocks every sub-account session.
+	if user.Role == common.RoleAdminUser {
+		active, err := model.SubAccountParentActive(user.Id)
+		if err != nil {
+			writeDashboardAuthError(c, err)
+			return
+		}
+		if !active {
+			abortWithWebMessage(c, http.StatusUnauthorized, "AUTH_USER_DISABLED", common.NewMessage("User has been banned"))
+			return
+		}
+	}
 	if user.Role < minRole {
 		authMethod := "session"
 		if useAccessToken {

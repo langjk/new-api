@@ -23,7 +23,7 @@ func newAuthzTestDB(t *testing.T) *gorm.DB {
 	sqlDB, err := db.DB()
 	require.NoError(t, err)
 	sqlDB.SetMaxOpenConns(1)
-	require.NoError(t, db.AutoMigrate(&model.CasbinRule{}, &model.AuthzRole{}))
+	require.NoError(t, db.AutoMigrate(&model.CasbinRule{}, &model.AuthzRole{}, &model.User{}))
 	return db
 }
 
@@ -157,7 +157,8 @@ func TestSetUserPermissionsStoresOnlyOverrides(t *testing.T) {
 		ResourceTaskPlugin: {
 			ActionBind: false,
 		},
-		ResourceAudit: {ActionRead: false},
+		ResourceAudit:      {ActionRead: false},
+		ResourceSubAccount: {ActionManage: false},
 	}, ExplicitUserPermissions(42))
 	assert.Equal(t, PermissionsMap{
 		ResourceChannel: {
@@ -189,7 +190,8 @@ func TestSetUserPermissionsStoresOnlyOverrides(t *testing.T) {
 		ResourceTaskPlugin: {
 			ActionBind: false,
 		},
-		ResourceAudit: {ActionRead: false},
+		ResourceAudit:      {ActionRead: false},
+		ResourceSubAccount: {ActionManage: false},
 	}, ExplicitUserPermissions(42))
 	assert.Empty(t, ExplicitUserOverrides(42))
 }
@@ -284,6 +286,32 @@ func TestCapabilitiesUseCatalogShape(t *testing.T) {
 	assert.False(t, capabilities[ResourceChannel][ActionSensitiveWrite])
 	assert.False(t, capabilities[ResourceChannel][ActionSecretView])
 	assert.False(t, capabilities[ResourceTaskPlugin][ActionBind])
+}
+
+func TestSubAccountPermissionsAreCappedByParent(t *testing.T) {
+	db := newAuthzTestDB(t)
+	require.NoError(t, Init(db))
+	require.NoError(t, db.Create(&model.User{Id: 10, Username: "parent", Role: common.RoleAdminUser, AffCode: "P10"}).Error)
+	require.NoError(t, db.Create(&model.User{Id: 11, Username: "sub", Role: common.RoleAdminUser, ParentId: 10, AffCode: "S11"}).Error)
+
+	// Granting the sub-account more than its parent has no effect, and taking
+	// a permission from the parent takes it from the sub-account too.
+	require.NoError(t, SetUserPermissions(11, PermissionsMap{ResourceSubAccount: {ActionManage: true}}))
+	assert.False(t, Can(11, common.RoleAdminUser, SubAccountManage))
+	require.NoError(t, SetUserPermissions(10, PermissionsMap{ResourceSubAccount: {ActionManage: true}}))
+	assert.True(t, Can(10, common.RoleAdminUser, SubAccountManage))
+	assert.True(t, Can(11, common.RoleAdminUser, SubAccountManage))
+
+	assert.True(t, Can(11, common.RoleAdminUser, ChannelWrite))
+	require.NoError(t, SetUserPermissions(10, PermissionsMap{ResourceChannel: {ActionRead: true, ActionOperate: true, ActionWrite: false}}))
+	assert.False(t, Can(11, common.RoleAdminUser, ChannelWrite))
+	assert.False(t, Capabilities(11, common.RoleAdminUser)[ResourceChannel][ActionWrite])
+	assert.True(t, Can(11, common.RoleAdminUser, ChannelRead))
+
+	// Without a readable parent link the check fails closed.
+	require.NoError(t, db.Migrator().DropTable(&model.User{}))
+	assert.False(t, Can(11, common.RoleAdminUser, ChannelRead))
+	assert.True(t, Can(1, common.RoleRootUser, ChannelRead))
 }
 
 func TestTaskPluginBindIsRootOnlyUntilGranted(t *testing.T) {

@@ -377,6 +377,16 @@ func TestSecurityAlertSupplierChannelRules(t *testing.T) {
 			params: map[string]any{"reenabled_auto_disabled_count": 2}, wantRule: "supplier_channel_reenable", wantSeverity: SecuritySeverityMedium},
 		{name: "root batch re-enables automatically disabled channels", role: common.RoleRootUser, action: "channel.status_update_batch",
 			params: map[string]any{"reenabled_auto_disabled_count": 2}},
+		{name: "supplier creates a sub-account", role: common.RoleAdminUser, action: "sub_account.create",
+			params: map[string]any{"username": "sub"}, wantRule: "supplier_sub_account_change", wantSeverity: SecuritySeverityHigh},
+		{name: "supplier disables a sub-account", role: common.RoleAdminUser, action: "sub_account.manage",
+			params: map[string]any{"action": "disable"}, wantRule: "supplier_sub_account_change", wantSeverity: SecuritySeverityHigh},
+		{name: "supplier resets a sub-account password", role: common.RoleAdminUser, action: "sub_account.manage",
+			params: map[string]any{"action": "reset_password"}, wantRule: "supplier_sub_account_change", wantSeverity: SecuritySeverityCritical},
+		{name: "supplier deletes a sub-account", role: common.RoleAdminUser, action: "sub_account.manage",
+			params: map[string]any{"action": "delete"}, wantRule: "supplier_sub_account_change", wantSeverity: SecuritySeverityCritical},
+		{name: "supplier renames a sub-account", role: common.RoleAdminUser, action: "sub_account.update",
+			params: map[string]any{"username": "sub"}},
 	} {
 		t.Run(testCase.name, func(t *testing.T) {
 			entry := model.AuditLog{ActorRole: testCase.role, Action: testCase.action, Success: true}

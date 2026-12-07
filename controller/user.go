@@ -159,6 +159,9 @@ func recordLoginAudit(user *model.User, c *gin.Context) {
 // pending legacy GitHub binding rewrite travels inside the challenge and is
 // written only when the verification completes.
 func setupLogin(user *model.User, migration *service.LegacyGitHubMigration, c *gin.Context) {
+	if rejectBlockedSubAccountLogin(c, user) {
+		return
+	}
 	challenge, err := service.StartLoginVerification(user, loginMethodFromContext(c), migration)
 	if err != nil {
 		writeSecurityOperationError(c, err)
@@ -185,6 +188,9 @@ func setupLogin(user *model.User, migration *service.LegacyGitHubMigration, c *g
 func setupLoginAtAuthVersion(user *model.User, expectedAuthVersion int64, c *gin.Context) {
 	if user == nil || user.Id <= 0 || user.Status != common.UserStatusEnabled {
 		common.ApiErrorT(c, "User has been banned")
+		return
+	}
+	if rejectBlockedSubAccountLogin(c, user) {
 		return
 	}
 	currentUser, err := model.GetSelfUserById(user.Id)
@@ -230,6 +236,25 @@ func setupLoginAtAuthVersion(user *model.User, expectedAuthVersion int64, c *gin
 		return
 	}
 	writeLoginResponse(c, currentUser, bundle)
+}
+
+// rejectBlockedSubAccountLogin refuses a supplier sub-account whose top-level
+// supplier is disabled, deleted or no longer an admin, with the same answer a
+// banned user gets. It only runs after the primary credential is verified.
+func rejectBlockedSubAccountLogin(c *gin.Context, user *model.User) bool {
+	if user == nil || user.Role != common.RoleAdminUser {
+		return false
+	}
+	active, err := model.SubAccountParentActive(user.Id)
+	if err != nil {
+		common.ApiError(c, err)
+		return true
+	}
+	if !active {
+		common.ApiErrorT(c, "User has been banned")
+		return true
+	}
+	return false
 }
 
 func writeLoginResponse(c *gin.Context, user *model.User, bundle *service.AuthBundle) {
@@ -543,6 +568,7 @@ func buildSelfUserData(user *model.User) map[string]any {
 		"has_password":         user.HasPassword,
 		"must_change_password": user.MustChangePassword,
 		"role":                 user.Role,
+		"parent_id":            user.ParentId,
 		"status":               user.Status,
 		"email":                user.Email,
 		"github_id":            user.GitHubId,

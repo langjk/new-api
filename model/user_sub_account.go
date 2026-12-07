@@ -1,6 +1,31 @@
 package model
 
-import "gorm.io/gorm"
+import (
+	"errors"
+
+	"github.com/QuantumNous/new-api/common"
+	"gorm.io/gorm"
+)
+
+var (
+	// ErrSubAccountParentInvalid means the would-be parent is not an enabled,
+	// top-level (parentless) non-root supplier admin.
+	ErrSubAccountParentInvalid = errors.New("only top-level supplier administrators can own sub-accounts")
+	ErrSubAccountLimitReached  = errors.New("sub-account limit reached")
+)
+
+// SubAccountSummary is the view of a sub-account its top-level supplier gets.
+type SubAccountSummary struct {
+	Id                 int    `json:"id"`
+	Username           string `json:"username"`
+	DisplayName        string `json:"display_name"`
+	Remark             string `json:"remark"`
+	Status             int    `json:"status"`
+	CreatedAt          int64  `json:"created_at"`
+	LastLoginAt        int64  `json:"last_login_at"`
+	MustChangePassword bool   `json:"must_change_password"`
+	ChannelCount       int64  `json:"channel_count"`
+}
 
 // subAccountIDsQuery selects the ids of userID's sub-accounts, soft-deleted
 // ones included so a removed sub-account's channels stay visible to its
@@ -51,4 +76,115 @@ func WhereChannelOwnedBy(query *gorm.DB, userID int, includeSubAccounts bool) *g
 		return query.Where("creator_id = ?", userID)
 	}
 	return query.Where("(creator_id = ? OR creator_id IN (?))", userID, subAccountIDsQuery(userID))
+}
+
+// SubAccountParentActive reports whether userID's parent link allows it to
+// use the dashboard: a user without a parent always may; a sub-account only
+// while its top-level supplier exists, is enabled and is still an admin.
+func SubAccountParentActive(userID int) (bool, error) {
+	var parentIDs []int
+	if err := DB.Model(&User{}).Unscoped().Where("id = ?", userID).Pluck("parent_id", &parentIDs).Error; err != nil {
+		return false, err
+	}
+	if len(parentIDs) == 0 || parentIDs[0] == 0 {
+		return true, nil
+	}
+	parent, err := GetUserCache(parentIDs[0])
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return parent.Status == common.UserStatusEnabled && parent.Role >= common.RoleAdminUser, nil
+}
+
+// CreateSubAccount inserts sub as a supplier sub-account of parentID. The
+// parent row is locked so concurrent creations cannot exceed limit, and the
+// parent must be an enabled, top-level non-root supplier admin. The caller
+// supplies Username, DisplayName, Remark and the plaintext Password; the
+// role, parent and forced password change are set here.
+func CreateSubAccount(parentID int, sub *User, limit int) error {
+	return DB.Transaction(func(tx *gorm.DB) error {
+		var parent User
+		if err := lockForUpdate(tx).Select("id", "role", "status", "parent_id").First(&parent, parentID).Error; err != nil {
+			return err
+		}
+		if parent.Role != common.RoleAdminUser || parent.Status != common.UserStatusEnabled || parent.ParentId != 0 {
+			return ErrSubAccountParentInvalid
+		}
+		var count int64
+		if err := tx.Model(&User{}).Where("parent_id = ?", parentID).Count(&count).Error; err != nil {
+			return err
+		}
+		if count >= int64(limit) {
+			return ErrSubAccountLimitReached
+		}
+		sub.ParentId = parentID
+		sub.Role = common.RoleAdminUser
+		sub.Status = common.UserStatusEnabled
+		sub.MustChangePassword = true
+		return sub.InsertWithTx(tx, 0)
+	})
+}
+
+// ListSubAccounts returns parentID's live sub-accounts with the number of
+// channels each one created.
+func ListSubAccounts(parentID int) ([]SubAccountSummary, error) {
+	summaries := make([]SubAccountSummary, 0)
+	if parentID <= 0 {
+		return summaries, nil
+	}
+	err := DB.Model(&User{}).
+		Select("id", "username", "display_name", "remark", "status", "created_at", "last_login_at", "must_change_password").
+		Where("parent_id = ?", parentID).
+		Order("id").
+		Find(&summaries).Error
+	if err != nil || len(summaries) == 0 {
+		return summaries, err
+	}
+	ids := make([]int, len(summaries))
+	for i := range summaries {
+		ids[i] = summaries[i].Id
+	}
+	var counts []struct {
+		CreatorId int
+		Total     int64
+	}
+	if err := DB.Model(&Channel{}).Select("creator_id, count(*) as total").Where("creator_id IN ?", ids).Group("creator_id").Find(&counts).Error; err != nil {
+		return nil, err
+	}
+	byCreator := make(map[int]int64, len(counts))
+	for _, row := range counts {
+		byCreator[row.CreatorId] = row.Total
+	}
+	for i := range summaries {
+		summaries[i].ChannelCount = byCreator[summaries[i].Id]
+	}
+	return summaries, nil
+}
+
+// GetSubAccount loads the live sub-account subID only if it belongs to
+// parentID; any other id yields gorm.ErrRecordNotFound.
+func GetSubAccount(parentID int, subID int) (*User, error) {
+	var user User
+	if parentID <= 0 {
+		return nil, gorm.ErrRecordNotFound
+	}
+	if err := DB.Where("id = ? AND parent_id = ?", subID, parentID).First(&user).Error; err != nil {
+		return nil, err
+	}
+	return &user, nil
+}
+
+// DeleteSubAccount deletes a supplier sub-account like Delete and, in the
+// same transaction, hands its channels to the top-level supplier so they keep
+// a living owner who can edit them.
+func (user *User) DeleteSubAccount() (int64, error) {
+	if user.Id <= 0 || user.ParentId <= 0 {
+		return 0, ErrSubAccountParentInvalid
+	}
+	return user.delete(nil, func(tx *gorm.DB) error {
+		return tx.Model(&Channel{}).Where("creator_id = ?", user.Id).Update("creator_id", user.ParentId).Error
+	})
 }

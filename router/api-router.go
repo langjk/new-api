@@ -230,6 +230,14 @@ func SetApiRouter(router *gin.Engine) {
 		dispatcherRoute.POST("/trigger", controller.TriggerDispatcherAction)
 		dispatcherRoute.POST("/downstreams/test", controller.TestDispatcherDownstream)
 		dispatcherRoute.POST("/import-config", controller.ImportDispatcherConfigYAML)
+		// Supplier sub-accounts: a top-level supplier admin manages login
+		// accounts for its own suppliers; root grants the permission per supplier.
+		subAccountRoute := apiRouter.Group("/supplier/sub-accounts")
+		subAccountRoute.Use(middleware.AdminAuth(), middleware.DisableCache())
+		handlePermissionRoute(subAccountRoute, http.MethodGet, "/", authz.SubAccountManage, controller.ListSubAccounts)
+		handlePermissionRoute(subAccountRoute, http.MethodPost, "/", authz.SubAccountManage, middleware.UserCriticalRateLimit("sub-account"), controller.CreateSubAccount)
+		handlePermissionRoute(subAccountRoute, http.MethodPut, "/:id", authz.SubAccountManage, controller.UpdateSubAccount)
+		handlePermissionRoute(subAccountRoute, http.MethodPost, "/:id/manage", authz.SubAccountManage, middleware.UserCriticalRateLimit("sub-account"), controller.ManageSubAccount)
 
 		optionRoute := apiRouter.Group("/option")
 		optionRoute.Use(middleware.RootAuth())
