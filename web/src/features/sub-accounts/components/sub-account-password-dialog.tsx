@@ -34,6 +34,15 @@ type SubAccountPasswordDialogProps = {
 /** Shows a system-generated sub-account password once. */
 export function SubAccountPasswordDialog(props: SubAccountPasswordDialogProps) {
   const { t } = useTranslation()
+  const siteUrl = typeof window !== 'undefined' ? window.location.origin : ''
+  const copyAllText = [
+    siteUrl ? `${t('Site URL')}: ${siteUrl}` : '',
+    `${t('Username')}: ${props.credential.username}`,
+    `${t('Password')}: ${props.credential.password}`,
+  ]
+    .filter(Boolean)
+    .join('\n')
+
   return (
     <Dialog
       open
@@ -46,7 +55,20 @@ export function SubAccountPasswordDialog(props: SubAccountPasswordDialogProps) {
       )}
       contentClassName='sm:max-w-md'
       contentHeight='auto'
-      footer={<Button onClick={props.onClose}>{t('Close')}</Button>}
+      footer={
+        <>
+          <CopyButton
+            value={copyAllText}
+            variant='outline'
+            size='default'
+            tooltip={t('Copy site URL, username, and password')}
+            aria-label={t('Copy All')}
+          >
+            {t('Copy All')}
+          </CopyButton>
+          <Button onClick={props.onClose}>{t('Close')}</Button>
+        </>
+      }
     >
       <div className='space-y-4 py-2'>
         <div className='space-y-2'>

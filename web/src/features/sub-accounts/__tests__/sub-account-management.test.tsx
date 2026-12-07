@@ -24,6 +24,7 @@ import { afterEach, expect, it, vi } from 'vitest'
 import { api } from '@/lib/api'
 
 import { SubAccounts } from '..'
+import { SubAccountPasswordDialog } from '../components/sub-account-password-dialog'
 import type { SubAccount, SubAccountList } from '../types'
 
 const LIST_URL = '/api/supplier/sub-accounts/'
@@ -208,4 +209,25 @@ it('creation is unavailable once the supplier reaches its sub-account limit', as
   expect(
     screen.getByRole('button', { name: 'Create sub-account' })
   ).toBeDisabled()
+})
+
+it('copies site URL, username, and password together from the password dialog', async () => {
+  const user = userEvent.setup()
+  const writeText = vi
+    .spyOn(navigator.clipboard, 'writeText')
+    .mockResolvedValue()
+
+  render(
+    <SubAccountPasswordDialog
+      credential={{ username: 'sky', password: 'Gen3rated-Secret' }}
+      onClose={vi.fn()}
+    />
+  )
+
+  await user.click(screen.getByRole('button', { name: 'Copy All' }))
+
+  expect(writeText).toHaveBeenCalledWith(
+    `Site URL: ${window.location.origin}\nUsername: sky\nPassword: Gen3rated-Secret`
+  )
+  expect(screen.getByRole('button', { name: 'Copied' })).toBeInTheDocument()
 })
