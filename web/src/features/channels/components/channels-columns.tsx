@@ -23,6 +23,7 @@ import {
   AlertTriangle,
   ChevronDown,
   ChevronRight,
+  CornerDownRight,
   ListOrdered,
   Shuffle,
   SlidersHorizontal,
@@ -907,19 +908,52 @@ export function useChannelsColumns(
           if (isTagAggregateRow(row.original)) {
             return null
           }
-          const creatorUsername = row.original.creator_username
+          if (!sensitiveVisible) {
+            return (
+              <StatusBadge
+                label={SENSITIVE_MASK}
+                className='-ml-1.5 max-w-full'
+                variant='blue'
+                size='sm'
+                copyable={false}
+              />
+            )
+          }
+          const creatorUsername = row.original.creator_username?.trim() || ''
+          const parentUsername =
+            row.original.creator_parent_username?.trim() || ''
+          if (!parentUsername) {
+            return (
+              <StatusBadge
+                label={creatorUsername || t('Unknown')}
+                className='-ml-1.5 max-w-full'
+                variant='blue'
+                size='sm'
+                copyable={false}
+              />
+            )
+          }
+          const childLabel = creatorUsername || t('Unknown')
           return (
-            <StatusBadge
-              label={
-                sensitiveVisible
-                  ? creatorUsername || t('Unknown')
-                  : SENSITIVE_MASK
-              }
-              className='-ml-1.5 max-w-full'
-              variant='blue'
-              size='sm'
-              copyable={false}
-            />
+            <div className='flex max-w-full min-w-0 flex-col gap-0.5'>
+              <StatusBadge
+                label={parentUsername}
+                className='-ml-1.5 max-w-full'
+                variant='blue'
+                size='sm'
+                copyable={false}
+              />
+              <div
+                className='text-muted-foreground flex max-w-full min-w-0 items-center gap-1 pl-0.5 text-xs'
+                title={`${parentUsername} / ${childLabel}`}
+              >
+                <CornerDownRight
+                  className='size-3 shrink-0'
+                  aria-hidden='true'
+                />
+                <span className='min-w-0 truncate'>{childLabel}</span>
+              </div>
+            </div>
           )
         },
         size: 160,

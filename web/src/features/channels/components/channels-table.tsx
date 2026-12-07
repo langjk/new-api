@@ -557,17 +557,34 @@ export function ChannelsTable() {
     ]
   }, [t, typeCounts, typeFilter])
 
+  const creatorParents = data?.data?.creator_parents ?? {}
   const vendorFilterOptions = [
     ...new Set([
       ...(data?.data?.creator_usernames ?? []),
       ...selectedCreatorUsernames,
     ]),
   ]
-    .sort()
-    .map((vendor) => ({
-      label: sensitiveVisible ? vendor : '••••',
-      value: vendor,
-    }))
+    .sort((a, b) => {
+      const parentA = creatorParents[a] || a
+      const parentB = creatorParents[b] || b
+      if (parentA !== parentB) {
+        return parentA.localeCompare(parentB)
+      }
+      const isChildA = creatorParents[a] ? 1 : 0
+      const isChildB = creatorParents[b] ? 1 : 0
+      if (isChildA !== isChildB) {
+        return isChildA - isChildB
+      }
+      return a.localeCompare(b)
+    })
+    .map((vendor) => {
+      const parent = creatorParents[vendor]
+      const displayLabel = parent ? `${parent} / ${vendor}` : vendor
+      return {
+        label: sensitiveVisible ? displayLabel : '••••',
+        value: vendor,
+      }
+    })
   const regionFilterOptions = [
     ...new Set([...(data?.data?.azure_regions ?? []), ...selectedAzureRegions]),
   ]

@@ -268,16 +268,26 @@ func channelCreatorUsernames(channels []*model.Channel) []string {
 	return slices.Compact(usernames)
 }
 
-func visibleChannelCreatorUsernames(callerRole int, callerId int) ([]string, error) {
+func channelCreatorParents(channels []*model.Channel) map[string]string {
+	parents := make(map[string]string)
+	for _, channel := range channels {
+		if channel != nil && channel.CreatorUsername != "" && channel.CreatorParentUsername != "" {
+			parents[channel.CreatorUsername] = channel.CreatorParentUsername
+		}
+	}
+	return parents
+}
+
+func visibleChannelCreators(callerRole int, callerId int) ([]string, map[string]string, error) {
 	var creatorChannels []*model.Channel
 	if err := applyChannelOwnerFilter(model.DB.Model(&model.Channel{}), callerRole, callerId).
 		Distinct("creator_id").Where("creator_id > ?", 0).Find(&creatorChannels).Error; err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if err := model.AnnotateChannelCreators(creatorChannels); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return channelCreatorUsernames(creatorChannels), nil
+	return channelCreatorUsernames(creatorChannels), channelCreatorParents(creatorChannels), nil
 }
 
 func GetAllChannels(c *gin.Context) {
@@ -391,7 +401,7 @@ func GetAllChannels(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	creatorUsernames, err := visibleChannelCreatorUsernames(callerRole, callerId)
+	creatorUsernames, creatorParents, err := visibleChannelCreators(callerRole, callerId)
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -399,6 +409,7 @@ func GetAllChannels(c *gin.Context) {
 	common.ApiSuccess(c, gin.H{
 		"azure_regions":     channelAzureRegions(azureChannels),
 		"creator_usernames": creatorUsernames,
+		"creator_parents":   creatorParents,
 		"items":             channelData,
 		"total":             total,
 		"page":              pageInfo.GetPage(),
@@ -560,6 +571,7 @@ func SearchChannels(c *gin.Context) {
 	// another option can be selected without first clearing the active selection.
 	azureRegions := channelAzureRegions(channelData)
 	creatorUsernames := channelCreatorUsernames(channelData)
+	creatorParents := channelCreatorParents(channelData)
 	if len(creatorFilter) > 0 {
 		filtered := make([]*model.Channel, 0, len(channelData))
 		for _, channel := range channelData {
@@ -663,6 +675,7 @@ func SearchChannels(c *gin.Context) {
 		"data": gin.H{
 			"azure_regions":     azureRegions,
 			"creator_usernames": creatorUsernames,
+			"creator_parents":   creatorParents,
 			"items":             pagedData,
 			"total":             total,
 			"page":              page,

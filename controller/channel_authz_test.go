@@ -121,7 +121,8 @@ func TestUpdateChannelPreservesReadOnlyFieldsRegardlessOfJSONSpelling(t *testing
 					"creator_id": 999, "created_time": 901, "test_time": 902, "response_time": 903,
 					"balance": 904.5, "balance_updated_time": 905, "used_quota": 906,
 					"dispatch_info": "forged-dispatch", "azure_meta": "forged-azure", "creator_username": "forged-owner",
-					"balance_detail": map[string]any{"error": "forged-detail"}, "key_duplicate": true, "key_duplicate_ids": []int{999},
+					"creator_parent_username": "forged-parent",
+					"balance_detail":          map[string]any{"error": "forged-detail"}, "key_duplicate": true, "key_duplicate_ids": []int{999},
 					"key_duplicates": []map[string]any{{"id": 999, "creator_username": "forged-dup-owner"}},
 				}
 				if spelling == "uppercase" {

@@ -163,11 +163,118 @@ func TestChannelKeyDuplicatesDatabase(t *testing.T) {
 		require.NoError(t, db.Create(&deleted).Error)
 		require.NoError(t, db.Delete(&deleted).Error)
 		defer func() { require.NoError(t, db.Unscoped().Delete(&deleted).Error) }()
-		rows := []*model.Channel{nil, {CreatorId: 0, CreatorUsername: "stale"}, {CreatorId: 999999, CreatorUsername: "stale"}, {CreatorId: deleted.Id, CreatorUsername: "stale"}}
+		rows := []*model.Channel{nil, {CreatorId: 0, CreatorUsername: "stale", CreatorParentUsername: "stale-parent"}, {CreatorId: 999999, CreatorUsername: "stale", CreatorParentUsername: "stale-parent"}, {CreatorId: deleted.Id, CreatorUsername: "stale", CreatorParentUsername: "stale-parent"}}
 		require.NoError(t, model.AnnotateChannelCreators(rows))
 		for _, row := range rows[1:] {
 			require.Empty(t, row.CreatorUsername)
+			require.Empty(t, row.CreatorParentUsername)
 		}
+	})
+
+	t.Run("sub-account channels annotate parent vendor and scope creator_parents", func(t *testing.T) {
+		subAlice := model.User{Id: 4, Username: "sub-alice", Role: common.RoleAdminUser, ParentId: 2, AffCode: "sub-alice"}
+		subBob := model.User{Id: 5, Username: "sub-bob", Role: common.RoleAdminUser, ParentId: 3, AffCode: "sub-bob"}
+		require.NoError(t, db.Create(&[]model.User{subAlice, subBob}).Error)
+		t.Cleanup(func() { require.NoError(t, db.Unscoped().Delete(&[]model.User{subAlice, subBob}).Error) })
+
+		subChannels := []model.Channel{
+			{Name: "sub-alice-chan", Key: "sub-alice-key", CreatorId: subAlice.Id},
+			{Name: "sub-bob-chan", Key: "sub-bob-key", CreatorId: subBob.Id},
+		}
+		require.NoError(t, db.Create(&subChannels).Error)
+		t.Cleanup(func() { require.NoError(t, db.Delete(&subChannels).Error) })
+
+		for _, tc := range []struct {
+			name        string
+			query       string
+			handler     gin.HandlerFunc
+			callerID    int
+			role        int
+			wantParents map[string]string
+			wantItems   map[int][2]string
+		}{
+			{
+				name:        "root list includes all parent links",
+				query:       "?page_size=100",
+				handler:     GetAllChannels,
+				callerID:    1,
+				role:        common.RoleRootUser,
+				wantParents: map[string]string{"sub-alice": "uploader-alice", "sub-bob": "uploader-bob"},
+				wantItems: map[int][2]string{
+					channels[0].Id:    {"uploader-alice", ""},
+					subChannels[0].Id: {"sub-alice", "uploader-alice"},
+					subChannels[1].Id: {"sub-bob", "uploader-bob"},
+				},
+			},
+			{
+				name:        "parent supplier sees own and sub-account links only",
+				query:       "?page_size=100",
+				handler:     GetAllChannels,
+				callerID:    2,
+				role:        common.RoleAdminUser,
+				wantParents: map[string]string{"sub-alice": "uploader-alice"},
+				wantItems: map[int][2]string{
+					channels[0].Id:    {"uploader-alice", ""},
+					subChannels[0].Id: {"sub-alice", "uploader-alice"},
+				},
+			},
+			{
+				name:        "search filtering only sub-account still resolves parent username",
+				query:       "?creator_username=sub-alice&page_size=100",
+				handler:     SearchChannels,
+				callerID:    4,
+				role:        common.RoleAdminUser,
+				wantParents: map[string]string{"sub-alice": "uploader-alice"},
+				wantItems: map[int][2]string{
+					subChannels[0].Id: {"sub-alice", "uploader-alice"},
+				},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				recorder := httptest.NewRecorder()
+				ctx, _ := gin.CreateTestContext(recorder)
+				ctx.Request = httptest.NewRequest("GET", "/api/channel/"+tc.query, nil)
+				ctx.Set("id", tc.callerID)
+				ctx.Set("role", tc.role)
+				tc.handler(ctx)
+				var response struct {
+					Success bool `json:"success"`
+					Data    struct {
+						Items          []*model.Channel  `json:"items"`
+						CreatorParents map[string]string `json:"creator_parents"`
+					} `json:"data"`
+				}
+				require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &response))
+				require.True(t, response.Success, recorder.Body.String())
+				require.Equal(t, tc.wantParents, response.Data.CreatorParents)
+				byID := make(map[int]*model.Channel, len(response.Data.Items))
+				for _, item := range response.Data.Items {
+					byID[item.Id] = item
+				}
+				for id, want := range tc.wantItems {
+					require.Contains(t, byID, id)
+					require.Equal(t, want[0], byID[id].CreatorUsername)
+					require.Equal(t, want[1], byID[id].CreatorParentUsername)
+				}
+				if tc.role < common.RoleRootUser {
+					require.NotContains(t, recorder.Body.String(), "uploader-bob")
+					require.NotContains(t, recorder.Body.String(), "sub-bob")
+				}
+			})
+		}
+
+		// Forged creator_parent_username on update is ignored and recomputed live.
+		updateResp := putUpdateChannel(t, 1, common.RoleRootUser,
+			fmt.Sprintf(`{"id":%d,"creator_parent_username":"forged-parent"}`, subChannels[0].Id))
+		var updateBody struct {
+			Success bool          `json:"success"`
+			Data    model.Channel `json:"data"`
+		}
+		require.NoError(t, common.Unmarshal(updateResp.Body.Bytes(), &updateBody))
+		require.True(t, updateBody.Success, updateResp.Body.String())
+		require.Equal(t, "sub-alice", updateBody.Data.CreatorUsername)
+		require.Equal(t, "uploader-alice", updateBody.Data.CreatorParentUsername)
+		require.False(t, db.Migrator().HasColumn(&model.Channel{}, "creator_parent_username"))
 	})
 
 	t.Run("creator username filter is multi-select owner scoped and lists visible creators", func(t *testing.T) {

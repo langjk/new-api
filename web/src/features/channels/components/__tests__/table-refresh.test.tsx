@@ -100,7 +100,8 @@ async function renderChannelsPage(
             total: 25,
             type_counts: {},
             azure_regions: ['eastus', 'westus'],
-            creator_usernames: ['alice', 'bob'],
+            creator_usernames: ['alice', 'bob', 'sky_sub'],
+            creator_parents: { sky_sub: 'alice' },
           },
         },
       }
@@ -305,6 +306,43 @@ it('filters by multiple vendors, restores URL selections, masks labels when hidd
   await user.click(screen.getByRole('button', { name: 'Reset' }))
   await waitFor(() => expect(get.mock.calls.at(-1)?.[0]).toBe('/api/channel'))
   expect(screen.getByRole('button', { name: 'Vendor' })).toBeVisible()
+})
+
+it('shows parent-child labels in vendor filter, sorts sub-accounts under parent, and masks when hidden', async () => {
+  const get = await renderChannelsPage(
+    () => Promise.resolve(),
+    '/channels/?page=1'
+  )
+  const user = userEvent.setup()
+
+  await user.click(screen.getByRole('button', { name: 'Vendor' }))
+  const options = screen
+    .getAllByRole('option')
+    .map((option) => option.textContent?.trim())
+  expect(options).toEqual(['alice', 'alice / sky_sub', 'bob'])
+
+  await user.click(screen.getByRole('option', { name: 'alice / sky_sub' }))
+  await user.keyboard('{Escape}')
+
+  await waitFor(() =>
+    expect(
+      get.mock.calls
+        .filter(([url]) => url === '/api/channel/search')
+        .at(-1)?.[1]?.params
+    ).toMatchObject({ creator_username: 'sky_sub', p: 1 })
+  )
+  expect(
+    screen.getByRole('button', { name: /Vendor.*alice \/ sky_sub/ })
+  ).toBeVisible()
+
+  await user.click(screen.getByRole('button', { name: 'Hide' }))
+  expect(
+    screen.queryByRole('button', { name: /sky_sub/ })
+  ).not.toBeInTheDocument()
+  expect(
+    screen.queryByRole('button', { name: /alice/ })
+  ).not.toBeInTheDocument()
+  expect(screen.getByRole('button', { name: /Vendor.*••••/ })).toBeVisible()
 })
 
 it('restores selected vendors from the URL including values absent from the current options', async () => {

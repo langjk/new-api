@@ -81,6 +81,7 @@ export const channelSchema = z.object({
   key_duplicates: z.array(channelKeyDuplicateRefSchema).nullish(),
   creator_id: z.number().int().nullish(),
   creator_username: z.string().nullish(),
+  creator_parent_username: z.string().nullish(),
   openai_organization: z.string().nullish(),
   test_model: z.string().nullish(),
   status: z.number(), // 1: enabled, 0: manual disabled, 2: auto disabled
@@ -218,6 +219,7 @@ export interface GetChannelsResponse {
     type_counts?: Record<string, number>
     azure_regions?: string[]
     creator_usernames?: string[]
+    creator_parents?: Record<string, string>
   }
 }
 
@@ -230,6 +232,7 @@ export interface SearchChannelsResponse {
     type_counts?: Record<string, number>
     azure_regions?: string[]
     creator_usernames?: string[]
+    creator_parents?: Record<string, string>
   }
 }
 

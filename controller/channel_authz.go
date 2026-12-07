@@ -223,21 +223,22 @@ var channelOperationalFields = map[string]struct{}{
 // channelReadOnlyFields lists server-managed/accounting fields that the general
 // channel edit endpoint must ignore even if a client sends them.
 var channelReadOnlyFields = map[string]struct{}{
-	"created_time":         {},
-	"test_time":            {},
-	"response_time":        {},
-	"balance":              {},
-	"balance_updated_time": {},
-	"used_quota":           {},
-	"balance_detail":       {},
-	"other_info":           {}, // server-managed status_reason, status_time, and balance_detail
-	"dispatch_info":        {}, // written by the external dispatcher, never by client
-	"azure_meta":           {}, // written by manual channel tests, never by client
-	"creator_id":           {}, // set at creation time, immutable
-	"creator_username":     {}, // computed from the uploader's user record
-	"key_duplicate":        {}, // computed for responses, never persisted
-	"key_duplicate_ids":    {}, // visible matching IDs, computed for responses
-	"key_duplicates":       {}, // visible matching channels and owners, computed for responses
+	"created_time":            {},
+	"test_time":               {},
+	"response_time":           {},
+	"balance":                 {},
+	"balance_updated_time":    {},
+	"used_quota":              {},
+	"balance_detail":          {},
+	"other_info":              {}, // server-managed status_reason, status_time, and balance_detail
+	"dispatch_info":           {}, // written by the external dispatcher, never by client
+	"azure_meta":              {}, // written by manual channel tests, never by client
+	"creator_id":              {}, // set at creation time, immutable
+	"creator_username":        {}, // computed from the uploader's user record
+	"creator_parent_username": {}, // computed from the uploader's parent supplier record
+	"key_duplicate":           {}, // computed for responses, never persisted
+	"key_duplicate_ids":       {}, // visible matching IDs, computed for responses
+	"key_duplicates":          {}, // visible matching channels and owners, computed for responses
 }
 
 // channelAuditValueFields are the editable channel fields that hold no
@@ -303,6 +304,7 @@ func clearChannelReadOnlyFields(channel *PatchChannel) {
 	// Clear decoded values unconditionally so no spelling of a server-owned
 	// field can reach the general update. GORM omits these zero values.
 	channel.CreatorUsername = ""
+	channel.CreatorParentUsername = ""
 	channel.KeyDuplicate = false
 	channel.KeyDuplicateIDs = nil
 	channel.KeyDuplicates = nil
@@ -338,6 +340,7 @@ func clearNewChannelServerFields(channel *model.Channel) {
 	channel.DispatchInfo = ""
 	channel.AzureMeta = nil
 	channel.CreatorUsername = ""
+	channel.CreatorParentUsername = ""
 	channel.KeyDuplicate = false
 	channel.KeyDuplicateIDs = nil
 	channel.KeyDuplicates = nil

@@ -78,8 +78,9 @@ type Channel struct {
 
 	// CreatorId is the user id who created this channel.
 	// Root users (role >= RoleRootUser) see all channels; others see only their own.
-	CreatorId       int    `json:"creator_id" gorm:"default:0;index"`
-	CreatorUsername string `json:"creator_username" gorm:"-"`
+	CreatorId             int    `json:"creator_id" gorm:"default:0;index"`
+	CreatorUsername       string `json:"creator_username" gorm:"-"`
+	CreatorParentUsername string `json:"creator_parent_username,omitempty" gorm:"-"`
 
 	// cache info
 	Keys []string `json:"-" gorm:"-"`
@@ -88,8 +89,9 @@ type Channel struct {
 	BalanceDetail *ChannelBalanceDetail `json:"balance_detail,omitempty" gorm:"-"`
 }
 
-// AnnotateChannelCreators resolves only the creators of already-authorized
-// response rows. Fetch only usernames, in one batch, without exposing user data.
+// AnnotateChannelCreators resolves only the creators (and parent suppliers for
+// sub-accounts) of already-authorized response rows. Fetch only usernames and
+// parent links in batched queries, without exposing other user data.
 func AnnotateChannelCreators(channels []*Channel) error {
 	ids := make([]int, 0, len(channels))
 	seen := make(map[int]bool)
@@ -98,6 +100,7 @@ func AnnotateChannelCreators(channels []*Channel) error {
 			continue
 		}
 		channel.CreatorUsername = ""
+		channel.CreatorParentUsername = ""
 		if channel.CreatorId > 0 && !seen[channel.CreatorId] {
 			ids = append(ids, channel.CreatorId)
 			seen[channel.CreatorId] = true
@@ -107,16 +110,41 @@ func AnnotateChannelCreators(channels []*Channel) error {
 		return nil
 	}
 	var users []User
-	if err := DB.Select("id", "username").Where("id IN ?", ids).Find(&users).Error; err != nil {
+	if err := DB.Select("id", "username", "parent_id").Where("id IN ?", ids).Find(&users).Error; err != nil {
 		return err
 	}
 	names := make(map[int]string, len(users))
+	parentByUser := make(map[int]int)
 	for _, user := range users {
 		names[user.Id] = user.Username
+		if user.ParentId > 0 {
+			parentByUser[user.Id] = user.ParentId
+		}
+	}
+	missingParentIDs := make([]int, 0)
+	seenParents := make(map[int]bool)
+	for _, parentID := range parentByUser {
+		if _, loaded := names[parentID]; !loaded && !seenParents[parentID] {
+			missingParentIDs = append(missingParentIDs, parentID)
+			seenParents[parentID] = true
+		}
+	}
+	if len(missingParentIDs) > 0 {
+		var parents []User
+		if err := DB.Select("id", "username").Where("id IN ?", missingParentIDs).Find(&parents).Error; err != nil {
+			return err
+		}
+		for _, parent := range parents {
+			names[parent.Id] = parent.Username
+		}
 	}
 	for _, channel := range channels {
-		if channel != nil {
-			channel.CreatorUsername = names[channel.CreatorId]
+		if channel == nil {
+			continue
+		}
+		channel.CreatorUsername = names[channel.CreatorId]
+		if parentID := parentByUser[channel.CreatorId]; parentID > 0 {
+			channel.CreatorParentUsername = names[parentID]
 		}
 	}
 	return nil

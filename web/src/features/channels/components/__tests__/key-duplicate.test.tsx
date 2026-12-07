@@ -292,3 +292,23 @@ test('tag aggregate row leaves the vendor column empty', () => {
   } as Partial<Channel>)
   expect(screen.getByTestId('vendor-cell')).toBeEmptyDOMElement()
 })
+
+test('sub-account vendor displays parent and child relationship and masks both when hidden', async () => {
+  renderChannelRow(false, undefined, 'sky_sub', {
+    creator_parent_username: 'sky',
+  })
+  const vendorCell = screen.getByTestId('vendor-cell')
+  expect(within(vendorCell).getByText('sky')).toBeVisible()
+  expect(within(vendorCell).getByText('sky_sub')).toBeVisible()
+  expect(within(vendorCell).getByTitle('sky / sky_sub')).toBeVisible()
+
+  await userEvent
+    .setup()
+    .click(screen.getByRole('button', { name: 'Hide sensitive details' }))
+  expect(within(vendorCell).queryByText('sky')).not.toBeInTheDocument()
+  expect(within(vendorCell).queryByText('sky_sub')).not.toBeInTheDocument()
+  expect(
+    within(vendorCell).queryByTitle('sky / sky_sub')
+  ).not.toBeInTheDocument()
+  expect(within(vendorCell).getByText('••••')).toBeVisible()
+})
