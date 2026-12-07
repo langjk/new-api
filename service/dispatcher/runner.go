@@ -24,6 +24,7 @@ const (
 	azureNewProbeInterval = 60 * time.Second
 	manUsageBatchInterval = 60 * time.Second
 	manUsageBatchSize     = 50
+	manUsageLiveQuota     = 40
 )
 
 type RuntimeStatus struct {
@@ -447,8 +448,23 @@ func (r *Runner) Trigger(ctx context.Context, action string) error {
 	case "tick":
 		return r.Tick(ctx, cfg)
 	case "usage_sync":
+		r.mu.Lock()
+		if r.usageRunning {
+			r.mu.Unlock()
+			return newDispatchError("用量同步正在进行中，请稍后再试")
+		}
+		r.usageRunning = true
+		r.mu.Unlock()
+		defer func() {
+			r.mu.Lock()
+			r.usageRunning = false
+			r.lastUsageSync = time.Now()
+			r.mu.Unlock()
+		}()
 		started := time.Now()
-		report, err := r.UsageSync(ctx, cfg, false, nil)
+		targets := r.collectUsageTargets(cfg, false)
+		snapshot := r.fetchUsageBatch(ctx, cfg, targets, 4)
+		report, err := r.UsageSync(ctx, cfg, false, snapshot)
 		r.recordUsageSyncLog(model.DispatchSyncTypeUsage, model.DispatchSyncTriggerManual, started, report, err)
 		if err == nil {
 			r.statusMu.Lock()
@@ -457,6 +473,18 @@ func (r *Runner) Trigger(ctx context.Context, action string) error {
 		}
 		return err
 	case "dashboard_sync":
+		r.mu.Lock()
+		if r.dashRunning {
+			r.mu.Unlock()
+			return newDispatchError("看板快照同步正在进行中，请稍后再试")
+		}
+		r.dashRunning = true
+		r.mu.Unlock()
+		defer func() {
+			r.mu.Lock()
+			r.dashRunning = false
+			r.mu.Unlock()
+		}()
 		started := time.Now()
 		report, err := RunDashboardSyncWithReport(ctx, cfg)
 		r.recordDashboardSyncLog(model.DispatchSyncTriggerManual, started, report, err)
@@ -1413,14 +1441,17 @@ func (r *Runner) scheduleManUsageSync(ctx context.Context, cfg model.DispatchCon
 			r.manUsageRunning = false
 			r.mu.Unlock()
 		}()
-		allMan := r.collectUsageTargets(cfg, true)
-		if len(allMan) == 0 {
+		liveMan, deadMan := r.collectUsageTargetsSplit(cfg, true)
+		if len(liveMan) == 0 && len(deadMan) == 0 {
 			return
 		}
 		nowSec := time.Now().Unix()
 		r.mu.Lock()
-		activeSet := make(map[int]bool, len(allMan))
-		for _, t := range allMan {
+		activeSet := make(map[int]bool, len(liveMan)+len(deadMan))
+		for _, t := range liveMan {
+			activeSet[t.remoteID] = true
+		}
+		for _, t := range deadMan {
 			activeSet[t.remoteID] = true
 		}
 		for rid := range r.manUsageAttempted {
@@ -1428,26 +1459,38 @@ func (r *Runner) scheduleManUsageSync(ctx context.Context, cfg model.DispatchCon
 				delete(r.manUsageAttempted, rid)
 			}
 		}
-		slices.SortFunc(allMan, func(a, b usageTarget) int {
-			ta, tb := r.manUsageAttempted[a.remoteID], r.manUsageAttempted[b.remoteID]
-			if ta != tb {
-				if ta < tb {
-					return -1
+		sortByAttempt := func(list []usageTarget) {
+			slices.SortFunc(list, func(a, b usageTarget) int {
+				ta, tb := r.manUsageAttempted[a.remoteID], r.manUsageAttempted[b.remoteID]
+				if ta != tb {
+					if ta < tb {
+						return -1
+					}
+					return 1
 				}
-				return 1
-			}
-			return b.remoteID - a.remoteID
-		})
-		if len(allMan) > manUsageBatchSize {
-			allMan = allMan[:manUsageBatchSize]
+				return b.remoteID - a.remoteID
+			})
 		}
-		for _, t := range allMan {
+		sortByAttempt(liveMan)
+		sortByAttempt(deadMan)
+
+		// Reserve up to manUsageLiveQuota slots for active channels, giving unused slots to the other pool.
+		deadQuota := min(len(deadMan), manUsageBatchSize-manUsageLiveQuota)
+		liveQuota := min(len(liveMan), manUsageBatchSize-deadQuota)
+		if remaining := manUsageBatchSize - liveQuota - deadQuota; remaining > 0 {
+			extraDead := min(len(deadMan)-deadQuota, remaining)
+			deadQuota += extraDead
+		}
+		batch := make([]usageTarget, 0, liveQuota+deadQuota)
+		batch = append(batch, liveMan[:liveQuota]...)
+		batch = append(batch, deadMan[:deadQuota]...)
+		for _, t := range batch {
 			r.manUsageAttempted[t.remoteID] = nowSec
 		}
 		r.mu.Unlock()
 
 		started := time.Now()
-		snapshot := r.fetchUsageBatch(ctx, cfg, allMan, 1)
+		snapshot := r.fetchUsageBatch(ctx, cfg, batch, 1)
 		report, err := r.UsageSync(ctx, cfg, false, snapshot)
 		r.recordUsageSyncLog(model.DispatchSyncTypeManUsage, model.DispatchSyncTriggerScheduled, started, report, err)
 		if err != nil {
@@ -1466,6 +1509,20 @@ type usageTarget struct {
 }
 
 func (r *Runner) collectUsageTargets(cfg model.DispatchConfig, onlyMan bool) []usageTarget {
+	live, dead := r.collectUsageTargetsSplit(cfg, onlyMan)
+	out := make([]usageTarget, 0, len(live)+len(dead))
+	out = append(out, live...)
+	out = append(out, dead...)
+	slices.SortFunc(out, func(a, b usageTarget) int {
+		if a.downstream != b.downstream {
+			return strings.Compare(a.downstream, b.downstream)
+		}
+		return a.remoteID - b.remoteID
+	})
+	return out
+}
+
+func (r *Runner) collectUsageTargetsSplit(cfg model.DispatchConfig, onlyMan bool) ([]usageTarget, []usageTarget) {
 	enabled := make(map[string]bool)
 	for _, ds := range cfg.Downstreams {
 		if !ds.Enabled {
@@ -1480,45 +1537,52 @@ func (r *Runner) collectUsageTargets(cfg model.DispatchConfig, onlyMan bool) []u
 		enabled[ds.Name] = true
 	}
 	if len(enabled) == 0 {
-		return nil
+		return nil, nil
 	}
-	seen := make(map[usageTarget]bool)
+	liveSeen := make(map[usageTarget]bool)
 	if okRows, err := model.OKDispatchMappings(); err == nil {
 		for _, m := range okRows {
 			if m.RemoteChannelId != nil && enabled[m.Downstream] {
-				seen[usageTarget{downstream: m.Downstream, remoteID: *m.RemoteChannelId}] = true
+				liveSeen[usageTarget{downstream: m.Downstream, remoteID: *m.RemoteChannelId}] = true
 			}
 		}
 	}
 	if liveHist, err := model.LiveDispatchHistoryRows(); err == nil {
 		for _, h := range liveHist {
 			if enabled[h.Downstream] {
-				seen[usageTarget{downstream: h.Downstream, remoteID: h.RemoteChannelId}] = true
+				liveSeen[usageTarget{downstream: h.Downstream, remoteID: h.RemoteChannelId}] = true
 			}
 		}
 	}
+	deadSeen := make(map[usageTarget]bool)
 	if deadRows, err := model.DeadDispatchUsageRows(false, enabled); err == nil {
 		for _, d := range deadRows {
 			if enabled[d.Downstream] {
-				seen[usageTarget{downstream: d.Downstream, remoteID: d.RemoteChannelId}] = true
+				key := usageTarget{downstream: d.Downstream, remoteID: d.RemoteChannelId}
+				if !liveSeen[key] {
+					deadSeen[key] = true
+				}
 			}
 		}
 	}
-	out := make([]usageTarget, 0, len(seen))
-	for t := range seen {
-		out = append(out, t)
-	}
-	slices.SortFunc(out, func(a, b usageTarget) int {
-		if a.downstream != b.downstream {
-			return strings.Compare(a.downstream, b.downstream)
+	toSorted := func(set map[usageTarget]bool) []usageTarget {
+		list := make([]usageTarget, 0, len(set))
+		for t := range set {
+			list = append(list, t)
 		}
-		return a.remoteID - b.remoteID
-	})
-	return out
+		slices.SortFunc(list, func(a, b usageTarget) int {
+			if a.downstream != b.downstream {
+				return strings.Compare(a.downstream, b.downstream)
+			}
+			return a.remoteID - b.remoteID
+		})
+		return list
+	}
+	return toSorted(liveSeen), toSorted(deadSeen)
 }
 
-func (r *Runner) fetchUsageBatch(ctx context.Context, cfg model.DispatchConfig, targets []usageTarget, workers int) map[usageTarget]*ChannelStats {
-	snapshot := make(map[usageTarget]*ChannelStats, len(targets))
+func (r *Runner) fetchUsageBatch(ctx context.Context, cfg model.DispatchConfig, targets []usageTarget, workers int) map[usageTarget]ChannelStatsFetch {
+	snapshot := make(map[usageTarget]ChannelStatsFetch, len(targets))
 	if len(targets) == 0 {
 		return snapshot
 	}
@@ -1529,12 +1593,14 @@ func (r *Runner) fetchUsageBatch(ctx context.Context, cfg model.DispatchConfig, 
 		wg.Go(func() {
 			sem <- struct{}{}
 			defer func() { <-sem }()
-			var stats *ChannelStats
+			var res ChannelStatsFetch
 			if client, err := r.getUsageClient(cfg, t.downstream); err == nil {
-				stats = client.GetChannelStats(ctx, t.remoteID)
+				res = client.FetchChannelStats(ctx, t.remoteID)
+			} else {
+				res = ChannelStatsFetch{Error: SafeFailure(err)}
 			}
 			mu.Lock()
-			snapshot[t] = stats
+			snapshot[t] = res
 			mu.Unlock()
 		})
 	}
@@ -1582,6 +1648,42 @@ func banMetadataChanged(prevReason *string, nextReason *string, prevTime *int64,
 	return false
 }
 
+func equalInt64Ptr(a *int64, b *int64) bool {
+	if a == nil && b == nil {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return *a == *b
+}
+
+func equalStringPtr(a *string, b *string) bool {
+	if a == nil && b == nil {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return *a == *b
+}
+
+func dispatchStatsChanged(prevQuota *int64, prevReason *string, prevTime *int64, stats *ChannelStats) bool {
+	if stats == nil {
+		return false
+	}
+	if !equalInt64Ptr(prevQuota, stats.UsedQuota) {
+		return true
+	}
+	if !equalStringPtr(prevReason, stats.BanReason) {
+		return true
+	}
+	if !equalInt64Ptr(prevTime, stats.BanTime) {
+		return true
+	}
+	return false
+}
+
 func buildChannelSyncLog(
 	syncedAt int64,
 	channelID int,
@@ -1594,8 +1696,30 @@ func buildChannelSyncLog(
 	prevBanTime *int64,
 	stats *ChannelStats,
 	eventOverride string,
+	fetchErr string,
 ) (model.DispatchChannelSyncLog, bool) {
 	if stats == nil {
+		if eventOverride == model.DispatchChannelEventFinalized {
+			return model.DispatchChannelSyncLog{
+				SyncedAt:        syncedAt,
+				ChannelId:       channelID,
+				Downstream:      downstream,
+				DownstreamGroup: downstreamGroup,
+				RemoteChannelId: remoteChannelID,
+				SourceTable:     sourceTable,
+				Status:          model.DispatchSyncStatusSuccess,
+				Event:           model.DispatchChannelEventFinalized,
+				PrevUsedQuota:   cloneInt64Ptr(prevQuota),
+				UsedQuota:       cloneInt64Ptr(prevQuota),
+				BanReason:       ptrStringValue(prevBanReason),
+				BanTime:         cloneInt64Ptr(prevBanTime),
+				ErrorMessage:    fetchErr,
+			}, true
+		}
+		errMsg := strings.TrimSpace(fetchErr)
+		if errMsg == "" {
+			errMsg = "Failed to fetch downstream channel stats"
+		}
 		return model.DispatchChannelSyncLog{
 			SyncedAt:        syncedAt,
 			ChannelId:       channelID,
@@ -1606,7 +1730,7 @@ func buildChannelSyncLog(
 			Status:          model.DispatchSyncStatusFailed,
 			Event:           model.DispatchChannelEventFetchFailed,
 			PrevUsedQuota:   cloneInt64Ptr(prevQuota),
-			ErrorMessage:    "Failed to fetch downstream channel stats",
+			ErrorMessage:    errMsg,
 		}, true
 	}
 	delta := computeUsageSyncDelta(prevQuota, stats.UsedQuota)
@@ -1644,7 +1768,7 @@ func buildChannelSyncLog(
 	}, true
 }
 
-func (r *Runner) UsageSync(ctx context.Context, cfg model.DispatchConfig, force bool, snapshot map[usageTarget]*ChannelStats) (UsageSyncReport, error) {
+func (r *Runner) UsageSync(ctx context.Context, cfg model.DispatchConfig, force bool, snapshot map[usageTarget]ChannelStatsFetch) (UsageSyncReport, error) {
 	report := UsageSyncReport{}
 	syncedAt := time.Now().Unix()
 	dsMap := cfg.DownstreamMap()
@@ -1678,7 +1802,7 @@ func (r *Runner) UsageSync(ctx context.Context, cfg model.DispatchConfig, force 
 	observations := make(map[usageTarget]*ChannelStats)
 	if snapshot != nil {
 		for k, v := range snapshot {
-			observations[k] = v
+			observations[k] = v.Stats
 		}
 	}
 
@@ -1690,19 +1814,22 @@ func (r *Runner) UsageSync(ctx context.Context, cfg model.DispatchConfig, force 
 				continue
 			}
 			key := usageTarget{downstream: h.Downstream, remoteID: h.RemoteChannelId}
-			var stats *ChannelStats
+			var fetch ChannelStatsFetch
 			if snapshot != nil {
 				val, inSnap := snapshot[key]
 				if !inSnap {
 					continue
 				}
-				stats = val
+				fetch = val
 			} else if client, cErr := r.getClient(cfg, h.Downstream); cErr == nil {
-				stats = client.GetChannelStats(ctx, h.RemoteChannelId)
+				fetch = client.FetchChannelStats(ctx, h.RemoteChannelId)
+			} else {
+				fetch = ChannelStatsFetch{Error: SafeFailure(cErr)}
 			}
+			stats := fetch.Stats
 			observations[key] = stats
 			if stats == nil {
-				if entry, ok := buildChannelSyncLog(syncedAt, masterID, h.Downstream, h.DownstreamGroup, h.RemoteChannelId, "dispatch_history", h.UsedQuota, h.BanReason, h.BanTime, nil, ""); ok {
+				if entry, ok := buildChannelSyncLog(syncedAt, masterID, h.Downstream, h.DownstreamGroup, h.RemoteChannelId, "dispatch_history", h.UsedQuota, h.BanReason, h.BanTime, nil, "", fetch.Error); ok {
 					report.ChannelLogs = append(report.ChannelLogs, entry)
 				}
 				continue
@@ -1714,8 +1841,13 @@ func (r *Runner) UsageSync(ctx context.Context, cfg model.DispatchConfig, force 
 				nextStatus = "dead"
 				eventOverride = model.DispatchChannelEventMarkedDead
 			}
-			_ = model.UpdateDispatchHistoryStats(h.Id, stats.UsedQuota, stats.BanReason, stats.BanTime, nextStatus)
-			if entry, ok := buildChannelSyncLog(syncedAt, masterID, h.Downstream, h.DownstreamGroup, h.RemoteChannelId, "dispatch_history", h.UsedQuota, h.BanReason, h.BanTime, stats, eventOverride); ok {
+			if stDead || dispatchStatsChanged(h.UsedQuota, h.BanReason, h.BanTime, stats) {
+				_ = model.UpdateDispatchHistoryStats(h.Id, stats.UsedQuota, stats.BanReason, stats.BanTime, nextStatus)
+				if !equalInt64Ptr(h.UsedQuota, stats.UsedQuota) || stDead {
+					recomputeCIDs[masterID] = true
+				}
+			}
+			if entry, ok := buildChannelSyncLog(syncedAt, masterID, h.Downstream, h.DownstreamGroup, h.RemoteChannelId, "dispatch_history", h.UsedQuota, h.BanReason, h.BanTime, stats, eventOverride, ""); ok {
 				report.ChannelLogs = append(report.ChannelLogs, entry)
 			}
 		}
@@ -1746,34 +1878,43 @@ func (r *Runner) UsageSync(ctx context.Context, cfg model.DispatchConfig, force 
 				rid = foundID
 			}
 			key := usageTarget{downstream: leg.Downstream, remoteID: *rid}
-			var stats *ChannelStats
+			var fetch ChannelStatsFetch
 			if snapshot != nil {
 				val, inSnap := snapshot[key]
 				if !inSnap {
 					continue
 				}
-				stats = val
+				fetch = val
 			} else if client, cErr := r.getClient(cfg, leg.Downstream); cErr == nil {
-				stats = client.GetChannelStats(ctx, *rid)
+				fetch = client.FetchChannelStats(ctx, *rid)
+			} else {
+				fetch = ChannelStatsFetch{Error: SafeFailure(cErr)}
 			}
+			stats := fetch.Stats
 			observations[key] = stats
 			if stats == nil {
-				if entry, ok := buildChannelSyncLog(syncedAt, masterID, leg.Downstream, leg.DownstreamGroup, *rid, "dispatch", leg.UsedQuota, leg.BanReason, leg.BanTime, nil, ""); ok {
+				if entry, ok := buildChannelSyncLog(syncedAt, masterID, leg.Downstream, leg.DownstreamGroup, *rid, "dispatch", leg.UsedQuota, leg.BanReason, leg.BanTime, nil, "", fetch.Error); ok {
 					report.ChannelLogs = append(report.ChannelLogs, entry)
 				}
 				continue
 			}
-			_ = model.SetDispatchStats(masterID, leg.Downstream, leg.DownstreamGroup, stats.UsedQuota, stats.BanReason, stats.BanTime)
+			statsChanged := dispatchStatsChanged(leg.UsedQuota, leg.BanReason, leg.BanTime, stats)
+			if statsChanged {
+				_ = model.SetDispatchStats(masterID, leg.Downstream, leg.DownstreamGroup, stats.UsedQuota, stats.BanReason, stats.BanTime)
+			}
 			eventOverride := ""
-			if stats.Status != nil && (*stats.Status == 2 || *stats.Status == 3) && !stats.ActivationPending {
+			markedDead := stats.Status != nil && (*stats.Status == 2 || *stats.Status == 3) && !stats.ActivationPending
+			if markedDead {
 				_ = model.MarkDispatchDead(masterID, leg.Downstream, leg.DownstreamGroup)
 				eventOverride = model.DispatchChannelEventMarkedDead
 			}
-			if entry, ok := buildChannelSyncLog(syncedAt, masterID, leg.Downstream, leg.DownstreamGroup, *rid, "dispatch", leg.UsedQuota, leg.BanReason, leg.BanTime, stats, eventOverride); ok {
+			if !equalInt64Ptr(leg.UsedQuota, stats.UsedQuota) || markedDead {
+				recomputeCIDs[masterID] = true
+			}
+			if entry, ok := buildChannelSyncLog(syncedAt, masterID, leg.Downstream, leg.DownstreamGroup, *rid, "dispatch", leg.UsedQuota, leg.BanReason, leg.BanTime, stats, eventOverride, ""); ok {
 				report.ChannelLogs = append(report.ChannelLogs, entry)
 			}
 		}
-		recomputeCIDs[masterID] = true
 	}
 
 	deadRows, err := model.DeadDispatchUsageRows(force, enabledDS)
@@ -1798,16 +1939,29 @@ func (r *Runner) UsageSync(ctx context.Context, cfg model.DispatchConfig, force 
 			continue
 		}
 		report.DeadRequested++
-		var stats *ChannelStats
+		var fetch ChannelStatsFetch
 		if snapshot != nil {
-			stats = snapshot[key]
+			fetch = snapshot[key]
 		} else if client, cErr := r.getClient(cfg, h.Downstream); cErr == nil {
-			stats = client.GetChannelStats(ctx, h.RemoteChannelId)
+			fetch = client.FetchChannelStats(ctx, h.RemoteChannelId)
+		} else {
+			fetch = ChannelStatsFetch{Error: SafeFailure(cErr)}
 		}
+		stats := fetch.Stats
 		observations[key] = stats
 		if stats == nil {
+			if fetch.NotFound && (h.SettlementCompletedAt != nil || nowSec >= due) {
+				if fErr := model.FinalizeDispatchSettlement(h.Downstream, h.RemoteChannelId, nowSec); fErr == nil {
+					report.Finalized++
+					if entry, ok := buildChannelSyncLog(syncedAt, h.ChannelId, h.Downstream, h.DownstreamGroup, h.RemoteChannelId, h.SourceTable, h.UsedQuota, h.BanReason, h.BanTime, nil, model.DispatchChannelEventFinalized, fetch.Error); ok {
+						report.ChannelLogs = append(report.ChannelLogs, entry)
+					}
+					continue
+				}
+			}
+			_ = model.RecordDispatchSettlementAttempt(h.Downstream, h.RemoteChannelId, nowSec)
 			report.DeadFailed++
-			if entry, ok := buildChannelSyncLog(syncedAt, h.ChannelId, h.Downstream, h.DownstreamGroup, h.RemoteChannelId, h.SourceTable, h.UsedQuota, h.BanReason, h.BanTime, nil, ""); ok {
+			if entry, ok := buildChannelSyncLog(syncedAt, h.ChannelId, h.Downstream, h.DownstreamGroup, h.RemoteChannelId, h.SourceTable, h.UsedQuota, h.BanReason, h.BanTime, nil, "", fetch.Error); ok {
 				report.ChannelLogs = append(report.ChannelLogs, entry)
 			}
 			continue
@@ -1828,10 +1982,12 @@ func (r *Runner) UsageSync(ctx context.Context, cfg model.DispatchConfig, force 
 		if !usageFinal {
 			_ = model.ReopenDispatchSettlement(h.Downstream, h.RemoteChannelId, due)
 		}
-		if h.SourceTable == "dispatch_history" {
-			_ = model.UpdateDispatchHistoryStats(h.HistoryId, stats.UsedQuota, stats.BanReason, stats.BanTime, "dead")
-		} else {
-			_ = model.SetDispatchStats(h.ChannelId, h.Downstream, h.DownstreamGroup, stats.UsedQuota, stats.BanReason, stats.BanTime)
+		if dispatchStatsChanged(h.UsedQuota, h.BanReason, h.BanTime, stats) {
+			if h.SourceTable == "dispatch_history" {
+				_ = model.UpdateDispatchHistoryStats(h.HistoryId, stats.UsedQuota, stats.BanReason, stats.BanTime, "dead")
+			} else {
+				_ = model.SetDispatchStats(h.ChannelId, h.Downstream, h.DownstreamGroup, stats.UsedQuota, stats.BanReason, stats.BanTime)
+			}
 		}
 		eventOverride := ""
 		if remoteActive {
@@ -1839,12 +1995,15 @@ func (r *Runner) UsageSync(ctx context.Context, cfg model.DispatchConfig, force 
 				report.Reactivated += int(n)
 				if n > 0 {
 					eventOverride = model.DispatchChannelEventReactivated
+					recomputeCIDs[h.ChannelId] = true
 				}
 			}
 		}
-		recomputeCIDs[h.ChannelId] = true
-		report.DeadRefreshed++
 		usageChanged := computeUsageSyncDelta(h.UsedQuota, stats.UsedQuota) != 0
+		if usageChanged {
+			recomputeCIDs[h.ChannelId] = true
+		}
+		report.DeadRefreshed++
 		if remoteDisabled && stats.UsedQuota != nil && fetchedSec >= due && usageFinal {
 			finalized, firstSettled, sErr := model.SettleDispatchUsage(h.Downstream, h.RemoteChannelId, nowSec, usageChanged)
 			if sErr == nil {
@@ -1866,7 +2025,7 @@ func (r *Runner) UsageSync(ctx context.Context, cfg model.DispatchConfig, force 
 				}
 			}
 		}
-		if entry, ok := buildChannelSyncLog(syncedAt, h.ChannelId, h.Downstream, h.DownstreamGroup, h.RemoteChannelId, h.SourceTable, h.UsedQuota, h.BanReason, h.BanTime, stats, eventOverride); ok {
+		if entry, ok := buildChannelSyncLog(syncedAt, h.ChannelId, h.Downstream, h.DownstreamGroup, h.RemoteChannelId, h.SourceTable, h.UsedQuota, h.BanReason, h.BanTime, stats, eventOverride, ""); ok {
 			report.ChannelLogs = append(report.ChannelLogs, entry)
 		}
 	}
@@ -1921,29 +2080,26 @@ func (r *Runner) UsageSync(ctx context.Context, cfg model.DispatchConfig, force 
 		}
 	}
 
-	quotaUpdates := make(map[int]int64, len(recomputeCIDs))
-	overflowCount := 0
+	cids := make([]int, 0, len(recomputeCIDs))
 	for cid := range recomputeCIDs {
-		total, overflow, err := model.DispatchChannelTotalQuota(cid)
-		if err != nil {
-			continue
-		}
-		if overflow {
-			overflowCount++
-			continue
-		}
-		quotaUpdates[cid] = total
+		cids = append(cids, cid)
 	}
-	report.OverflowCount = overflowCount
-	if overflowCount > 0 {
-		common.SysError(common.LogText("dispatcher quota sum exceeded int64 range for %d channels", overflowCount))
-	}
-	if len(quotaUpdates) > 0 {
-		changed, err := model.UpdateChannelUsedQuotaBatch(quotaUpdates)
+	if len(cids) > 0 {
+		quotaUpdates, overflowCount, err := model.DispatchChannelTotalQuotasBatch(cids)
 		if err != nil {
 			return report, err
 		}
-		report.ChannelsUpdated = int(changed)
+		report.OverflowCount = overflowCount
+		if overflowCount > 0 {
+			common.SysError(common.LogText("dispatcher quota sum exceeded int64 range for %d channels", overflowCount))
+		}
+		if len(quotaUpdates) > 0 {
+			changed, err := model.UpdateChannelUsedQuotaBatch(quotaUpdates)
+			if err != nil {
+				return report, err
+			}
+			report.ChannelsUpdated = int(changed)
+		}
 	}
 	return report, nil
 }

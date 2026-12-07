@@ -26,10 +26,12 @@ const (
 	DispatchSnapshotSites         = "downstream_sites"
 	DispatchSnapshotChannelTotals = "channel_totals"
 
-	DeadUsageRecheckSeconds   int64 = 86400
-	DeadUsageRecheckBatchSize       = 500
-	DeadUsageFinalizeSeconds  int64 = 7 * 86400
-	DownstreamHealthMaxAgeMs  int64 = (DeadUsageRecheckSeconds + 3600) * 1000
+	DeadUsageRecheckSeconds              int64 = 86400
+	DeadUsageRecheckBatchSize                  = 500
+	DeadUsageFinalizeSeconds             int64 = 7 * 86400
+	DeadUsageFailBackoffSeconds          int64 = 6 * 3600
+	DeadUsageUnsettledFailBackoffSeconds int64 = 1800
+	DownstreamHealthMaxAgeMs             int64 = (DeadUsageRecheckSeconds + 3600) * 1000
 
 	DispatchSyncTypeUsage     = "usage_sync"
 	DispatchSyncTypeManUsage  = "man_usage_sync"
@@ -129,6 +131,7 @@ type DispatchUsageSettlement struct {
 	CompletedAt     *int64 `json:"completed_at" gorm:"type:bigint"`
 	StableSince     *int64 `json:"stable_since" gorm:"type:bigint"`
 	FinalizedAt     *int64 `json:"finalized_at" gorm:"type:bigint"`
+	LastAttemptAt   *int64 `json:"last_attempt_at" gorm:"type:bigint"`
 }
 
 // DispatchDownstreamHealth persists the latest verified numeric status (1/2/3 or nil on failure)
@@ -877,6 +880,56 @@ func DispatchChannelTotalQuota(channelID int) (int64, bool, error) {
 	return total, false, nil
 }
 
+// DispatchChannelTotalQuotasBatch computes total used_quota per master channel in batched queries,
+// returning the valid totals map and count of channels that overflowed int64.
+func DispatchChannelTotalQuotasBatch(channelIDs []int) (map[int]int64, int, error) {
+	totals := make(map[int]int64, len(channelIDs))
+	if DB == nil || len(channelIDs) == 0 {
+		return totals, 0, nil
+	}
+	overflowed := make(map[int]bool)
+	for _, cid := range channelIDs {
+		totals[cid] = 0
+	}
+	addQuota := func(cid int, q *int64) {
+		if q == nil || overflowed[cid] {
+			return
+		}
+		if *q < 0 || *q > math.MaxInt64-totals[cid] {
+			overflowed[cid] = true
+			delete(totals, cid)
+			return
+		}
+		totals[cid] += *q
+	}
+
+	const chunkSize = 500
+	for start := 0; start < len(channelIDs); start += chunkSize {
+		end := min(start+chunkSize, len(channelIDs))
+		chunk := channelIDs[start:end]
+
+		var mappings []DispatchMapping
+		if err := silentDB().Select("channel_id", "used_quota").
+			Where("channel_id IN ? AND downstream <> ? AND status IN ? AND used_quota IS NOT NULL",
+				chunk, "-", []string{"ok", "dead"}).Find(&mappings).Error; err != nil {
+			return nil, 0, err
+		}
+		for _, m := range mappings {
+			addQuota(m.ChannelId, m.UsedQuota)
+		}
+
+		var histories []DispatchHistory
+		if err := silentDB().Select("channel_id", "used_quota").
+			Where("channel_id IN ? AND used_quota IS NOT NULL", chunk).Find(&histories).Error; err != nil {
+			return nil, 0, err
+		}
+		for _, h := range histories {
+			addQuota(h.ChannelId, h.UsedQuota)
+		}
+	}
+	return totals, len(overflowed), nil
+}
+
 func LiveDispatchHistoryRows() ([]DispatchHistory, error) {
 	var rows []DispatchHistory
 	err := silentDB().Where("status = ?", "ok").Find(&rows).Error
@@ -1256,7 +1309,10 @@ func AllDispatchDisplayRows() ([]DispatchDisplayRow, []DispatchDisplayRow, error
 }
 
 func DeadDispatchUsageRows(force bool, downstreams map[string]bool) ([]DispatchDeadUsageRow, error) {
-	cutoff := time.Now().Unix() - DeadUsageRecheckSeconds
+	now := time.Now().Unix()
+	cutoff := now - DeadUsageRecheckSeconds
+	settledFailCutoff := now - DeadUsageFailBackoffSeconds
+	unsettledFailCutoff := now - DeadUsageUnsettledFailBackoffSeconds
 	var settlements []DispatchUsageSettlement
 	if err := silentDB().Find(&settlements).Error; err != nil {
 		return nil, err
@@ -1304,6 +1360,15 @@ func DeadDispatchUsageRows(force bool, downstreams map[string]bool) ([]DispatchD
 		if stableSince == nil {
 			stableSince = completedAt
 		}
+		if !force && hasSettlement && settlement.LastAttemptAt != nil {
+			// Skip dead legs still in failure backoff so a broken downstream cannot starve healthy ones.
+			if completedAt != nil && *settlement.LastAttemptAt > settledFailCutoff {
+				return
+			}
+			if completedAt == nil && *settlement.LastAttemptAt > unsettledFailCutoff {
+				return
+			}
+		}
 		row.SettlementCompletedAt = completedAt
 		row.SettlementStableSince = stableSince
 		if force || completedAt == nil || *completedAt <= cutoff || !healthSeen[key] {
@@ -1342,31 +1407,52 @@ func DeadDispatchUsageRows(force bool, downstreams map[string]bool) ([]DispatchD
 		return rows, nil
 	}
 
-	settled := make([]DispatchDeadUsageRow, 0)
+	// Partition settled recheck candidates by downstream and round-robin across sites
+	// so one stalled/backlogged downstream cannot monopolize DeadUsageRecheckBatchSize.
+	settledByDS := make(map[string][]DispatchDeadUsageRow)
 	for _, r := range rows {
 		if r.SettlementCompletedAt != nil {
-			settled = append(settled, r)
+			settledByDS[r.Downstream] = append(settledByDS[r.Downstream], r)
 		}
 	}
-	slices.SortFunc(settled, func(a, b DispatchDeadUsageRow) int {
-		if *a.SettlementCompletedAt != *b.SettlementCompletedAt {
-			if *a.SettlementCompletedAt < *b.SettlementCompletedAt {
-				return -1
+	dsNames := make([]string, 0, len(settledByDS))
+	for ds, list := range settledByDS {
+		dsNames = append(dsNames, ds)
+		slices.SortFunc(list, func(a, b DispatchDeadUsageRow) int {
+			if *a.SettlementCompletedAt != *b.SettlementCompletedAt {
+				if *a.SettlementCompletedAt < *b.SettlementCompletedAt {
+					return -1
+				}
+				return 1
 			}
-			return 1
-		}
-		if a.Downstream != b.Downstream {
-			if a.Downstream < b.Downstream {
-				return -1
-			}
-			return 1
-		}
-		return a.RemoteChannelId - b.RemoteChannelId
-	})
+			return a.RemoteChannelId - b.RemoteChannelId
+		})
+		settledByDS[ds] = list
+	}
+	slices.Sort(dsNames)
+
 	selected := make(map[remoteKey]bool)
-	for _, r := range settled {
-		selected[remoteKey{ds: r.Downstream, rid: r.RemoteChannelId}] = true
-		if len(selected) >= DeadUsageRecheckBatchSize {
+	cursors := make(map[string]int, len(dsNames))
+	for len(selected) < DeadUsageRecheckBatchSize {
+		progressed := false
+		for _, ds := range dsNames {
+			list := settledByDS[ds]
+			for cursors[ds] < len(list) {
+				cand := list[cursors[ds]]
+				cursors[ds]++
+				rk := remoteKey{ds: cand.Downstream, rid: cand.RemoteChannelId}
+				if selected[rk] {
+					continue
+				}
+				selected[rk] = true
+				progressed = true
+				break
+			}
+			if len(selected) >= DeadUsageRecheckBatchSize {
+				break
+			}
+		}
+		if !progressed {
 			break
 		}
 	}
@@ -1548,9 +1634,10 @@ func SettleDispatchUsage(downstream string, remoteID int, now int64, usageChange
 		}
 
 		updates := map[string]any{
-			"completed_at": now,
-			"stable_since": stableSince,
-			"finalized_at": nil,
+			"completed_at":    now,
+			"stable_since":    stableSince,
+			"finalized_at":    nil,
+			"last_attempt_at": now,
 		}
 		if wasSettled && !usageChanged && now-stableSince >= DeadUsageFinalizeSeconds {
 			updates["finalized_at"] = now
@@ -1561,6 +1648,52 @@ func SettleDispatchUsage(downstream string, remoteID int, now int64, usageChange
 			Updates(updates).Error
 	})
 	return finalized, firstSettled, err
+}
+
+// RecordDispatchSettlementAttempt updates only last_attempt_at on a failed recheck so
+// DeadDispatchUsageRows backs off without altering completed_at or stable_since.
+func RecordDispatchSettlementAttempt(downstream string, remoteID int, now int64) error {
+	return silentDB().Model(&DispatchUsageSettlement{}).
+		Where("downstream = ? AND remote_channel_id = ?", downstream, remoteID).
+		Update("last_attempt_at", now).Error
+}
+
+// FinalizeDispatchSettlement permanently closes a dead leg (e.g. remote channel deleted / 404).
+func FinalizeDispatchSettlement(downstream string, remoteID int, now int64) error {
+	return silentDB().Transaction(func(tx *gorm.DB) error {
+		var row DispatchUsageSettlement
+		err := tx.Where("downstream = ? AND remote_channel_id = ?", downstream, remoteID).First(&row).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return tx.Create(&DispatchUsageSettlement{
+				Downstream:      downstream,
+				RemoteChannelId: remoteID,
+				DueAt:           now,
+				CompletedAt:     &now,
+				StableSince:     &now,
+				FinalizedAt:     &now,
+				LastAttemptAt:   &now,
+			}).Error
+		}
+		if err != nil {
+			return err
+		}
+		completedAt := now
+		if row.CompletedAt != nil && *row.CompletedAt > 0 {
+			completedAt = *row.CompletedAt
+		}
+		stableSince := completedAt
+		if row.StableSince != nil && *row.StableSince > 0 {
+			stableSince = *row.StableSince
+		}
+		return tx.Model(&DispatchUsageSettlement{}).
+			Where("downstream = ? AND remote_channel_id = ?", downstream, remoteID).
+			Updates(map[string]any{
+				"completed_at":    completedAt,
+				"stable_since":    stableSince,
+				"finalized_at":    now,
+				"last_attempt_at": now,
+			}).Error
+	})
 }
 
 func CompleteDispatchSettlement(downstream string, remoteID int, now int64) error {

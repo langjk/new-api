@@ -43,6 +43,12 @@ type ChannelStats struct {
 	FetchedAtMs       int64
 }
 
+type ChannelStatsFetch struct {
+	Stats    *ChannelStats
+	NotFound bool
+	Error    string
+}
+
 type AzureProbeResult struct {
 	Status  *int
 	Region  string
@@ -212,6 +218,8 @@ func httpStatusHint(code int) string {
 		return "认证失败"
 	case 403:
 		return "权限不足"
+	case 404:
+		return "资源不存在"
 	case 407:
 		return "代理认证失败"
 	case 429:
@@ -506,17 +514,48 @@ func (c *DownstreamClient) TestConnection(ctx context.Context) (int, int, string
 	return latencyMs, 0, ""
 }
 
+func isNotFoundChannelMessage(msg string) bool {
+	lower := strings.ToLower(strings.TrimSpace(msg))
+	if lower == "" {
+		return false
+	}
+	return strings.Contains(lower, "record not found") ||
+		strings.Contains(lower, "channel not found") ||
+		strings.Contains(lower, "not found") ||
+		strings.Contains(lower, "渠道不存在") ||
+		strings.Contains(lower, "不存在")
+}
+
+func sanitizeRemoteMessage(raw string) string {
+	cleaned := strings.Join(strings.Fields(raw), " ")
+	return truncateString(cleaned, 160)
+}
+
 func (c *DownstreamClient) GetChannelStats(ctx context.Context, channelID int) *ChannelStats {
+	return c.FetchChannelStats(ctx, channelID).Stats
+}
+
+func (c *DownstreamClient) FetchChannelStats(ctx context.Context, channelID int) ChannelStatsFetch {
 	startedMs := time.Now().UnixMilli()
 	resp, data, err := c.usageGet(ctx, fmt.Sprintf("%s/api/channel/%d", c.baseURL, channelID), 20*time.Second)
 	if err != nil || resp.StatusCode >= 400 {
-		if c.supplierQuota {
-			var warn string
-			if err != nil {
-				warn = SafeFailure(err)
-			} else {
-				warn = fmt.Sprintf("HTTP %d（%s）", resp.StatusCode, httpStatusHint(resp.StatusCode))
+		var warn string
+		notFound := false
+		if err != nil {
+			warn = SafeFailure(err)
+		} else {
+			warn = fmt.Sprintf("HTTP %d（%s）", resp.StatusCode, httpStatusHint(resp.StatusCode))
+			if resp.StatusCode == http.StatusNotFound {
+				var errBody map[string]any
+				if common.Unmarshal(data, &errBody) == nil && errBody != nil {
+					if msg, _ := errBody["message"].(string); msg != "" {
+						warn = fmt.Sprintf("HTTP 404: %s", sanitizeRemoteMessage(msg))
+					}
+					notFound = true
+				}
 			}
+		}
+		if c.supplierQuota {
 			c.usageMu.Lock()
 			changed := warn != c.lastUsageWarning
 			c.lastUsageWarning = warn
@@ -525,22 +564,28 @@ func (c *DownstreamClient) GetChannelStats(ctx context.Context, channelID int) *
 				common.SysLog(common.LogText("supplier usage read failed: %s", warn))
 			}
 		}
-		return nil
+		return ChannelStatsFetch{NotFound: notFound, Error: warn}
 	}
 	var body map[string]any
 	if err := common.Unmarshal(data, &body); err != nil || body == nil {
-		return nil
+		return ChannelStatsFetch{Error: "下游返回非 JSON 响应"}
 	}
 	if ok, _ := body["success"].(bool); !ok {
-		return nil
+		msg, _ := body["message"].(string)
+		cleaned := sanitizeRemoteMessage(msg)
+		notFound := isNotFoundChannelMessage(cleaned)
+		if cleaned == "" {
+			cleaned = "下游返回 success=false"
+		}
+		return ChannelStatsFetch{NotFound: notFound, Error: cleaned}
 	}
 	chData, ok := body["data"].(map[string]any)
 	if !ok {
-		return nil
+		return ChannelStatsFetch{Error: "下游返回缺少 data 字段"}
 	}
 	gotID, okID := parseJSONInt(chData["id"])
 	if !okID || gotID != channelID {
-		return nil
+		return ChannelStatsFetch{Error: "下游返回渠道 ID 不匹配"}
 	}
 	if c.supplierQuota {
 		c.usageMu.Lock()
@@ -608,17 +653,19 @@ func (c *DownstreamClient) GetChannelStats(ctx context.Context, channelID int) *
 	}
 	name, _ := chData["name"].(string)
 	group, _ := chData["group"].(string)
-	return &ChannelStats{
-		UsedQuota:         usedQuota,
-		Status:            status,
-		BanReason:         reason,
-		BanTime:           banTime,
-		UsageFinal:        usageFinal,
-		UsageSnapshotMs:   usageSnapshotMs,
-		ActivationPending: pending,
-		Name:              name,
-		Group:             group,
-		FetchedAtMs:       startedMs,
+	return ChannelStatsFetch{
+		Stats: &ChannelStats{
+			UsedQuota:         usedQuota,
+			Status:            status,
+			BanReason:         reason,
+			BanTime:           banTime,
+			UsageFinal:        usageFinal,
+			UsageSnapshotMs:   usageSnapshotMs,
+			ActivationPending: pending,
+			Name:              name,
+			Group:             group,
+			FetchedAtMs:       startedMs,
+		},
 	}
 }
 
@@ -899,14 +946,21 @@ func (c *DownstreamClient) GetHourlyData(ctx context.Context, start int64, end i
 		return nil, err
 	}
 	if resp.StatusCode >= 400 {
-		return nil, newDispatchError("statistics unavailable")
+		return nil, newDispatchError(fmt.Sprintf("HTTP %d（%s）", resp.StatusCode, httpStatusHint(resp.StatusCode)))
 	}
 	var body struct {
 		Success bool                  `json:"success"`
+		Message string                `json:"message"`
 		Data    []DownstreamHourlyRow `json:"data"`
 	}
-	if err := common.Unmarshal(data, &body); err != nil || !body.Success {
-		return nil, newDispatchError("statistics unavailable")
+	if err := common.Unmarshal(data, &body); err != nil {
+		return nil, newDispatchError("统计接口返回非 JSON 响应")
+	}
+	if !body.Success {
+		if msg := sanitizeRemoteMessage(body.Message); msg != "" {
+			return nil, newDispatchError(msg)
+		}
+		return nil, newDispatchError("统计接口返回 success=false")
 	}
 	return body.Data, nil
 }
@@ -921,11 +975,17 @@ func (c *DownstreamClient) GetLogStatQuota(ctx context.Context, start int64, end
 		return 0, err
 	}
 	if resp.StatusCode >= 400 {
-		return 0, newDispatchError("statistics unavailable")
+		return 0, newDispatchError(fmt.Sprintf("HTTP %d（%s）", resp.StatusCode, httpStatusHint(resp.StatusCode)))
 	}
 	var body map[string]any
-	if err := common.Unmarshal(data, &body); err != nil || body == nil || body["success"] != true {
-		return 0, newDispatchError("statistics unavailable")
+	if err := common.Unmarshal(data, &body); err != nil || body == nil {
+		return 0, newDispatchError("日志统计接口返回非 JSON 响应")
+	}
+	if body["success"] != true {
+		if msg, _ := body["message"].(string); sanitizeRemoteMessage(msg) != "" {
+			return 0, newDispatchError(sanitizeRemoteMessage(msg))
+		}
+		return 0, newDispatchError("日志统计接口返回 success=false")
 	}
 	dataObj, ok := body["data"].(map[string]any)
 	if !ok {

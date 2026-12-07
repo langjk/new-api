@@ -471,7 +471,7 @@ func syncSingleSite(ctx context.Context, ds model.DispatchDownstreamConfig, prev
 
 	client, err := NewDownstreamClient(ds)
 	if err != nil {
-		result.Error = "Downstream statistics sync failed"
+		result.Error = SafeFailure(err)
 		return result
 	}
 	defer client.Close()
@@ -489,7 +489,7 @@ func syncSingleSite(ctx context.Context, ds model.DispatchDownstreamConfig, prev
 				}
 				quotaVal, qErr := client.GetLogStatQuota(ctx, hour, min(hour+3600, end))
 				if qErr != nil {
-					result.Error = "Downstream statistics sync failed"
+					result.Error = SafeFailure(qErr)
 					goto finalize
 				}
 				rows = append(rows, DownstreamHourlyRow{
@@ -504,7 +504,7 @@ func syncSingleSite(ctx context.Context, ds model.DispatchDownstreamConfig, prev
 		} else {
 			rawRows, dErr := client.GetHourlyData(ctx, start, end)
 			if dErr != nil {
-				result.Error = "Downstream statistics sync failed"
+				result.Error = SafeFailure(dErr)
 				goto finalize
 			}
 			rows = AggregateHourlyRows(rawRows, start, end)

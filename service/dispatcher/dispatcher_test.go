@@ -798,3 +798,139 @@ func TestDeadChannelSevenDaySettlementLifecycle(t *testing.T) {
 	require.NoError(t, err)
 	assert.Contains(t, candidates, 21)
 }
+
+func TestDeadSyncBackoffFairQuotaNotFoundFinalizeAndMutex(t *testing.T) {
+	setupDispatcherTestDB(t)
+
+	now := time.Now().Unix()
+	cfg := model.DefaultDispatchConfig()
+	cfg.Enabled = true
+	cfg.Downstreams = []model.DispatchDownstreamConfig{
+		{Name: "ds-broken", BaseURL: "http://broken.local", AuthMode: "token", Token: "t1", UserID: "1", Enabled: true, StatisticsMode: "data"},
+		{Name: "ds-healthy", BaseURL: "http://healthy.local", AuthMode: "token", Token: "t2", UserID: "1", Enabled: true, StatisticsMode: "data"},
+	}
+	cfg.RoutePrefixes = map[string]string{"ds-broken": "ds-broken", "ds-healthy": "ds-healthy"}
+	savedCfg, err := model.SaveDispatchConfig(cfg, false)
+	require.NoError(t, err)
+
+	// Seed 2 dead channels on ds-broken (earlier completed_at) and 2 on ds-healthy (later completed_at):
+	// broken 301 -> HTTP 502 (temporary error -> backoff 6h, keeps real HTTP 502 error message)
+	// broken 302 -> success=false "record not found" -> finalized immediately
+	// healthy 401 -> 8 days stable, no usage change -> finalized
+	// healthy 402 -> 8 days stable, no usage change -> finalized
+	banAt := now - 10*86400
+	seed := func(cid int, ds string, rid int, completedAt int64) {
+		require.NoError(t, model.DB.Create(&model.Channel{Id: cid, Name: fmt.Sprintf("ch-%d", cid), Type: 1, Group: ds + "-g", Status: 1, Key: "k"}).Error)
+		r := rid
+		q := int64(50000)
+		bt := banAt
+		require.NoError(t, model.DB.Create(&model.DispatchMapping{
+			ChannelId: cid, Downstream: ds, DownstreamGroup: "g",
+			Status: "dead", RemoteChannelId: &r, UsedQuota: &q, BanTime: &bt,
+			CreatedAt: banAt, UpdatedAt: banAt,
+		}).Error)
+		cAt := completedAt
+		sAt := now - 8*86400
+		require.NoError(t, model.DB.Create(&model.DispatchUsageSettlement{
+			Downstream: ds, RemoteChannelId: rid,
+			DueAt: banAt + 1800, CompletedAt: &cAt, StableSince: &sAt,
+		}).Error)
+	}
+	seed(31, "ds-broken", 301, now-5*86400)
+	seed(32, "ds-broken", 302, now-5*86400+1)
+	seed(41, "ds-healthy", 401, now-2*86400)
+	seed(42, "ds-healthy", 402, now-2*86400+1)
+
+	makeClient := func(base string, h http.HandlerFunc) *DownstreamClient {
+		return &DownstreamClient{
+			baseURL: base, authMode: "token", token: "tok", userID: "1",
+			httpClient: &http.Client{
+				Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+					rec := httptest.NewRecorder()
+					h.ServeHTTP(rec, req)
+					resp := rec.Result()
+					if resp.Body == nil {
+						resp.Body = io.NopCloser(bytes.NewReader(nil))
+					}
+					return resp, nil
+				}),
+			},
+		}
+	}
+
+	brokenClient := makeClient("http://broken.local", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/channel/302" {
+			raw, _ := common.Marshal(map[string]any{"success": false, "message": "record not found"})
+			_, _ = w.Write(raw)
+			return
+		}
+		w.WriteHeader(http.StatusBadGateway)
+	})
+	healthyClient := makeClient("http://healthy.local", func(w http.ResponseWriter, r *http.Request) {
+		var id int
+		_, _ = fmt.Sscanf(r.URL.Path, "/api/channel/%d", &id)
+		raw, _ := common.Marshal(map[string]any{"success": true, "data": map[string]any{"id": id, "status": 3, "used_quota": 50000}})
+		_, _ = w.Write(raw)
+	})
+
+	runner := NewRunner()
+	defer runner.closeClients()
+	runner.cfg = savedCfg
+	runner.clients["ds-broken"] = brokenClient
+	runner.usageClient["ds-broken"] = brokenClient
+	runner.clients["ds-healthy"] = healthyClient
+	runner.usageClient["ds-healthy"] = healthyClient
+
+	// Mutual exclusion: Trigger must reject while usageRunning is true.
+	runner.mu.Lock()
+	runner.usageRunning = true
+	runner.mu.Unlock()
+	err = runner.Trigger(context.Background(), "usage_sync")
+	require.Error(t, err)
+	assert.Contains(t, SafeFailure(err), "正在进行中")
+	runner.mu.Lock()
+	runner.usageRunning = false
+	runner.mu.Unlock()
+
+	require.NoError(t, runner.Trigger(context.Background(), "usage_sync"))
+
+	// 301 failed with HTTP 502 -> recorded last_attempt_at (backoff) and preserved real error reason.
+	var s301 model.DispatchUsageSettlement
+	require.NoError(t, model.DB.Where("downstream = ? AND remote_channel_id = ?", "ds-broken", 301).First(&s301).Error)
+	assert.Nil(t, s301.FinalizedAt)
+	require.NotNil(t, s301.LastAttemptAt)
+
+	failLogs, failTotal, _, err := model.GetDispatchChannelSyncLogs(model.DispatchChannelSyncLogFilter{
+		Downstream:      "ds-broken",
+		RemoteChannelId: 301,
+		Event:           model.DispatchChannelEventFetchFailed,
+	}, 0, 10)
+	require.NoError(t, err)
+	assert.Equal(t, int64(1), failTotal)
+	require.Len(t, failLogs, 1)
+	assert.Contains(t, failLogs[0].ErrorMessage, "HTTP 502")
+
+	// 302 returned "record not found" -> permanently finalized.
+	var s302 model.DispatchUsageSettlement
+	require.NoError(t, model.DB.Where("downstream = ? AND remote_channel_id = ?", "ds-broken", 302).First(&s302).Error)
+	require.NotNil(t, s302.FinalizedAt)
+
+	// 401 & 402 on ds-healthy -> finalized after 7 days.
+	for _, rid := range []int{401, 402} {
+		var s model.DispatchUsageSettlement
+		require.NoError(t, model.DB.Where("downstream = ? AND remote_channel_id = ?", "ds-healthy", rid).First(&s).Error)
+		require.NotNil(t, s.FinalizedAt)
+	}
+
+	// Next poll must return 0 dead rows: 302/401/402 are finalized, 301 is in 6h failure backoff.
+	nextDead, err := model.DeadDispatchUsageRows(false, map[string]bool{"ds-broken": true, "ds-healthy": true})
+	require.NoError(t, err)
+	assert.Empty(t, nextDead)
+
+	// Verify batched quota sum matches expected values.
+	totals, overflow, err := model.DispatchChannelTotalQuotasBatch([]int{31, 41})
+	require.NoError(t, err)
+	assert.Equal(t, 0, overflow)
+	assert.Equal(t, int64(50000), totals[31])
+	assert.Equal(t, int64(50000), totals[41])
+}
