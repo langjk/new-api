@@ -28,6 +28,7 @@ const (
 
 	DeadUsageRecheckSeconds   int64 = 86400
 	DeadUsageRecheckBatchSize       = 500
+	DeadUsageFinalizeSeconds  int64 = 7 * 86400
 	DownstreamHealthMaxAgeMs  int64 = (DeadUsageRecheckSeconds + 3600) * 1000
 
 	DispatchSyncTypeUsage     = "usage_sync"
@@ -51,6 +52,7 @@ const (
 	DispatchChannelEventMarkedDead   = "marked_dead"
 	DispatchChannelEventReactivated  = "reactivated"
 	DispatchChannelEventSettled      = "settled"
+	DispatchChannelEventFinalized    = "finalized"
 	DispatchChannelEventBanUpdated   = "ban_updated"
 	DispatchChannelEventFetchFailed  = "fetch_failed"
 )
@@ -118,12 +120,15 @@ type DispatchChannelGroup struct {
 	UpdatedAt       int64   `json:"updated_at" gorm:"type:bigint;not null"`
 }
 
-// DispatchUsageSettlement tracks delayed final usage reconciliation for disabled downstream channels.
+// DispatchUsageSettlement tracks delayed final usage reconciliation and 7-day stabilization
+// before permanently finalizing disabled downstream channels.
 type DispatchUsageSettlement struct {
 	Downstream      string `json:"downstream" gorm:"type:varchar(64);primaryKey"`
 	RemoteChannelId int    `json:"remote_channel_id" gorm:"primaryKey"`
 	DueAt           int64  `json:"due_at" gorm:"type:bigint;not null"`
 	CompletedAt     *int64 `json:"completed_at" gorm:"type:bigint"`
+	StableSince     *int64 `json:"stable_since" gorm:"type:bigint"`
+	FinalizedAt     *int64 `json:"finalized_at" gorm:"type:bigint"`
 }
 
 // DispatchDownstreamHealth persists the latest verified numeric status (1/2/3 or nil on failure)
@@ -258,6 +263,7 @@ type DispatchDeadUsageRow struct {
 	BanReason             *string
 	BanTime               *int64
 	SettlementCompletedAt *int64
+	SettlementStableSince *int64
 }
 
 // DispatchHealthObservation captures one polled downstream channel observation.
@@ -1263,9 +1269,9 @@ func DeadDispatchUsageRows(force bool, downstreams map[string]bool) ([]DispatchD
 		ds  string
 		rid int
 	}
-	settledMap := make(map[remoteKey]*int64, len(settlements))
+	settlementMap := make(map[remoteKey]DispatchUsageSettlement, len(settlements))
 	for _, s := range settlements {
-		settledMap[remoteKey{ds: s.Downstream, rid: s.RemoteChannelId}] = s.CompletedAt
+		settlementMap[remoteKey{ds: s.Downstream, rid: s.RemoteChannelId}] = s
 	}
 	healthSeen := make(map[remoteKey]bool, len(healthRows))
 	for _, h := range healthRows {
@@ -1289,8 +1295,17 @@ func DeadDispatchUsageRows(force bool, downstreams map[string]bool) ([]DispatchD
 			return
 		}
 		key := remoteKey{ds: row.Downstream, rid: row.RemoteChannelId}
-		completedAt := settledMap[key]
+		settlement, hasSettlement := settlementMap[key]
+		if !force && hasSettlement && settlement.FinalizedAt != nil {
+			return
+		}
+		completedAt := settlement.CompletedAt
+		stableSince := settlement.StableSince
+		if stableSince == nil {
+			stableSince = completedAt
+		}
 		row.SettlementCompletedAt = completedAt
+		row.SettlementStableSince = stableSince
 		if force || completedAt == nil || *completedAt <= cutoff || !healthSeen[key] {
 			rows = append(rows, row)
 		}
@@ -1424,6 +1439,11 @@ func DispatchAutoDisableCandidates(observed map[[2]string]bool, enabled map[stri
 	if err := silentDB().Find(&healthRows).Error; err != nil {
 		return nil, err
 	}
+	var settlements []DispatchUsageSettlement
+	if err := silentDB().Select("downstream", "remote_channel_id", "finalized_at").
+		Where("finalized_at IS NOT NULL").Find(&settlements).Error; err != nil {
+		return nil, err
+	}
 	type remoteKey struct {
 		ds  string
 		rid int
@@ -1431,6 +1451,12 @@ func DispatchAutoDisableCandidates(observed map[[2]string]bool, enabled map[stri
 	healthMap := make(map[remoteKey]DispatchDownstreamHealth, len(healthRows))
 	for _, h := range healthRows {
 		healthMap[remoteKey{ds: h.Downstream, rid: h.RemoteChannelId}] = h
+	}
+	finalizedMap := make(map[remoteKey]bool, len(settlements))
+	for _, s := range settlements {
+		if s.FinalizedAt != nil {
+			finalizedMap[remoteKey{ds: s.Downstream, rid: s.RemoteChannelId}] = true
+		}
 	}
 
 	candidates := make(map[int]bool)
@@ -1443,9 +1469,14 @@ func DispatchAutoDisableCandidates(observed map[[2]string]bool, enabled map[stri
 			blocked[cid] = true
 			return
 		}
-		h, ok := healthMap[remoteKey{ds: ds, rid: *rid}]
-		if !ok || h.Status == nil || *h.Status != 3 ||
-			h.CheckedAtMs < nowMs-DownstreamHealthMaxAgeMs || h.CheckedAtMs > nowMs {
+		rk := remoteKey{ds: ds, rid: *rid}
+		h, ok := healthMap[rk]
+		if !ok || h.Status == nil || *h.Status != 3 {
+			blocked[cid] = true
+			return
+		}
+		// Finalized dead legs are no longer polled; preserve their verified status=3 observation.
+		if !finalizedMap[rk] && (h.CheckedAtMs < nowMs-DownstreamHealthMaxAgeMs || h.CheckedAtMs > nowMs) {
 			blocked[cid] = true
 		}
 	}
@@ -1488,10 +1519,53 @@ func DispatchSettlementDue(downstream string, remoteID int, banTime *int64, now 
 	return stored.DueAt, nil
 }
 
+// SettleDispatchUsage updates a dead leg's 7-day post-settlement stabilization lifecycle:
+// - First settlement or usage change: sets/resets stable_since=now (7-day window starts/restarts).
+// - No usage change after 7 days since stable_since: marks finalized_at=now (lifecycle permanently closed).
+// - No usage change within 7 days: advances completed_at=now while preserving stable_since.
+// Returns (finalized, firstSettled, err).
+func SettleDispatchUsage(downstream string, remoteID int, now int64, usageChanged bool) (bool, bool, error) {
+	var finalized bool
+	var firstSettled bool
+	err := silentDB().Transaction(func(tx *gorm.DB) error {
+		var row DispatchUsageSettlement
+		if err := tx.Where("downstream = ? AND remote_channel_id = ?", downstream, remoteID).First(&row).Error; err != nil {
+			return err
+		}
+		wasSettled := row.CompletedAt != nil
+		firstSettled = !wasSettled
+
+		var stableSince int64
+		switch {
+		case !wasSettled || usageChanged:
+			stableSince = now
+		case row.StableSince != nil && *row.StableSince > 0:
+			stableSince = *row.StableSince
+		case row.CompletedAt != nil && *row.CompletedAt > 0:
+			stableSince = *row.CompletedAt
+		default:
+			stableSince = now
+		}
+
+		updates := map[string]any{
+			"completed_at": now,
+			"stable_since": stableSince,
+			"finalized_at": nil,
+		}
+		if wasSettled && !usageChanged && now-stableSince >= DeadUsageFinalizeSeconds {
+			updates["finalized_at"] = now
+			finalized = true
+		}
+		return tx.Model(&DispatchUsageSettlement{}).
+			Where("downstream = ? AND remote_channel_id = ?", downstream, remoteID).
+			Updates(updates).Error
+	})
+	return finalized, firstSettled, err
+}
+
 func CompleteDispatchSettlement(downstream string, remoteID int, now int64) error {
-	return silentDB().Model(&DispatchUsageSettlement{}).
-		Where("downstream = ? AND remote_channel_id = ?", downstream, remoteID).
-		Update("completed_at", now).Error
+	_, _, err := SettleDispatchUsage(downstream, remoteID, now, false)
+	return err
 }
 
 func ReopenDispatchSettlement(downstream string, remoteID int, dueAt int64) error {
@@ -1507,7 +1581,12 @@ func ReopenDispatchSettlement(downstream string, remoteID int, dueAt int64) erro
 		nextDue := max(row.DueAt, dueAt)
 		return tx.Model(&DispatchUsageSettlement{}).
 			Where("downstream = ? AND remote_channel_id = ?", downstream, remoteID).
-			Updates(map[string]any{"due_at": nextDue, "completed_at": nil}).Error
+			Updates(map[string]any{
+				"due_at":       nextDue,
+				"completed_at": nil,
+				"stable_since": nil,
+				"finalized_at": nil,
+			}).Error
 	})
 }
 

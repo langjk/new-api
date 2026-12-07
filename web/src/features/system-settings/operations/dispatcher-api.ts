@@ -155,6 +155,7 @@ export type DispatcherChannelSyncEvent =
   | 'marked_dead'
   | 'reactivated'
   | 'settled'
+  | 'finalized'
   | 'ban_updated'
   | 'fetch_failed'
 

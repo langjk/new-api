@@ -626,3 +626,175 @@ func TestDispatchSyncLogPersistenceAndPruning(t *testing.T) {
 	assert.Equal(t, int64(1), remTotal)
 	require.Len(t, remaining, 1)
 }
+
+func TestDeadChannelSevenDaySettlementLifecycle(t *testing.T) {
+	setupDispatcherTestDB(t)
+
+	now := time.Now().Unix()
+	cfg := model.DefaultDispatchConfig()
+	cfg.Enabled = true
+	cfg.UsageDeadHandling = true
+	cfg.Downstreams = []model.DispatchDownstreamConfig{
+		{
+			Name:           "ds-life",
+			BaseURL:        "http://mock-life.local",
+			AuthMode:       "token",
+			Token:          "tok",
+			UserID:         "1",
+			SendUserHeader: true,
+			Enabled:        true,
+			StatisticsMode: "data",
+		},
+	}
+	cfg.RoutePrefixes = map[string]string{"ds-life": "ds-life"}
+	savedCfg, err := model.SaveDispatchConfig(cfg, false)
+	require.NoError(t, err)
+
+	// Four dead legs:
+	// 201: settled 8 days ago, no usage change -> finalized & stopped polling
+	// 202: settled 8 days ago, usage increased -> 7-day timer reset, NOT finalized
+	// 203: settled 3 days ago, no usage change -> stable_since preserved, NOT finalized yet
+	// 204: settled 5 days ago, re-enabled downstream (status=1) -> restored to ok & settlement deleted
+	for _, cid := range []int{21, 22, 23, 24} {
+		require.NoError(t, model.DB.Create(&model.Channel{
+			Id: cid, Name: fmt.Sprintf("ch-%d", cid), Type: 1, Group: "ds-life-g1", Status: 1, Key: "k",
+		}).Error)
+	}
+	initQ := int64(100000)
+	banAt := now - 10*86400
+	seedDead := func(cid, rid int, stableAgoDays, completedAgoDays int64) {
+		r := rid
+		q := initQ
+		bt := banAt
+		require.NoError(t, model.DB.Create(&model.DispatchMapping{
+			ChannelId: cid, Downstream: "ds-life", DownstreamGroup: "g1",
+			Status: "dead", RemoteChannelId: &r, UsedQuota: &q, BanTime: &bt,
+			CreatedAt: banAt, UpdatedAt: banAt,
+		}).Error)
+		cAt := now - completedAgoDays*86400
+		sAt := now - stableAgoDays*86400
+		require.NoError(t, model.DB.Create(&model.DispatchUsageSettlement{
+			Downstream: "ds-life", RemoteChannelId: rid,
+			DueAt:       banAt + 1800,
+			CompletedAt: &cAt,
+			StableSince: &sAt,
+		}).Error)
+		st := 3
+		require.NoError(t, model.DB.Create(&model.DispatchDownstreamHealth{
+			Downstream: "ds-life", RemoteChannelId: rid,
+			Status:      &st,
+			CheckedAtMs: (now - 2*86400) * 1000,
+		}).Error)
+	}
+	seedDead(21, 201, 8, 2)
+	seedDead(22, 202, 8, 2)
+	seedDead(23, 203, 3, 2)
+	seedDead(24, 204, 5, 2)
+
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var payload map[string]any
+		switch r.URL.Path {
+		case "/api/channel/201":
+			payload = map[string]any{"success": true, "data": map[string]any{"id": 201, "status": 3, "used_quota": 100000}}
+		case "/api/channel/202":
+			payload = map[string]any{"success": true, "data": map[string]any{"id": 202, "status": 3, "used_quota": 150000}}
+		case "/api/channel/203":
+			payload = map[string]any{"success": true, "data": map[string]any{"id": 203, "status": 3, "used_quota": 100000}}
+		case "/api/channel/204":
+			payload = map[string]any{"success": true, "data": map[string]any{"id": 204, "status": 1, "used_quota": 100000}}
+		default:
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		raw, _ := common.Marshal(payload)
+		_, _ = w.Write(raw)
+	})
+
+	runner := NewRunner()
+	defer runner.closeClients()
+	mockClient := &DownstreamClient{
+		baseURL:        "http://mock-life.local",
+		authMode:       "token",
+		token:          "tok",
+		userID:         "1",
+		sendUserHeader: true,
+		httpClient: &http.Client{
+			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				rec := httptest.NewRecorder()
+				handler.ServeHTTP(rec, req)
+				resp := rec.Result()
+				if resp.Body == nil {
+					resp.Body = io.NopCloser(bytes.NewReader(nil))
+				}
+				return resp, nil
+			}),
+		},
+	}
+	runner.cfg = savedCfg
+	runner.clients["ds-life"] = mockClient
+	runner.usageClient["ds-life"] = mockClient
+
+	require.NoError(t, runner.Trigger(context.Background(), "usage_sync"))
+
+	// 201: finalized after 7 days with no usage change, and excluded from future dead polling.
+	var s201 model.DispatchUsageSettlement
+	require.NoError(t, model.DB.Where("downstream = ? AND remote_channel_id = ?", "ds-life", 201).First(&s201).Error)
+	require.NotNil(t, s201.FinalizedAt)
+	require.NotNil(t, s201.CompletedAt)
+
+	// 202: usage increased from 100000 to 150000 -> 7-day window reset, not finalized.
+	var s202 model.DispatchUsageSettlement
+	require.NoError(t, model.DB.Where("downstream = ? AND remote_channel_id = ?", "ds-life", 202).First(&s202).Error)
+	assert.Nil(t, s202.FinalizedAt)
+	require.NotNil(t, s202.StableSince)
+	assert.GreaterOrEqual(t, *s202.StableSince, now)
+
+	// 203: only 3 days stable -> not finalized, original stable_since preserved.
+	var s203 model.DispatchUsageSettlement
+	require.NoError(t, model.DB.Where("downstream = ? AND remote_channel_id = ?", "ds-life", 203).First(&s203).Error)
+	assert.Nil(t, s203.FinalizedAt)
+	require.NotNil(t, s203.StableSince)
+	assert.Equal(t, now-3*86400, *s203.StableSince)
+
+	// 204: re-enabled downstream -> restored to ok and settlement record deleted.
+	m204, err := model.GetDispatchMapping(24, "ds-life", "g1")
+	require.NoError(t, err)
+	require.NotNil(t, m204)
+	assert.Equal(t, "ok", m204.Status)
+	var s204Count int64
+	require.NoError(t, model.DB.Model(&model.DispatchUsageSettlement{}).
+		Where("downstream = ? AND remote_channel_id = ?", "ds-life", 204).Count(&s204Count).Error)
+	assert.Equal(t, int64(0), s204Count)
+
+	// Finalized leg 201 must not be queued for future dead usage polling (even after 2 days).
+	oldCompleted := now - 2*86400
+	require.NoError(t, model.DB.Model(&model.DispatchUsageSettlement{}).
+		Where("downstream = ? AND remote_channel_id = ?", "ds-life", 201).
+		Update("completed_at", oldCompleted).Error)
+	futureDead, err := model.DeadDispatchUsageRows(false, map[string]bool{"ds-life": true})
+	require.NoError(t, err)
+	for _, row := range futureDead {
+		assert.NotEqual(t, 201, row.RemoteChannelId, "finalized leg must not be polled again")
+	}
+
+	// Verify channel sync logs recorded finalized event for leg 201.
+	finLogs, finTotal, _, err := model.GetDispatchChannelSyncLogs(model.DispatchChannelSyncLogFilter{
+		Event: model.DispatchChannelEventFinalized,
+	}, 0, 10)
+	require.NoError(t, err)
+	assert.Equal(t, int64(1), finTotal)
+	require.Len(t, finLogs, 1)
+	assert.Equal(t, 201, finLogs[0].RemoteChannelId)
+
+	// Verify DispatchAutoDisableCandidates still accepts finalized leg with old CheckedAtMs as status=3.
+	require.NoError(t, model.DB.Model(&model.DispatchDownstreamHealth{}).
+		Where("downstream = ? AND remote_channel_id = ?", "ds-life", 201).
+		Update("checked_at_ms", (now-10*86400)*1000).Error)
+	candidates, err := model.DispatchAutoDisableCandidates(
+		map[[2]string]bool{{"ds-life", "201"}: true},
+		map[string]bool{"ds-life": true},
+		now*1000,
+	)
+	require.NoError(t, err)
+	assert.Contains(t, candidates, 21)
+}

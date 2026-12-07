@@ -62,6 +62,7 @@ type UsageSyncReport struct {
 	DeadRefreshed      int                                `json:"dead_refreshed"`
 	DeadFailed         int                                `json:"dead_failed"`
 	Settled            int                                `json:"settled"`
+	Finalized          int                                `json:"finalized"`
 	DisabledDownstream int                                `json:"disabled_downstream"`
 	Reactivated        int                                `json:"reactivated"`
 	Downstreams        map[string]DownstreamUsageSyncStat `json:"downstreams,omitempty"`
@@ -1843,11 +1844,26 @@ func (r *Runner) UsageSync(ctx context.Context, cfg model.DispatchConfig, force 
 		}
 		recomputeCIDs[h.ChannelId] = true
 		report.DeadRefreshed++
+		usageChanged := computeUsageSyncDelta(h.UsedQuota, stats.UsedQuota) != 0
 		if remoteDisabled && stats.UsedQuota != nil && fetchedSec >= due && usageFinal {
-			_ = model.CompleteDispatchSettlement(h.Downstream, h.RemoteChannelId, nowSec)
-			report.Settled++
-			if eventOverride == "" {
-				eventOverride = model.DispatchChannelEventSettled
+			finalized, firstSettled, sErr := model.SettleDispatchUsage(h.Downstream, h.RemoteChannelId, nowSec, usageChanged)
+			if sErr == nil {
+				report.Settled++
+				switch {
+				case finalized:
+					report.Finalized++
+					if eventOverride == "" {
+						eventOverride = model.DispatchChannelEventFinalized
+					}
+				case usageChanged:
+					if eventOverride == "" {
+						eventOverride = model.DispatchChannelEventQuotaChanged
+					}
+				case firstSettled:
+					if eventOverride == "" {
+						eventOverride = model.DispatchChannelEventSettled
+					}
+				}
 			}
 		}
 		if entry, ok := buildChannelSyncLog(syncedAt, h.ChannelId, h.Downstream, h.DownstreamGroup, h.RemoteChannelId, h.SourceTable, h.UsedQuota, h.BanReason, h.BanTime, stats, eventOverride); ok {
@@ -2194,12 +2210,13 @@ func (r *Runner) recordUsageSyncLog(syncType string, triggerSource string, start
 		details = string(encoded)
 	}
 	summary := fmt.Sprintf(
-		"targets=%d ok=%d failed=%d updated=%d settled=%d reactivated=%d auto_disabled=%d",
+		"targets=%d ok=%d failed=%d updated=%d settled=%d finalized=%d reactivated=%d auto_disabled=%d",
 		report.TargetCount,
 		report.SuccessCount,
 		report.FailedCount,
 		report.ChannelsUpdated,
 		report.Settled,
+		report.Finalized,
 		report.Reactivated,
 		report.AutoDisabled,
 	)

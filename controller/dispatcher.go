@@ -185,6 +185,7 @@ func GetDispatcherChannelSyncLogs(c *gin.Context) {
 		model.DispatchChannelEventMarkedDead,
 		model.DispatchChannelEventReactivated,
 		model.DispatchChannelEventSettled,
+		model.DispatchChannelEventFinalized,
 		model.DispatchChannelEventBanUpdated,
 		model.DispatchChannelEventFetchFailed:
 	default:

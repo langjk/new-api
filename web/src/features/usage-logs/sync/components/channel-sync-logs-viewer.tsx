@@ -88,6 +88,8 @@ function getEventBadge(
       return { label: t('Reactivated'), variant: 'success' }
     case 'settled':
       return { label: t('Settled'), variant: 'purple' }
+    case 'finalized':
+      return { label: t('Lifecycle ended'), variant: 'neutral' }
     case 'ban_updated':
       return { label: t('Ban info updated'), variant: 'warning' }
     case 'fetch_failed':
@@ -482,6 +484,9 @@ export function ChannelSyncLogsViewer() {
                 </NativeSelectOption>
                 <NativeSelectOption value='settled'>
                   {t('Settled')}
+                </NativeSelectOption>
+                <NativeSelectOption value='finalized'>
+                  {t('Lifecycle ended')}
                 </NativeSelectOption>
                 <NativeSelectOption value='ban_updated'>
                   {t('Ban info updated')}
