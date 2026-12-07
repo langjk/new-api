@@ -206,6 +206,7 @@ export interface GetChannelsResponse {
     page_size: number
     type_counts?: Record<string, number>
     azure_regions?: string[]
+    creator_usernames?: string[]
   }
 }
 
@@ -217,6 +218,7 @@ export interface SearchChannelsResponse {
     total: number
     type_counts?: Record<string, number>
     azure_regions?: string[]
+    creator_usernames?: string[]
   }
 }
 
@@ -331,6 +333,7 @@ export interface GetChannelsParams {
   status?: string // 'enabled', 'disabled', or empty for all
   type?: number
   group?: string
+  creator_username?: string
   target_id?: string
   azure_region?: string
   azure_tier?: string
@@ -344,6 +347,7 @@ export interface SearchChannelsParams {
   keyword?: string
   group?: string
   model?: string
+  creator_username?: string
   target_id?: string
   azure_region?: string
   azure_tier?: string

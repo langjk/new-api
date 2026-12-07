@@ -243,8 +243,44 @@ func GetChannelCreatePolicy(c *gin.Context) {
 	})
 }
 
+func parseChannelCreatorSelections(values []string) []string {
+	var selections []string
+	for _, value := range values {
+		for item := range strings.SplitSeq(value, ",") {
+			item = strings.TrimSpace(item)
+			if item != "" && !slices.Contains(selections, item) {
+				selections = append(selections, item)
+			}
+		}
+	}
+	return selections
+}
+
+func channelCreatorUsernames(channels []*model.Channel) []string {
+	usernames := make([]string, 0)
+	for _, channel := range channels {
+		if channel != nil && channel.CreatorUsername != "" {
+			usernames = append(usernames, channel.CreatorUsername)
+		}
+	}
+	slices.Sort(usernames)
+	return slices.Compact(usernames)
+}
+
+func visibleChannelCreatorUsernames(callerRole int, callerId int) ([]string, error) {
+	var creatorChannels []*model.Channel
+	if err := applyChannelOwnerFilter(model.DB.Model(&model.Channel{}), callerRole, callerId).
+		Distinct("creator_id").Where("creator_id > ?", 0).Find(&creatorChannels).Error; err != nil {
+		return nil, err
+	}
+	if err := model.AnnotateChannelCreators(creatorChannels); err != nil {
+		return nil, err
+	}
+	return channelCreatorUsernames(creatorChannels), nil
+}
+
 func GetAllChannels(c *gin.Context) {
-	if len(c.QueryArray("azure_region")) > 0 || len(c.QueryArray("azure_tier")) > 0 {
+	if len(c.QueryArray("azure_region")) > 0 || len(c.QueryArray("azure_tier")) > 0 || len(c.QueryArray("creator_username")) > 0 {
 		SearchChannels(c)
 		return
 	}
@@ -346,20 +382,26 @@ func GetAllChannels(c *gin.Context) {
 	for _, r := range results {
 		typeCounts[r.Type] = r.Count
 	}
-	// Regions come from all channels visible to this caller, not just this page.
+	// Regions and creators come from all channels visible to this caller, not just this page.
 	var azureChannels []*model.Channel
 	if err := applyChannelOwnerFilter(model.DB.Model(&model.Channel{}), callerRole, callerId).
 		Select("azure_meta").Where("azure_meta IS NOT NULL AND azure_meta <> ?", "").Find(&azureChannels).Error; err != nil {
 		common.ApiError(c, err)
 		return
 	}
+	creatorUsernames, err := visibleChannelCreatorUsernames(callerRole, callerId)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
 	common.ApiSuccess(c, gin.H{
-		"azure_regions": channelAzureRegions(azureChannels),
-		"items":         channelData,
-		"total":         total,
-		"page":          pageInfo.GetPage(),
-		"page_size":     pageInfo.GetPageSize(),
-		"type_counts":   typeCounts,
+		"azure_regions":     channelAzureRegions(azureChannels),
+		"creator_usernames": creatorUsernames,
+		"items":             channelData,
+		"total":             total,
+		"page":              pageInfo.GetPage(),
+		"page_size":         pageInfo.GetPageSize(),
+		"type_counts":       typeCounts,
 	})
 	return
 }
@@ -447,6 +489,7 @@ func FixChannelsAbilities(c *gin.Context) {
 func SearchChannels(c *gin.Context) {
 	azureRegionFilter := parseChannelAzureSelections(c.QueryArray("azure_region"))
 	azureTierFilter := parseChannelAzureSelections(c.QueryArray("azure_tier"))
+	creatorFilter := parseChannelCreatorSelections(c.QueryArray("creator_username"))
 	for _, azureTier := range azureTierFilter {
 		if azureTier == "ptu" {
 			continue
@@ -507,9 +550,23 @@ func SearchChannels(c *gin.Context) {
 		channelData = channels
 	}
 
-	// Preserve available regions before applying Azure filters so another
-	// region can be selected without first clearing the active selection.
+	if err := model.AnnotateChannelCreators(channelData); err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	// Preserve available regions and creators before applying facet filters so
+	// another option can be selected without first clearing the active selection.
 	azureRegions := channelAzureRegions(channelData)
+	creatorUsernames := channelCreatorUsernames(channelData)
+	if len(creatorFilter) > 0 {
+		filtered := make([]*model.Channel, 0, len(channelData))
+		for _, channel := range channelData {
+			if channel.CreatorUsername != "" && slices.Contains(creatorFilter, channel.CreatorUsername) {
+				filtered = append(filtered, channel)
+			}
+		}
+		channelData = filtered
+	}
 	if len(azureRegionFilter) > 0 || len(azureTierFilter) > 0 {
 		filtered := make([]*model.Channel, 0, len(channelData))
 		for _, channel := range channelData {
@@ -588,10 +645,6 @@ func SearchChannels(c *gin.Context) {
 
 	pagedData := channelData[startIdx:endIdx]
 
-	if err := model.AnnotateChannelCreators(pagedData); err != nil {
-		common.ApiError(c, err)
-		return
-	}
 	if err := model.AnnotateChannelKeyDuplicates(pagedData, c.GetInt("id"), c.GetInt("role") >= common.RoleRootUser); err != nil {
 		common.ApiError(c, err)
 		return
@@ -605,12 +658,13 @@ func SearchChannels(c *gin.Context) {
 		"success": true,
 		"message": "",
 		"data": gin.H{
-			"azure_regions": azureRegions,
-			"items":         pagedData,
-			"total":         total,
-			"page":          page,
-			"page_size":     pageSize,
-			"type_counts":   typeCounts,
+			"azure_regions":     azureRegions,
+			"creator_usernames": creatorUsernames,
+			"items":             pagedData,
+			"total":             total,
+			"page":              page,
+			"page_size":         pageSize,
+			"type_counts":       typeCounts,
 		},
 	})
 	return

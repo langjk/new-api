@@ -164,6 +164,104 @@ func TestChannelKeyDuplicatesDatabase(t *testing.T) {
 		}
 	})
 
+	t.Run("creator username filter is multi-select owner scoped and lists visible creators", func(t *testing.T) {
+		for _, tc := range []struct {
+			name         string
+			query        string
+			handler      gin.HandlerFunc
+			role         int
+			wantTotal    int
+			wantItems    int
+			wantCreators []string
+			wantTypes    map[int]int
+		}{
+			{
+				name:         "list returns all visible creators across pages for root",
+				query:        "?p=1&page_size=1",
+				handler:      GetAllChannels,
+				role:         common.RoleRootUser,
+				wantTotal:    10,
+				wantItems:    1,
+				wantCreators: []string{"uploader-alice", "uploader-bob"},
+			},
+			{
+				name:         "list scopes creator options to caller for non-root",
+				query:        "?p=1&page_size=1",
+				handler:      GetAllChannels,
+				role:         common.RoleAdminUser,
+				wantTotal:    7,
+				wantItems:    1,
+				wantCreators: []string{"uploader-alice"},
+			},
+			{
+				name:         "list endpoint honors creator filter and preserves selectable options",
+				query:        "?creator_username=uploader-bob&page_size=2&p=1",
+				handler:      GetAllChannels,
+				role:         common.RoleRootUser,
+				wantTotal:    3,
+				wantItems:    2,
+				wantCreators: []string{"uploader-alice", "uploader-bob"},
+				wantTypes:    map[int]int{0: 2, 14: 1},
+			},
+			{
+				name:         "search supports comma separated and repeated creator filters",
+				query:        "?creator_username=%20uploader-bob%20,uploader-alice&creator_username=uploader-bob&page_size=100",
+				handler:      SearchChannels,
+				role:         common.RoleRootUser,
+				wantTotal:    10,
+				wantItems:    10,
+				wantCreators: []string{"uploader-alice", "uploader-bob"},
+			},
+			{
+				name:         "empty creator selection does not filter out rows",
+				query:        "?creator_username=,,&page_size=100",
+				handler:      SearchChannels,
+				role:         common.RoleRootUser,
+				wantTotal:    10,
+				wantItems:    10,
+				wantCreators: []string{"uploader-alice", "uploader-bob"},
+			},
+			{
+				name:         "non-root cannot filter another owner's channels",
+				query:        "?creator_username=uploader-bob&page_size=100",
+				handler:      SearchChannels,
+				role:         common.RoleAdminUser,
+				wantTotal:    0,
+				wantItems:    0,
+				wantCreators: []string{"uploader-alice"},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				recorder := httptest.NewRecorder()
+				ctx, _ := gin.CreateTestContext(recorder)
+				ctx.Request = httptest.NewRequest("GET", "/api/channel/"+tc.query, nil)
+				ctx.Set("id", 2)
+				ctx.Set("role", tc.role)
+				tc.handler(ctx)
+				var response struct {
+					Success bool `json:"success"`
+					Data    struct {
+						Items            []*model.Channel `json:"items"`
+						Total            int              `json:"total"`
+						CreatorUsernames []string         `json:"creator_usernames"`
+						TypeCounts       map[int]int      `json:"type_counts"`
+					} `json:"data"`
+				}
+				require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &response))
+				require.True(t, response.Success, recorder.Body.String())
+				require.Equal(t, tc.wantTotal, response.Data.Total)
+				require.Len(t, response.Data.Items, tc.wantItems)
+				require.Equal(t, tc.wantCreators, response.Data.CreatorUsernames)
+				if tc.wantTypes != nil {
+					require.Equal(t, tc.wantTypes, response.Data.TypeCounts)
+				}
+				if tc.role < common.RoleRootUser {
+					require.NotContains(t, recorder.Body.String(), "uploader-bob")
+				}
+			})
+		}
+	})
+
 	readDuplicate := func(t *testing.T, id int) bool {
 		t.Helper()
 		recorder := httptest.NewRecorder()

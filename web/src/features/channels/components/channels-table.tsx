@@ -150,6 +150,11 @@ export function ChannelsTable() {
       },
       { columnId: 'type', searchKey: 'type', type: 'array' },
       { columnId: 'group', searchKey: 'group', type: 'array' },
+      {
+        columnId: 'creator_username',
+        searchKey: 'creator_username',
+        type: 'array',
+      },
       { columnId: 'azure_region', searchKey: 'azure_region', type: 'array' },
       { columnId: 'azure_tier', searchKey: 'azure_tier', type: 'array' },
       { columnId: 'model', searchKey: 'model', type: 'string' },
@@ -182,6 +187,11 @@ export function ChannelsTable() {
   )
   const groupFilter =
     (columnFilters.find((f) => f.id === 'group')?.value as string[]) || []
+  const selectedCreatorUsernames =
+    (columnFilters.find((f) => f.id === 'creator_username')?.value as
+      | string[]
+      | undefined) ?? []
+  const creatorUsername = selectedCreatorUsernames.join(',') || undefined
   const selectedAzureRegions =
     (columnFilters.find((f) => f.id === 'azure_region')?.value as
       | string[]
@@ -224,6 +234,7 @@ export function ChannelsTable() {
     globalFilter?.trim() ||
     modelFilter.trim() ||
     targetIdFilter.trim() ||
+    creatorUsername ||
     azureRegion ||
     azureTier
   )
@@ -272,6 +283,7 @@ export function ChannelsTable() {
       keyword: globalFilter,
       model: modelFilter,
       target_id: targetIdFilter,
+      creator_username: creatorUsername,
       azure_region: azureRegion,
       azure_tier: azureTier,
       group:
@@ -299,6 +311,7 @@ export function ChannelsTable() {
             keyword: globalFilter,
             model: modelFilter,
             target_id: targetIdFilter,
+            creator_username: creatorUsername,
             azure_region: azureRegion,
             azure_tier: azureTier,
             group:
@@ -323,6 +336,7 @@ export function ChannelsTable() {
       } else {
         return requireServerSuccess(
           await getChannels({
+            creator_username: creatorUsername,
             group:
               groupFilter.length > 0 && !groupFilter.includes('all')
                 ? groupFilter[0]
@@ -543,6 +557,17 @@ export function ChannelsTable() {
     ]
   }, [t, typeCounts, typeFilter])
 
+  const vendorFilterOptions = [
+    ...new Set([
+      ...(data?.data?.creator_usernames ?? []),
+      ...selectedCreatorUsernames,
+    ]),
+  ]
+    .sort()
+    .map((vendor) => ({
+      label: sensitiveVisible ? vendor : '••••',
+      value: vendor,
+    }))
   const regionFilterOptions = [
     ...new Set([...(data?.data?.azure_regions ?? []), ...selectedAzureRegions]),
   ]
@@ -659,6 +684,11 @@ export function ChannelsTable() {
                 title: t('Group'),
                 options: groupFilterOptions,
                 singleSelect: true,
+              },
+              {
+                columnId: 'creator_username',
+                title: t('Vendor'),
+                options: vendorFilterOptions,
               },
               {
                 columnId: 'azure_region',

@@ -100,6 +100,7 @@ async function renderChannelsPage(
             total: 25,
             type_counts: {},
             azure_regions: ['eastus', 'westus'],
+            creator_usernames: ['alice', 'bob'],
           },
         },
       }
@@ -268,5 +269,54 @@ it('restores multiple regions and tiers from the URL and retains unavailable sel
   ).toBeVisible()
   expect(
     screen.getByRole('button', { name: /Azure tier.*Tier 2.*PTU/ })
+  ).toBeVisible()
+})
+
+it('filters by multiple vendors, restores URL selections, masks labels when hidden, and resets cleanly', async () => {
+  const get = await renderChannelsPage(
+    () => Promise.resolve(),
+    '/channels/?page=2'
+  )
+  const user = userEvent.setup()
+
+  await user.click(screen.getByRole('button', { name: 'Vendor' }))
+  await user.click(screen.getByRole('option', { name: 'bob' }))
+  await user.click(screen.getByRole('option', { name: 'alice' }))
+  await user.keyboard('{Escape}')
+
+  await waitFor(() =>
+    expect(
+      get.mock.calls.findLast(([url]) => url === '/api/channel/search')?.[1]
+        ?.params
+    ).toMatchObject({ creator_username: 'bob,alice', p: 1 })
+  )
+  expect(
+    screen.getByRole('button', { name: /Vendor.*alice.*bob/ })
+  ).toBeVisible()
+
+  await user.click(screen.getByRole('button', { name: 'Hide' }))
+  expect(
+    screen.getByRole('button', { name: /Vendor.*••••.*••••/ })
+  ).toBeVisible()
+  expect(
+    screen.queryByRole('button', { name: /Vendor.*alice/ })
+  ).not.toBeInTheDocument()
+
+  await user.click(screen.getByRole('button', { name: 'Reset' }))
+  await waitFor(() => expect(get.mock.calls.at(-1)?.[0]).toBe('/api/channel'))
+  expect(screen.getByRole('button', { name: 'Vendor' })).toBeVisible()
+})
+
+it('restores selected vendors from the URL including values absent from the current options', async () => {
+  const get = await renderChannelsPage(
+    () => Promise.resolve(),
+    '/channels/?creator_username=%5B%22charlie%22,%22alice%22%5D'
+  )
+  expect(
+    get.mock.calls.findLast(([url]) => url === '/api/channel/search')?.[1]
+      ?.params
+  ).toMatchObject({ creator_username: 'charlie,alice' })
+  expect(
+    screen.getByRole('button', { name: /Vendor.*alice.*charlie/ })
   ).toBeVisible()
 })
