@@ -314,6 +314,100 @@ func TestSubAccountPermissionsAreCappedByParent(t *testing.T) {
 	assert.True(t, Can(1, common.RoleRootUser, ChannelRead))
 }
 
+func TestSubAccountInheritsChannelSupplyPermissionsFromParent(t *testing.T) {
+	db := newAuthzTestDB(t)
+	require.NoError(t, Init(db))
+	require.NoError(t, db.Create(&model.User{Id: 10, Username: "parent", Role: common.RoleAdminUser, AffCode: "P10"}).Error)
+	require.NoError(t, db.Create(&model.User{Id: 11, Username: "sub-1", Role: common.RoleAdminUser, ParentId: 10, AffCode: "S11"}).Error)
+	require.NoError(t, db.Create(&model.User{Id: 12, Username: "sub-2", Role: common.RoleAdminUser, ParentId: 10, AffCode: "S12"}).Error)
+
+	// Without parent grants, sub-accounts lack sensitive_write and task_plugin:bind.
+	assert.False(t, Can(11, common.RoleAdminUser, ChannelSensitiveWrite))
+	assert.False(t, Can(11, common.RoleAdminUser, TaskPluginBind))
+
+	// Granting channel-supply and non-inherited permissions to the parent lets
+	// sub-accounts inherit only the allowlisted channel-supply permissions.
+	require.NoError(t, SetUserPermissions(10, PermissionsMap{
+		ResourceChannel: {
+			ActionRead:           true,
+			ActionOperate:        true,
+			ActionWrite:          true,
+			ActionSensitiveWrite: true,
+			ActionSecretView:     true,
+		},
+		ResourceTaskPlugin: {ActionBind: true},
+		ResourceAudit:      {ActionRead: true},
+		ResourceSubAccount: {ActionManage: true},
+	}))
+
+	assert.True(t, Can(11, common.RoleAdminUser, ChannelSensitiveWrite))
+	assert.True(t, Can(11, common.RoleAdminUser, TaskPluginBind))
+	assert.True(t, Capabilities(11, common.RoleAdminUser)[ResourceChannel][ActionSensitiveWrite])
+	assert.True(t, Capabilities(11, common.RoleAdminUser)[ResourceTaskPlugin][ActionBind])
+
+	assert.False(t, Can(11, common.RoleAdminUser, ChannelSecretView))
+	assert.False(t, Can(11, common.RoleAdminUser, AuditRead))
+	assert.False(t, Can(11, common.RoleAdminUser, SubAccountManage))
+	assert.False(t, Can(11, common.RoleCommonUser, ChannelSensitiveWrite))
+	assert.Empty(t, ExplicitUserOverrides(11))
+
+	// Root can explicitly deny an inherited permission on one sub-account via
+	// SetUserPermissionsInTx without affecting its parent or sibling.
+	require.NoError(t, db.Transaction(func(tx *gorm.DB) error {
+		return SetUserPermissionsInTx(tx, 11, PermissionsMap{
+			ResourceChannel: {
+				ActionRead:           true,
+				ActionOperate:        true,
+				ActionWrite:          true,
+				ActionSensitiveWrite: false,
+				ActionSecretView:     false,
+			},
+			ResourceTaskPlugin: {ActionBind: false},
+		})
+	}))
+	require.NoError(t, ReloadPolicy())
+	assert.False(t, Can(11, common.RoleAdminUser, ChannelSensitiveWrite))
+	assert.False(t, Can(11, common.RoleAdminUser, TaskPluginBind))
+	assert.Equal(t, PermissionsMap{
+		ResourceChannel:    {ActionSensitiveWrite: false},
+		ResourceTaskPlugin: {ActionBind: false},
+	}, ExplicitUserOverrides(11))
+	assert.True(t, Can(10, common.RoleAdminUser, ChannelSensitiveWrite))
+	assert.True(t, Can(12, common.RoleAdminUser, ChannelSensitiveWrite))
+	assert.True(t, Can(12, common.RoleAdminUser, TaskPluginBind))
+
+	// Re-enabling the inherited permissions clears the explicit deny overrides.
+	require.NoError(t, SetUserPermissions(11, PermissionsMap{
+		ResourceChannel: {
+			ActionRead:           true,
+			ActionOperate:        true,
+			ActionWrite:          true,
+			ActionSensitiveWrite: true,
+			ActionSecretView:     false,
+		},
+		ResourceTaskPlugin: {ActionBind: true},
+	}))
+	assert.True(t, Can(11, common.RoleAdminUser, ChannelSensitiveWrite))
+	assert.True(t, Can(11, common.RoleAdminUser, TaskPluginBind))
+	assert.Empty(t, ExplicitUserOverrides(11))
+
+	// Revoking the permission from the parent immediately revokes it from all
+	// sub-accounts as well.
+	require.NoError(t, SetUserPermissions(10, PermissionsMap{
+		ResourceChannel: {
+			ActionRead:           true,
+			ActionOperate:        true,
+			ActionWrite:          true,
+			ActionSensitiveWrite: false,
+			ActionSecretView:     false,
+		},
+		ResourceTaskPlugin: {ActionBind: false},
+	}))
+	assert.False(t, Can(11, common.RoleAdminUser, ChannelSensitiveWrite))
+	assert.False(t, Can(12, common.RoleAdminUser, ChannelSensitiveWrite))
+	assert.False(t, Can(11, common.RoleAdminUser, TaskPluginBind))
+}
+
 func TestTaskPluginBindIsRootOnlyUntilGranted(t *testing.T) {
 	db := newAuthzTestDB(t)
 	require.NoError(t, Init(db))

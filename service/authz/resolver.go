@@ -6,32 +6,73 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/casbin/casbin/v2"
+	"gorm.io/gorm"
 )
+
+// subAccountInheritedPermissions lists the channel-supply permissions a
+// supplier sub-account inherits from its top-level supplier when it has no
+// explicit per-user override. Non-channel permissions such as sub_account:manage
+// and audit:read stay excluded so sub-accounts follow least privilege.
+var subAccountInheritedPermissions = []Permission{
+	ChannelSensitiveWrite,
+	TaskPluginBind,
+}
 
 // Can reports whether the subject may perform the permission. A superuser role
 // short-circuits to allow. Otherwise a per-user override wins, then the union of
-// the subject's role baselines applies. A supplier sub-account additionally
-// never holds a permission its top-level supplier lacks.
+// the subject's role baselines applies. A supplier sub-account never holds a
+// permission its top-level supplier lacks, and inherits the channel-supply
+// permissions in subAccountInheritedPermissions from its parent unless a
+// per-user override says otherwise.
 func Can(userID int, systemRole int, permission Permission) bool {
-	if !subjectCan(userID, systemRole, permission) {
+	roles := resolveSubjectRoles(userID, systemRole)
+	if len(roles) == 0 {
 		return false
 	}
-	if systemRole >= common.RoleRootUser {
+	if slices.ContainsFunc(roles, isSuperuserRole) {
 		return true
 	}
+	if !isKnownPermission(permission) {
+		return false
+	}
+	e := currentEnforcer()
+	if e == nil {
+		return false
+	}
+
 	parentID, err := subAccountParentID(userID)
 	if err != nil {
 		// An unreadable parent link denies rather than risk exceeding the
 		// parent's permissions.
 		return false
 	}
-	return parentID == 0 || subjectCan(parentID, common.RoleAdminUser, permission)
+	if parentID == 0 {
+		return subjectCanWithEnforcer(e, userID, roles, permission)
+	}
+	if !subjectCanWithEnforcer(e, parentID, resolveSubjectRoles(parentID, common.RoleAdminUser), permission) {
+		return false
+	}
+	if effect, ok := explicitSubjectEffect(e, UserSubject(userID), permission); ok {
+		return effect == EffectAllow
+	}
+	if slices.Contains(subAccountInheritedPermissions, permission) {
+		return true
+	}
+	for _, role := range roles {
+		if roleBaselineAllows(e, role, permission) {
+			return true
+		}
+	}
+	return false
 }
 
 // subAccountParentID returns the top-level supplier userID belongs to, or 0
 // when userID has no parent or no user row (synthetic subjects in tests).
 func subAccountParentID(userID int) (int, error) {
-	db := currentSubjectDB()
+	return subAccountParentIDWithDB(currentSubjectDB(), userID)
+}
+
+func subAccountParentIDWithDB(db *gorm.DB, userID int) (int, error) {
 	if db == nil {
 		return 0, errAuthzNotInitialized
 	}
@@ -45,20 +86,8 @@ func subAccountParentID(userID int) (int, error) {
 	return parentIDs[0], nil
 }
 
-func subjectCan(userID int, systemRole int, permission Permission) bool {
-	roles := resolveSubjectRoles(userID, systemRole)
+func subjectCanWithEnforcer(e *casbin.SyncedEnforcer, userID int, roles []string, permission Permission) bool {
 	if len(roles) == 0 {
-		return false
-	}
-	if slices.ContainsFunc(roles, isSuperuserRole) {
-		return true
-	}
-	if !isKnownPermission(permission) {
-		return false
-	}
-
-	e := currentEnforcer()
-	if e == nil {
 		return false
 	}
 	if effect, ok := explicitSubjectEffect(e, UserSubject(userID), permission); ok {
@@ -70,6 +99,13 @@ func subjectCan(userID int, systemRole int, permission Permission) bool {
 		}
 	}
 	return false
+}
+
+func subjectBaselineAllows(e *casbin.SyncedEnforcer, parentID int, permission Permission) bool {
+	if parentID > 0 && slices.Contains(subAccountInheritedPermissions, permission) {
+		return subjectCanWithEnforcer(e, parentID, resolveSubjectRoles(parentID, common.RoleAdminUser), permission)
+	}
+	return roleBaselineAllows(e, managedRoleKey, permission)
 }
 
 // Capabilities returns the full resource/action matrix the subject is allowed.

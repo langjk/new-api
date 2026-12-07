@@ -22,6 +22,10 @@ func SetUserPermissions(userID int, permissions PermissionsMap) error {
 	if e == nil {
 		return fmt.Errorf("authz enforcer is not initialized")
 	}
+	parentID, err := subAccountParentID(userID)
+	if err != nil {
+		return err
+	}
 
 	for resource, actions := range permissions {
 		if !isKnownResource(resource) {
@@ -30,7 +34,7 @@ func SetUserPermissions(userID int, permissions PermissionsMap) error {
 		if _, err := e.RemoveFilteredPolicy(0, UserSubject(userID), resource); err != nil {
 			return err
 		}
-		for _, policy := range userOverridePolicies(e, resource, actions) {
+		for _, policy := range userOverridePolicies(e, parentID, resource, actions) {
 			if _, err := e.AddPolicy(UserSubject(userID), policy.Resource, policy.Action, policy.Effect); err != nil {
 				return err
 			}
@@ -44,6 +48,10 @@ func SetUserPermissionsInTx(tx *gorm.DB, userID int, permissions PermissionsMap)
 	if e == nil {
 		return fmt.Errorf("authz enforcer is not initialized")
 	}
+	parentID, err := subAccountParentIDWithDB(tx, userID)
+	if err != nil {
+		return err
+	}
 
 	for resource, actions := range permissions {
 		if !isKnownResource(resource) {
@@ -52,7 +60,7 @@ func SetUserPermissionsInTx(tx *gorm.DB, userID int, permissions PermissionsMap)
 		if err := tx.Where("ptype = ? AND v0 = ? AND v1 = ?", "p", UserSubject(userID), resource).Delete(&model.CasbinRule{}).Error; err != nil {
 			return err
 		}
-		policies := userOverridePolicies(e, resource, actions)
+		policies := userOverridePolicies(e, parentID, resource, actions)
 		if len(policies) == 0 {
 			continue
 		}
@@ -133,9 +141,10 @@ func ExplicitUserOverrides(userID int) PermissionsMap {
 	return result
 }
 
-// userOverridePolicies returns the override entries that differ from the managed
-// role baseline; entries matching the baseline are omitted.
-func userOverridePolicies(e *casbin.SyncedEnforcer, resource string, actions map[string]bool) []overridePolicy {
+// userOverridePolicies returns the override entries that differ from the
+// subject's effective baseline (including permissions a sub-account inherits
+// from its parent); entries matching the baseline are omitted.
+func userOverridePolicies(e *casbin.SyncedEnforcer, parentID int, resource string, actions map[string]bool) []overridePolicy {
 	overrides := make([]overridePolicy, 0, len(actions))
 	for _, action := range catalogActions(resource) {
 		desired, ok := actions[action.Action]
@@ -143,7 +152,7 @@ func userOverridePolicies(e *casbin.SyncedEnforcer, resource string, actions map
 			continue
 		}
 		permission := Permission{Resource: resource, Action: action.Action}
-		if desired == roleBaselineAllows(e, managedRoleKey, permission) {
+		if desired == subjectBaselineAllows(e, parentID, permission) {
 			continue
 		}
 		effect := EffectDeny
