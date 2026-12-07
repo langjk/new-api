@@ -261,10 +261,13 @@ type DispatchMasterChannelMeta struct {
 type DispatchChannelSyncLogFilter struct {
 	SyncLogId       int
 	SyncType        string
+	TriggerSource   string
 	Status          string
 	Event           string
 	Downstream      string
 	DownstreamGroup string
+	SourceTable     string
+	RemoteStatus    *int
 	ChannelId       int
 	RemoteChannelId int
 	Keyword         string
@@ -2226,6 +2229,9 @@ func applyDispatchChannelSyncLogFilter(tx *gorm.DB, filter DispatchChannelSyncLo
 	if filter.SyncType != "" {
 		tx = tx.Where("sync_type = ?", filter.SyncType)
 	}
+	if filter.TriggerSource != "" {
+		tx = tx.Where("trigger_source = ?", filter.TriggerSource)
+	}
 	if filter.Status != "" {
 		tx = tx.Where("status = ?", filter.Status)
 	}
@@ -2238,6 +2244,12 @@ func applyDispatchChannelSyncLogFilter(tx *gorm.DB, filter DispatchChannelSyncLo
 	if filter.DownstreamGroup != "" {
 		like := "%" + filter.DownstreamGroup + "%"
 		tx = tx.Where("downstream_group LIKE ?", like)
+	}
+	if filter.SourceTable != "" {
+		tx = tx.Where("source_table = ?", filter.SourceTable)
+	}
+	if filter.RemoteStatus != nil {
+		tx = tx.Where("remote_status = ?", *filter.RemoteStatus)
 	}
 	if filter.ChannelId > 0 {
 		tx = tx.Where("channel_id = ?", filter.ChannelId)

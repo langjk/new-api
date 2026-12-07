@@ -17,7 +17,13 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { cleanup, render, screen, waitFor } from '@testing-library/react'
+import {
+  cleanup,
+  render,
+  screen,
+  waitFor,
+  within,
+} from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
@@ -132,7 +138,10 @@ describe('PushLogsViewer', () => {
     expect(screen.getByText('mang-alice-501')).toBeTruthy()
     expect(screen.getByText('downstream rejected creation')).toBeTruthy()
 
-    const viewButtons = screen.getAllByRole('button', { name: 'View' })
+    const viewButtons = within(screen.getByRole('table')).getAllByRole(
+      'button',
+      { name: 'View' }
+    )
     await user.click(viewButtons[0])
     expect(await screen.findByText('Push log details')).toBeTruthy()
     expect(screen.getByText(/\[REDACTED\]/)).toBeTruthy()
@@ -164,6 +173,73 @@ describe('PushLogsViewer', () => {
         })
       )
     })
+
+    // Expand advanced filters for trigger source and downstream group
+    await user.click(screen.getByRole('button', { name: /Expand/ }))
+    await user.selectOptions(screen.getByLabelText('Trigger'), 'manual')
+    await waitFor(() => {
+      expect(get).toHaveBeenCalledWith(
+        '/api/dispatcher/push-logs',
+        expect.objectContaining({
+          params: expect.objectContaining({
+            trigger_source: 'manual',
+          }),
+        })
+      )
+    })
+
+    await user.type(screen.getByLabelText('Downstream group'), 'gpt4')
+    await user.click(screen.getByRole('button', { name: 'Search' }))
+    await waitFor(() => {
+      expect(get).toHaveBeenCalledWith(
+        '/api/dispatcher/push-logs',
+        expect.objectContaining({
+          params: expect.objectContaining({
+            downstream_group: 'gpt4',
+          }),
+        })
+      )
+    })
+
+    // Apply time range via preset and clear/reset
+    await user.click(screen.getByRole('button', { name: 'Date Range' }))
+    await user.click(screen.getByRole('button', { name: 'Today' }))
+    await waitFor(() => {
+      expect(get).toHaveBeenCalledWith(
+        '/api/dispatcher/push-logs',
+        expect.objectContaining({
+          params: expect.objectContaining({
+            start_timestamp: expect.any(Number),
+            end_timestamp: expect.any(Number),
+          }),
+        })
+      )
+    })
+
+    await user.click(screen.getByRole('button', { name: 'Reset' }))
+    await waitFor(() => {
+      const lastCall = get.mock.calls.at(-1)
+      expect(lastCall?.[0]).toBe('/api/dispatcher/push-logs')
+      expect(lastCall?.[1]).toEqual({ params: { p: 1, page_size: 20 } })
+    })
+  })
+
+  it('blocks requests and shows alert when end time is before start time', async () => {
+    const user = userEvent.setup()
+    renderViewer()
+
+    expect(await screen.findByText('prod-openai-42')).toBeTruthy()
+    const callsBefore = get.mock.calls.length
+
+    await user.click(screen.getByRole('button', { name: 'Date Range' }))
+    await user.type(screen.getByLabelText('Start Time'), '2026-06-02T10:00:00')
+    await user.type(screen.getByLabelText('End Time'), '2026-06-01T10:00:00')
+    await user.click(screen.getByRole('button', { name: 'Confirm' }))
+
+    expect(
+      await screen.findByText('End time must be after start time')
+    ).toBeTruthy()
+    expect(get.mock.calls.length).toBe(callsBefore)
   })
 
   it('displays error alert and retries when push log request fails', async () => {

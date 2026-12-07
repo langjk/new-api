@@ -28,7 +28,6 @@ import { StatusBadge, type StatusVariant } from '@/components/status-badge'
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
-import { Input } from '@/components/ui/input'
 import { NativeSelect, NativeSelectOption } from '@/components/ui/native-select'
 import {
   DISPATCHER_PUSH_LOGS_QUERY_KEY,
@@ -38,23 +37,36 @@ import {
 import { toIntlLocale } from '@/i18n/languages'
 import { formatNumber } from '@/lib/format'
 
+import { CompactDateTimeRangePicker } from '../../components/compact-date-time-range-picker'
+import {
+  LogsFilterField,
+  LogsFilterInput,
+  LogsFilterToolbar,
+} from '../../components/logs-filter-toolbar'
+
 const EMPTY_ITEMS: DispatcherPushLog[] = []
 
 type FilterDraft = {
   downstream: string
+  downstreamGroup: string
   action: string
   event: string
   status: string
+  triggerSource: string
   channelId: string
   remoteChannelId: string
   keyword: string
+  startTimestamp?: number
+  endTimestamp?: number
 }
 
 const INITIAL_DRAFT: FilterDraft = {
   downstream: '',
+  downstreamGroup: '',
   action: '',
   event: '',
   status: '',
+  triggerSource: '',
   channelId: '',
   remoteChannelId: '',
   keyword: '',
@@ -145,17 +157,26 @@ export function PushLogsViewer() {
   const [pagination, setPagination] = useState({ pageIndex: 0, pageSize: 20 })
   const [selected, setSelected] = useState<DispatcherPushLog | null>(null)
 
+  const invalidRange =
+    applied.startTimestamp !== undefined &&
+    applied.endTimestamp !== undefined &&
+    applied.startTimestamp > applied.endTimestamp
+
   const queryParams = useMemo(
     () => ({
       page: pagination.pageIndex + 1,
       pageSize: pagination.pageSize,
       downstream: applied.downstream || undefined,
+      downstreamGroup: applied.downstreamGroup.trim() || undefined,
       action: applied.action || undefined,
       event: applied.event || undefined,
       status: applied.status || undefined,
+      triggerSource: applied.triggerSource || undefined,
       channelId: parsePositiveInt(applied.channelId),
       remoteChannelId: parsePositiveInt(applied.remoteChannelId),
       keyword: applied.keyword.trim() || undefined,
+      startTimestamp: applied.startTimestamp,
+      endTimestamp: applied.endTimestamp,
     }),
     [applied, pagination]
   )
@@ -163,6 +184,7 @@ export function PushLogsViewer() {
   const query = useQuery({
     queryKey: [...DISPATCHER_PUSH_LOGS_QUERY_KEY, queryParams],
     queryFn: () => getDispatcherPushLogs(queryParams),
+    enabled: !invalidRange,
     refetchOnWindowFocus: false,
     retry: false,
   })
@@ -385,9 +407,36 @@ export function PushLogsViewer() {
     manualPagination: true,
   })
 
+  const applyImmediate = (patch: Partial<FilterDraft>) => {
+    const next = { ...draft, ...patch }
+    setDraft(next)
+    setApplied(next)
+    setPagination((prev) => ({ ...prev, pageIndex: 0 }))
+  }
+
   const applySearch = () => {
+    const nextInvalid =
+      draft.startTimestamp !== undefined &&
+      draft.endTimestamp !== undefined &&
+      draft.startTimestamp > draft.endTimestamp
+    const unchanged =
+      pagination.pageIndex === 0 &&
+      draft.downstream === applied.downstream &&
+      draft.downstreamGroup === applied.downstreamGroup &&
+      draft.action === applied.action &&
+      draft.event === applied.event &&
+      draft.status === applied.status &&
+      draft.triggerSource === applied.triggerSource &&
+      draft.channelId === applied.channelId &&
+      draft.remoteChannelId === applied.remoteChannelId &&
+      draft.keyword === applied.keyword &&
+      draft.startTimestamp === applied.startTimestamp &&
+      draft.endTimestamp === applied.endTimestamp
     setApplied(draft)
     setPagination((prev) => ({ ...prev, pageIndex: 0 }))
+    if (unchanged && !nextInvalid) {
+      void query.refetch()
+    }
   }
 
   const resetFilters = () => {
@@ -395,6 +444,267 @@ export function PushLogsViewer() {
     setApplied(INITIAL_DRAFT)
     setPagination((prev) => ({ ...prev, pageIndex: 0 }))
   }
+
+  const advancedFilterCount = [
+    draft.triggerSource,
+    draft.downstreamGroup.trim(),
+    draft.channelId.trim(),
+    draft.remoteChannelId.trim(),
+    draft.keyword.trim(),
+  ].filter(Boolean).length
+  const primaryFilterCount = [
+    draft.downstream,
+    draft.action,
+    draft.event,
+    draft.status,
+  ].filter(Boolean).length
+  const hasTimeFilter =
+    draft.startTimestamp !== undefined || draft.endTimestamp !== undefined
+  const hasActiveFilters =
+    hasTimeFilter || primaryFilterCount > 0 || advancedFilterCount > 0
+
+  const dateRangeFilter = (
+    <LogsFilterField wide>
+      <CompactDateTimeRangePicker
+        allowClear
+        start={
+          draft.startTimestamp !== undefined
+            ? new Date(draft.startTimestamp * 1000)
+            : undefined
+        }
+        end={
+          draft.endTimestamp !== undefined
+            ? new Date(draft.endTimestamp * 1000)
+            : undefined
+        }
+        onChange={({ start, end }) =>
+          applyImmediate({
+            startTimestamp: start
+              ? Math.floor(start.getTime() / 1000)
+              : undefined,
+            endTimestamp: end ? Math.floor(end.getTime() / 1000) : undefined,
+          })
+        }
+      />
+    </LogsFilterField>
+  )
+
+  const primarySelectFilters = (
+    <>
+      <LogsFilterField>
+        <NativeSelect
+          aria-label={t('Downstream site')}
+          className='w-full'
+          value={draft.downstream}
+          onChange={(e) => applyImmediate({ downstream: e.target.value })}
+        >
+          <NativeSelectOption value=''>
+            {t('All downstreams')}
+          </NativeSelectOption>
+          {downstreams.map((name) => (
+            <NativeSelectOption key={name} value={name}>
+              {name}
+            </NativeSelectOption>
+          ))}
+        </NativeSelect>
+      </LogsFilterField>
+
+      <LogsFilterField>
+        <NativeSelect
+          aria-label={t('Push action')}
+          className='w-full'
+          value={draft.action}
+          onChange={(e) => applyImmediate({ action: e.target.value })}
+        >
+          <NativeSelectOption value=''>{t('All actions')}</NativeSelectOption>
+          <NativeSelectOption value='create'>
+            {t('Create channel')}
+          </NativeSelectOption>
+          <NativeSelectOption value='update_group'>
+            {t('Update group')}
+          </NativeSelectOption>
+          <NativeSelectOption value='repush'>{t('Repush')}</NativeSelectOption>
+          <NativeSelectOption value='bind'>
+            {t('Bind channel')}
+          </NativeSelectOption>
+        </NativeSelect>
+      </LogsFilterField>
+
+      <LogsFilterField>
+        <NativeSelect
+          aria-label={t('Event')}
+          className='w-full'
+          value={draft.event}
+          onChange={(e) => applyImmediate({ event: e.target.value })}
+        >
+          <NativeSelectOption value=''>{t('All events')}</NativeSelectOption>
+          <NativeSelectOption value='created'>
+            {t('Channel created')}
+          </NativeSelectOption>
+          <NativeSelectOption value='deduplicated'>
+            {t('Matched existing')}
+          </NativeSelectOption>
+          <NativeSelectOption value='recovered'>
+            {t('Recovered ID')}
+          </NativeSelectOption>
+          <NativeSelectOption value='group_updated'>
+            {t('Group updated')}
+          </NativeSelectOption>
+          <NativeSelectOption value='repush_reset'>
+            {t('Repush queued')}
+          </NativeSelectOption>
+          <NativeSelectOption value='bound'>{t('Bound')}</NativeSelectOption>
+          <NativeSelectOption value='retry'>
+            {t('Retry scheduled')}
+          </NativeSelectOption>
+          <NativeSelectOption value='exhausted'>
+            {t('Retry exhausted')}
+          </NativeSelectOption>
+          <NativeSelectOption value='archived'>
+            {t('Archived')}
+          </NativeSelectOption>
+          <NativeSelectOption value='bind_failed'>
+            {t('Bind failed')}
+          </NativeSelectOption>
+        </NativeSelect>
+      </LogsFilterField>
+
+      <LogsFilterField>
+        <NativeSelect
+          aria-label={t('Status')}
+          className='w-full'
+          value={draft.status}
+          onChange={(e) => applyImmediate({ status: e.target.value })}
+        >
+          <NativeSelectOption value=''>{t('All statuses')}</NativeSelectOption>
+          <NativeSelectOption value='success'>
+            {t('Success')}
+          </NativeSelectOption>
+          <NativeSelectOption value='retry'>{t('Retrying')}</NativeSelectOption>
+          <NativeSelectOption value='failed'>{t('Failed')}</NativeSelectOption>
+          <NativeSelectOption value='skipped'>
+            {t('Skipped')}
+          </NativeSelectOption>
+        </NativeSelect>
+      </LogsFilterField>
+    </>
+  )
+
+  const advancedFilters = (
+    <>
+      <LogsFilterField>
+        <NativeSelect
+          aria-label={t('Trigger')}
+          className='w-full'
+          value={draft.triggerSource}
+          onChange={(e) => applyImmediate({ triggerSource: e.target.value })}
+        >
+          <NativeSelectOption value=''>{t('All triggers')}</NativeSelectOption>
+          <NativeSelectOption value='scheduled'>
+            {t('Scheduled')}
+          </NativeSelectOption>
+          <NativeSelectOption value='manual'>{t('Manual')}</NativeSelectOption>
+        </NativeSelect>
+      </LogsFilterField>
+
+      <LogsFilterField>
+        <LogsFilterInput
+          aria-label={t('Downstream group')}
+          placeholder={t('Downstream group')}
+          value={draft.downstreamGroup}
+          onChange={(e) =>
+            setDraft((prev) => ({
+              ...prev,
+              downstreamGroup: e.target.value,
+            }))
+          }
+          onKeyDown={(e) => {
+            if (e.key === 'Enter') applySearch()
+          }}
+        />
+      </LogsFilterField>
+
+      <LogsFilterField>
+        <LogsFilterInput
+          aria-label={t('Master channel ID')}
+          placeholder={t('Master channel ID')}
+          value={draft.channelId}
+          onChange={(e) =>
+            setDraft((prev) => ({ ...prev, channelId: e.target.value }))
+          }
+          onKeyDown={(e) => {
+            if (e.key === 'Enter') applySearch()
+          }}
+        />
+      </LogsFilterField>
+
+      <LogsFilterField>
+        <LogsFilterInput
+          aria-label={t('Remote channel ID')}
+          placeholder={t('Remote channel ID')}
+          value={draft.remoteChannelId}
+          onChange={(e) =>
+            setDraft((prev) => ({
+              ...prev,
+              remoteChannelId: e.target.value,
+            }))
+          }
+          onKeyDown={(e) => {
+            if (e.key === 'Enter') applySearch()
+          }}
+        />
+      </LogsFilterField>
+
+      <LogsFilterField wide>
+        <LogsFilterInput
+          aria-label={t('Search channel, group, stage, or error')}
+          placeholder={t('Search channel, group, stage, or error')}
+          value={draft.keyword}
+          onChange={(e) =>
+            setDraft((prev) => ({ ...prev, keyword: e.target.value }))
+          }
+          onKeyDown={(e) => {
+            if (e.key === 'Enter') applySearch()
+          }}
+        />
+      </LogsFilterField>
+    </>
+  )
+
+  const statsBar = (
+    <div className='flex flex-wrap items-center gap-x-3 gap-y-1 text-xs'>
+      <div className='flex items-center gap-1.5'>
+        <span className='text-muted-foreground'>{t('Records')}:</span>
+        <span className='font-mono font-medium'>
+          {formatNumber(query.data?.total ?? 0, locale)}
+        </span>
+      </div>
+      <div className='flex items-center gap-1.5'>
+        <span className='text-muted-foreground'>{t('Success')}:</span>
+        <span className='text-primary font-mono font-medium'>
+          {formatNumber(summary.success_count, locale)}
+        </span>
+      </div>
+      <div className='flex items-center gap-1.5'>
+        <span className='text-muted-foreground'>{t('Retrying')}:</span>
+        <span className='font-mono font-medium'>
+          {formatNumber(summary.retry_count, locale)}
+        </span>
+      </div>
+      <div className='flex items-center gap-1.5'>
+        <span className='text-muted-foreground'>{t('Failed')}:</span>
+        <span
+          className={
+            summary.failed_count > 0
+              ? 'text-destructive font-mono font-medium'
+              : 'font-mono font-medium'
+          }
+        >
+          {formatNumber(summary.failed_count, locale)}
+        </span>
+      </div>
+    </div>
+  )
 
   const selectedJSON = useMemo(() => {
     if (!selected) return ''
@@ -421,7 +731,7 @@ export function PushLogsViewer() {
       <DataTablePage
         table={table}
         columns={columns}
-        isLoading={query.isPending}
+        isLoading={query.isPending && !invalidRange}
         isFetching={query.isFetching}
         emptyTitle={
           query.isError ? t('Failed to load push logs') : t('No push logs yet')
@@ -432,229 +742,50 @@ export function PushLogsViewer() {
         getColumnClassName={() => 'py-2'}
         tableClassName='[&_[data-slot=table]]:text-[13px] [&_[data-slot=table]_td]:text-[13px] [&_[data-slot=table]_th]:text-[13px]'
         toolbar={
-          <div className='shrink-0 space-y-2.5'>
-            <div className='flex flex-wrap items-center gap-3 rounded-lg border px-3 py-2 text-xs'>
-              <div className='flex items-center gap-1.5'>
-                <span className='text-muted-foreground'>{t('Records')}:</span>
-                <span className='font-mono font-medium'>
-                  {formatNumber(query.data?.total ?? 0, locale)}
-                </span>
-              </div>
-              <div className='flex items-center gap-1.5'>
-                <span className='text-muted-foreground'>{t('Success')}:</span>
-                <span className='text-primary font-mono font-medium'>
-                  {formatNumber(summary.success_count, locale)}
-                </span>
-              </div>
-              <div className='flex items-center gap-1.5'>
-                <span className='text-muted-foreground'>{t('Retrying')}:</span>
-                <span className='font-mono font-medium'>
-                  {formatNumber(summary.retry_count, locale)}
-                </span>
-              </div>
-              <div className='flex items-center gap-1.5'>
-                <span className='text-muted-foreground'>{t('Failed')}:</span>
-                <span
-                  className={
-                    summary.failed_count > 0
-                      ? 'text-destructive font-mono font-medium'
-                      : 'font-mono font-medium'
-                  }
+          <div className='shrink-0 space-y-2'>
+            <LogsFilterToolbar
+              table={table}
+              stats={statsBar}
+              primaryFilters={
+                <>
+                  {dateRangeFilter}
+                  {primarySelectFilters}
+                </>
+              }
+              advancedFilters={advancedFilters}
+              mobilePinnedFilters={dateRangeFilter}
+              mobileFilters={
+                <>
+                  {primarySelectFilters}
+                  {advancedFilters}
+                </>
+              }
+              mobileFilterCount={primaryFilterCount + advancedFilterCount}
+              advancedFilterCount={advancedFilterCount}
+              hasAdvancedActiveFilters={advancedFilterCount > 0}
+              hasActiveFilters={hasActiveFilters}
+              searchLoading={query.isFetching}
+              onSearch={applySearch}
+              onReset={resetFilters}
+              actionEnd={
+                <Button
+                  type='button'
+                  variant='outline'
+                  disabled={query.isFetching || invalidRange}
+                  onClick={() => void query.refetch()}
                 >
-                  {formatNumber(summary.failed_count, locale)}
-                </span>
-              </div>
-            </div>
+                  {t('Refresh')}
+                </Button>
+              }
+            />
 
-            <div className='flex flex-wrap items-center gap-2'>
-              <NativeSelect
-                aria-label={t('Downstream site')}
-                value={draft.downstream}
-                onChange={(e) => {
-                  const next = { ...draft, downstream: e.target.value }
-                  setDraft(next)
-                  setApplied(next)
-                  setPagination((prev) => ({ ...prev, pageIndex: 0 }))
-                }}
-              >
-                <NativeSelectOption value=''>
-                  {t('All downstreams')}
-                </NativeSelectOption>
-                {downstreams.map((name) => (
-                  <NativeSelectOption key={name} value={name}>
-                    {name}
-                  </NativeSelectOption>
-                ))}
-              </NativeSelect>
-
-              <NativeSelect
-                aria-label={t('Push action')}
-                value={draft.action}
-                onChange={(e) => {
-                  const next = { ...draft, action: e.target.value }
-                  setDraft(next)
-                  setApplied(next)
-                  setPagination((prev) => ({ ...prev, pageIndex: 0 }))
-                }}
-              >
-                <NativeSelectOption value=''>
-                  {t('All actions')}
-                </NativeSelectOption>
-                <NativeSelectOption value='create'>
-                  {t('Create channel')}
-                </NativeSelectOption>
-                <NativeSelectOption value='update_group'>
-                  {t('Update group')}
-                </NativeSelectOption>
-                <NativeSelectOption value='repush'>
-                  {t('Repush')}
-                </NativeSelectOption>
-                <NativeSelectOption value='bind'>
-                  {t('Bind channel')}
-                </NativeSelectOption>
-              </NativeSelect>
-
-              <NativeSelect
-                aria-label={t('Event')}
-                value={draft.event}
-                onChange={(e) => {
-                  const next = { ...draft, event: e.target.value }
-                  setDraft(next)
-                  setApplied(next)
-                  setPagination((prev) => ({ ...prev, pageIndex: 0 }))
-                }}
-              >
-                <NativeSelectOption value=''>
-                  {t('All events')}
-                </NativeSelectOption>
-                <NativeSelectOption value='created'>
-                  {t('Channel created')}
-                </NativeSelectOption>
-                <NativeSelectOption value='deduplicated'>
-                  {t('Matched existing')}
-                </NativeSelectOption>
-                <NativeSelectOption value='recovered'>
-                  {t('Recovered ID')}
-                </NativeSelectOption>
-                <NativeSelectOption value='group_updated'>
-                  {t('Group updated')}
-                </NativeSelectOption>
-                <NativeSelectOption value='repush_reset'>
-                  {t('Repush queued')}
-                </NativeSelectOption>
-                <NativeSelectOption value='bound'>
-                  {t('Bound')}
-                </NativeSelectOption>
-                <NativeSelectOption value='retry'>
-                  {t('Retry scheduled')}
-                </NativeSelectOption>
-                <NativeSelectOption value='exhausted'>
-                  {t('Retry exhausted')}
-                </NativeSelectOption>
-                <NativeSelectOption value='archived'>
-                  {t('Archived')}
-                </NativeSelectOption>
-                <NativeSelectOption value='bind_failed'>
-                  {t('Bind failed')}
-                </NativeSelectOption>
-              </NativeSelect>
-
-              <NativeSelect
-                aria-label={t('Status')}
-                value={draft.status}
-                onChange={(e) => {
-                  const next = { ...draft, status: e.target.value }
-                  setDraft(next)
-                  setApplied(next)
-                  setPagination((prev) => ({ ...prev, pageIndex: 0 }))
-                }}
-              >
-                <NativeSelectOption value=''>
-                  {t('All statuses')}
-                </NativeSelectOption>
-                <NativeSelectOption value='success'>
-                  {t('Success')}
-                </NativeSelectOption>
-                <NativeSelectOption value='retry'>
-                  {t('Retrying')}
-                </NativeSelectOption>
-                <NativeSelectOption value='failed'>
-                  {t('Failed')}
-                </NativeSelectOption>
-                <NativeSelectOption value='skipped'>
-                  {t('Skipped')}
-                </NativeSelectOption>
-              </NativeSelect>
-
-              <Input
-                aria-label={t('Master channel ID')}
-                placeholder={t('Master channel ID')}
-                value={draft.channelId}
-                className='h-8 w-36'
-                onChange={(e) =>
-                  setDraft((prev) => ({ ...prev, channelId: e.target.value }))
-                }
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') applySearch()
-                }}
-              />
-
-              <Input
-                aria-label={t('Remote channel ID')}
-                placeholder={t('Remote channel ID')}
-                value={draft.remoteChannelId}
-                className='h-8 w-36'
-                onChange={(e) =>
-                  setDraft((prev) => ({
-                    ...prev,
-                    remoteChannelId: e.target.value,
-                  }))
-                }
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') applySearch()
-                }}
-              />
-
-              <Input
-                aria-label={t('Search channel, group, stage, or error')}
-                placeholder={t('Search channel, group, stage, or error')}
-                value={draft.keyword}
-                className='h-8 w-56'
-                onChange={(e) =>
-                  setDraft((prev) => ({ ...prev, keyword: e.target.value }))
-                }
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') applySearch()
-                }}
-              />
-
-              <Button
-                type='button'
-                size='sm'
-                disabled={query.isFetching}
-                onClick={applySearch}
-              >
-                {t('Search')}
-              </Button>
-              <Button
-                type='button'
-                size='sm'
-                variant='outline'
-                disabled={query.isFetching}
-                onClick={resetFilters}
-              >
-                {t('Reset')}
-              </Button>
-              <Button
-                type='button'
-                size='sm'
-                variant='outline'
-                disabled={query.isFetching}
-                onClick={() => void query.refetch()}
-              >
-                {t('Refresh')}
-              </Button>
-            </div>
+            {invalidRange && (
+              <Alert variant='destructive'>
+                <AlertDescription>
+                  {t('End time must be after start time')}
+                </AlertDescription>
+              </Alert>
+            )}
 
             {query.isError && (
               <Alert variant='destructive'>

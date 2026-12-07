@@ -34,6 +34,7 @@ interface CompactDateTimeRangePickerProps {
   start?: Date
   end?: Date
   onChange: (range: { start?: Date; end?: Date }) => void
+  allowClear?: boolean
   className?: string
 }
 
@@ -51,6 +52,7 @@ export function CompactDateTimeRangePicker({
   start,
   end,
   onChange,
+  allowClear = false,
   className,
 }: CompactDateTimeRangePickerProps) {
   const { t } = useTranslation()
@@ -86,6 +88,13 @@ export function CompactDateTimeRangePicker({
       start: fromInputValue(draftStart),
       end: fromInputValue(draftEnd),
     })
+    setOpen(false)
+  }
+
+  const clearRange = () => {
+    setDraftStart('')
+    setDraftEnd('')
+    onChange({ start: undefined, end: undefined })
     setOpen(false)
   }
 
@@ -227,8 +236,24 @@ export function CompactDateTimeRangePicker({
             </Button>
           </div>
 
-          <div className='flex justify-end'>
-            <Button size='sm' className='h-8' onClick={applyDraft}>
+          <div className='flex justify-end gap-2'>
+            {allowClear && (start || end || draftStart || draftEnd) && (
+              <Button
+                type='button'
+                variant='outline'
+                size='sm'
+                className='h-8'
+                onClick={clearRange}
+              >
+                {t('Clear')}
+              </Button>
+            )}
+            <Button
+              type='button'
+              size='sm'
+              className='h-8'
+              onClick={applyDraft}
+            >
               {t('Confirm')}
             </Button>
           </div>

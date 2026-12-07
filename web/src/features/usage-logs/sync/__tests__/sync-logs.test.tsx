@@ -17,7 +17,13 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { cleanup, render, screen, waitFor } from '@testing-library/react'
+import {
+  cleanup,
+  render,
+  screen,
+  waitFor,
+  within,
+} from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
@@ -165,7 +171,9 @@ describe('ChannelSyncLogsViewer', () => {
     expect(screen.getByText('prod-openai-01')).toBeTruthy()
     expect(screen.getByText('insufficient_quota')).toBeTruthy()
 
-    await user.click(screen.getByRole('button', { name: 'View' }))
+    await user.click(
+      within(screen.getByRole('table')).getByRole('button', { name: 'View' })
+    )
     expect(
       await screen.findByText('Downstream channel sync details')
     ).toBeTruthy()
@@ -181,6 +189,61 @@ describe('ChannelSyncLogsViewer', () => {
             downstream: 'man',
             p: 1,
             page_size: 20,
+          }),
+        })
+      )
+    })
+
+    await user.selectOptions(screen.getByLabelText('Downstream status'), '3')
+    await waitFor(() => {
+      expect(get).toHaveBeenCalledWith(
+        '/api/dispatcher/channel-sync-logs',
+        expect.objectContaining({
+          params: expect.objectContaining({
+            remote_status: 3,
+          }),
+        })
+      )
+    })
+
+    await user.click(screen.getByRole('button', { name: /Expand/ }))
+    await user.selectOptions(
+      screen.getByLabelText('Sync type'),
+      'man_usage_sync'
+    )
+    await user.selectOptions(screen.getByLabelText('Trigger'), 'manual')
+    await user.selectOptions(
+      screen.getByLabelText('Record source'),
+      'dispatch_history'
+    )
+    await user.type(screen.getByLabelText('Downstream group'), 'gpt4')
+    await user.type(screen.getByLabelText('Sync batch ID'), '12')
+    await user.click(screen.getByRole('button', { name: 'Search' }))
+
+    await waitFor(() => {
+      expect(get).toHaveBeenCalledWith(
+        '/api/dispatcher/channel-sync-logs',
+        expect.objectContaining({
+          params: expect.objectContaining({
+            sync_type: 'man_usage_sync',
+            trigger_source: 'manual',
+            source_table: 'dispatch_history',
+            downstream_group: 'gpt4',
+            sync_log_id: 12,
+          }),
+        })
+      )
+    })
+
+    await user.click(screen.getByRole('button', { name: 'Date Range' }))
+    await user.click(screen.getByRole('button', { name: '7 Days' }))
+    await waitFor(() => {
+      expect(get).toHaveBeenCalledWith(
+        '/api/dispatcher/channel-sync-logs',
+        expect.objectContaining({
+          params: expect.objectContaining({
+            start_timestamp: expect.any(Number),
+            end_timestamp: expect.any(Number),
           }),
         })
       )
@@ -335,7 +398,9 @@ describe('ChannelSyncLogsViewer', () => {
     renderViewer()
     expect(await screen.findByText('mang-alice-305')).toBeTruthy()
 
-    await user.click(screen.getByRole('button', { name: 'View' }))
+    await user.click(
+      within(screen.getByRole('table')).getByRole('button', { name: 'View' })
+    )
     expect(
       await screen.findByText('Downstream channel sync details')
     ).toBeTruthy()
@@ -415,7 +480,9 @@ describe('ChannelSyncLogsViewer owner scope', () => {
     renderViewer('own')
 
     expect(await screen.findByText(banReason)).toBeTruthy()
-    await user.click(screen.getByRole('button', { name: 'View' }))
+    await user.click(
+      within(screen.getByRole('table')).getByRole('button', { name: 'View' })
+    )
     expect(
       await screen.findByText('Downstream channel sync details')
     ).toBeTruthy()
@@ -427,7 +494,12 @@ describe('ChannelSyncLogsViewer owner scope', () => {
     renderViewer('own')
 
     expect(await screen.findByText('prod-openai-01')).toBeTruthy()
-    await user.click(screen.getByRole('button', { name: 'View' }))
+    await user.click(screen.getByRole('button', { name: /Expand/ }))
+    expect(screen.queryByLabelText('Sync batch ID')).toBe(null)
+
+    await user.click(
+      within(screen.getByRole('table')).getByRole('button', { name: 'View' })
+    )
 
     expect(
       await screen.findByText('Downstream channel sync details')

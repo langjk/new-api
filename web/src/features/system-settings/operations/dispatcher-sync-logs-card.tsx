@@ -30,9 +30,11 @@ import { EmptyState } from '@/components/empty-state'
 import { ErrorState } from '@/components/error-state'
 import { LoadingState } from '@/components/loading-state'
 import { StatusBadge, type StatusVariant } from '@/components/status-badge'
+import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { NativeSelect, NativeSelectOption } from '@/components/ui/native-select'
+import { CompactDateTimeRangePicker } from '@/features/usage-logs/components/compact-date-time-range-picker'
 import { toIntlLocale } from '@/i18n/languages'
 import { formatNumber } from '@/lib/format'
 
@@ -44,12 +46,12 @@ import {
 
 const PAGE_SIZE = 10
 
-function formatUnixTime(ts: number, locale: string): string {
+function formatUnixTime(ts: number, locale: string | undefined): string {
   if (!ts || ts <= 0) return '-'
   return new Date(ts * 1000).toLocaleString(locale)
 }
 
-function formatDuration(ms: number, locale: string): string {
+function formatDuration(ms: number, locale: string | undefined): string {
   if (ms < 1000) return `${formatNumber(ms, locale)} ms`
   return `${formatNumber(Number((ms / 1000).toFixed(2)), locale)} s`
 }
@@ -114,17 +116,48 @@ export function DispatcherSyncLogsCard() {
   const [page, setPage] = useState(1)
   const [syncType, setSyncType] = useState('')
   const [status, setStatus] = useState('')
+  const [triggerSource, setTriggerSource] = useState('')
+  const [startTimestamp, setStartTimestamp] = useState<number | undefined>()
+  const [endTimestamp, setEndTimestamp] = useState<number | undefined>()
   const [selectedLog, setSelectedLog] = useState<DispatcherSyncLog | null>(null)
 
+  const invalidRange =
+    startTimestamp !== undefined &&
+    endTimestamp !== undefined &&
+    startTimestamp > endTimestamp
+
+  const hasActiveFilters =
+    Boolean(syncType) ||
+    Boolean(status) ||
+    Boolean(triggerSource) ||
+    startTimestamp !== undefined ||
+    endTimestamp !== undefined
+
+  const resetFilters = () => {
+    setSyncType('')
+    setStatus('')
+    setTriggerSource('')
+    setStartTimestamp(undefined)
+    setEndTimestamp(undefined)
+    setPage(1)
+  }
+
   const query = useQuery({
-    queryKey: [...DISPATCHER_SYNC_LOGS_QUERY_KEY, { page, syncType, status }],
+    queryKey: [
+      ...DISPATCHER_SYNC_LOGS_QUERY_KEY,
+      { page, syncType, status, triggerSource, startTimestamp, endTimestamp },
+    ],
     queryFn: () =>
       getDispatcherSyncLogs({
         page,
         pageSize: PAGE_SIZE,
         syncType: syncType || undefined,
         status: status || undefined,
+        triggerSource: triggerSource || undefined,
+        startTimestamp,
+        endTimestamp,
       }),
+    enabled: !invalidRange,
     refetchOnWindowFocus: false,
     retry: false,
   })
@@ -241,7 +274,15 @@ export function DispatcherSyncLogsCard() {
     : ''
 
   let bodyContent: ReactNode
-  if (query.isPending) {
+  if (invalidRange) {
+    bodyContent = (
+      <Alert variant='destructive'>
+        <AlertDescription>
+          {t('End time must be after start time')}
+        </AlertDescription>
+      </Alert>
+    )
+  } else if (query.isPending) {
     bodyContent = <LoadingState />
   } else if (query.isError) {
     bodyContent = (
@@ -314,6 +355,30 @@ export function DispatcherSyncLogsCard() {
           </p>
         </div>
         <div className='flex flex-wrap items-center gap-2'>
+          <div className='w-full sm:w-auto sm:min-w-64'>
+            <CompactDateTimeRangePicker
+              allowClear
+              start={
+                startTimestamp !== undefined
+                  ? new Date(startTimestamp * 1000)
+                  : undefined
+              }
+              end={
+                endTimestamp !== undefined
+                  ? new Date(endTimestamp * 1000)
+                  : undefined
+              }
+              onChange={({ start, end }) => {
+                setStartTimestamp(
+                  start ? Math.floor(start.getTime() / 1000) : undefined
+                )
+                setEndTimestamp(
+                  end ? Math.floor(end.getTime() / 1000) : undefined
+                )
+                setPage(1)
+              }}
+            />
+          </div>
           <NativeSelect
             aria-label={t('Sync type')}
             value={syncType}
@@ -354,11 +419,36 @@ export function DispatcherSyncLogsCard() {
               {t('Failed')}
             </NativeSelectOption>
           </NativeSelect>
+          <NativeSelect
+            aria-label={t('Trigger')}
+            value={triggerSource}
+            onChange={(e) => {
+              setTriggerSource(e.target.value)
+              setPage(1)
+            }}
+          >
+            <NativeSelectOption value=''>
+              {t('All triggers')}
+            </NativeSelectOption>
+            <NativeSelectOption value='scheduled'>
+              {t('Scheduled')}
+            </NativeSelectOption>
+            <NativeSelectOption value='manual'>
+              {t('Manual')}
+            </NativeSelectOption>
+          </NativeSelect>
           <Button
             type='button'
-            size='sm'
             variant='outline'
-            disabled={query.isFetching}
+            disabled={!hasActiveFilters || query.isFetching}
+            onClick={resetFilters}
+          >
+            {t('Reset')}
+          </Button>
+          <Button
+            type='button'
+            variant='outline'
+            disabled={query.isFetching || invalidRange}
             onClick={() => void query.refetch()}
           >
             {t('Refresh')}
@@ -399,6 +489,14 @@ export function DispatcherSyncLogsCard() {
         {selectedLog && (
           <div className='space-y-3 text-xs'>
             <div className='grid gap-2 sm:grid-cols-2'>
+              <div>
+                <span className='text-muted-foreground'>
+                  {t('Sync batch ID')}:{' '}
+                </span>
+                <span className='font-mono'>
+                  #{formatNumber(selectedLog.id, locale)}
+                </span>
+              </div>
               <div>
                 <span className='text-muted-foreground'>{t('Status')}: </span>
                 <StatusBadge

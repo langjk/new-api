@@ -193,10 +193,12 @@ func GetDispatcherChannelSyncLogs(c *gin.Context) {
 	}
 	filter := model.DispatchChannelSyncLogFilter{
 		SyncType:        strings.TrimSpace(c.Query("sync_type")),
+		TriggerSource:   strings.TrimSpace(c.Query("trigger_source")),
 		Status:          strings.TrimSpace(c.Query("status")),
 		Event:           strings.TrimSpace(c.Query("event")),
 		Downstream:      strings.TrimSpace(c.Query("downstream")),
 		DownstreamGroup: strings.TrimSpace(c.Query("downstream_group")),
+		SourceTable:     strings.TrimSpace(c.Query("source_table")),
 		Keyword:         strings.TrimSpace(c.Query("keyword")),
 	}
 	switch filter.SyncType {
@@ -205,8 +207,20 @@ func GetDispatcherChannelSyncLogs(c *gin.Context) {
 		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid parameters"))
 		return
 	}
+	switch filter.TriggerSource {
+	case "", model.DispatchSyncTriggerScheduled, model.DispatchSyncTriggerManual:
+	default:
+		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid parameters"))
+		return
+	}
 	switch filter.Status {
 	case "", model.DispatchSyncStatusSuccess, model.DispatchSyncStatusFailed:
+	default:
+		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid parameters"))
+		return
+	}
+	switch filter.SourceTable {
+	case "", "dispatch", "dispatch_history":
 	default:
 		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid parameters"))
 		return
@@ -230,13 +244,23 @@ func GetDispatcherChannelSyncLogs(c *gin.Context) {
 		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid parameters"))
 		return
 	}
-	if raw := strings.TrimSpace(c.Query("sync_log_id")); raw != "" {
+	if isRoot {
+		if raw := strings.TrimSpace(c.Query("sync_log_id")); raw != "" {
+			v, err := strconv.Atoi(raw)
+			if err != nil || v <= 0 {
+				common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid parameters"))
+				return
+			}
+			filter.SyncLogId = v
+		}
+	}
+	if raw := strings.TrimSpace(c.Query("remote_status")); raw != "" {
 		v, err := strconv.Atoi(raw)
-		if err != nil || v <= 0 {
+		if err != nil || (v != 1 && v != 2 && v != 3) {
 			common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid parameters"))
 			return
 		}
-		filter.SyncLogId = v
+		filter.RemoteStatus = &v
 	}
 	if raw := strings.TrimSpace(c.Query("channel_id")); raw != "" {
 		v, err := strconv.Atoi(raw)

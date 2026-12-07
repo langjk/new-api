@@ -148,6 +148,8 @@ export type DispatcherSyncLogsParams = {
   syncType?: string
   status?: string
   triggerSource?: string
+  startTimestamp?: number
+  endTimestamp?: number
 }
 
 export type DispatcherChannelSyncEvent =
@@ -211,10 +213,13 @@ export type DispatcherChannelSyncLogsParams = {
   pageSize?: number
   syncLogId?: number
   syncType?: string
+  triggerSource?: string
   status?: string
   event?: string
   downstream?: string
   downstreamGroup?: string
+  sourceTable?: string
+  remoteStatus?: number
   channelId?: number
   remoteChannelId?: number
   keyword?: string
@@ -415,10 +420,13 @@ export async function getDispatcherChannelSyncLogs(
   }
   if (params.syncLogId) query.sync_log_id = params.syncLogId
   if (params.syncType) query.sync_type = params.syncType
+  if (params.triggerSource) query.trigger_source = params.triggerSource
   if (params.status) query.status = params.status
   if (params.event) query.event = params.event
   if (params.downstream) query.downstream = params.downstream
   if (params.downstreamGroup) query.downstream_group = params.downstreamGroup
+  if (params.sourceTable) query.source_table = params.sourceTable
+  if (params.remoteStatus) query.remote_status = params.remoteStatus
   if (params.channelId) query.channel_id = params.channelId
   if (params.remoteChannelId) query.remote_channel_id = params.remoteChannelId
   if (params.keyword) query.keyword = params.keyword
@@ -457,6 +465,8 @@ export async function getDispatcherSyncLogs(
   if (params.syncType) query.sync_type = params.syncType
   if (params.status) query.status = params.status
   if (params.triggerSource) query.trigger_source = params.triggerSource
+  if (params.startTimestamp) query.start_timestamp = params.startTimestamp
+  if (params.endTimestamp) query.end_timestamp = params.endTimestamp
   const response = await api.get<ServerResponse<DispatcherSyncLogPage>>(
     '/api/dispatcher/sync-logs',
     { params: query }

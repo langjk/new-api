@@ -263,5 +263,36 @@ describe('DispatcherSection', () => {
         },
       })
     })
+
+    await user.selectOptions(screen.getByLabelText('Trigger'), 'manual')
+    await user.click(screen.getByRole('button', { name: 'Date Range' }))
+    await user.click(screen.getByRole('button', { name: 'Today' }))
+
+    await waitFor(() => {
+      expect(get).toHaveBeenCalledWith(
+        '/api/dispatcher/sync-logs',
+        expect.objectContaining({
+          params: expect.objectContaining({
+            p: 1,
+            page_size: 10,
+            sync_type: 'dashboard_sync',
+            status: 'failed',
+            trigger_source: 'manual',
+            start_timestamp: expect.any(Number),
+            end_timestamp: expect.any(Number),
+          }),
+        })
+      )
+    })
+
+    await user.click(screen.getByRole('button', { name: 'Reset' }))
+    await waitFor(() => {
+      expect(get).toHaveBeenLastCalledWith('/api/dispatcher/sync-logs', {
+        params: {
+          p: 1,
+          page_size: 10,
+        },
+      })
+    })
   })
 })

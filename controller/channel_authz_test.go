@@ -1608,12 +1608,14 @@ func TestGetDispatcherSyncLogsRootOnlyAndFiltering(t *testing.T) {
 		assert.Equal(t, http.StatusForbidden, rec.Code, "channel-sync-logs id=%d role=%d", caller.id, caller.role)
 	}
 
-	badChRec := httptest.NewRecorder()
-	badChCtx, _ := gin.CreateTestContext(badChRec)
-	badChCtx.Set("role", common.RoleRootUser)
-	badChCtx.Request = httptest.NewRequest(http.MethodGet, "/api/dispatcher/channel-sync-logs?event=unknown", nil)
-	GetDispatcherChannelSyncLogs(badChCtx)
-	assert.Equal(t, http.StatusBadRequest, badChRec.Code)
+	for _, badQuery := range []string{"event=unknown", "trigger_source=invalid", "source_table=other", "remote_status=9"} {
+		badChRec := httptest.NewRecorder()
+		badChCtx, _ := gin.CreateTestContext(badChRec)
+		badChCtx.Set("role", common.RoleRootUser)
+		badChCtx.Request = httptest.NewRequest(http.MethodGet, "/api/dispatcher/channel-sync-logs?"+badQuery, nil)
+		GetDispatcherChannelSyncLogs(badChCtx)
+		assert.Equal(t, http.StatusBadRequest, badChRec.Code, "query=%s", badQuery)
+	}
 
 	for _, ev := range []string{model.DispatchChannelEventBanRecheck, model.DispatchChannelEventPostBanMonitor} {
 		evRec := httptest.NewRecorder()
@@ -1627,7 +1629,7 @@ func TestGetDispatcherSyncLogsRootOnlyAndFiltering(t *testing.T) {
 	chRec := httptest.NewRecorder()
 	chCtx, _ := gin.CreateTestContext(chRec)
 	chCtx.Set("role", common.RoleRootUser)
-	chCtx.Request = httptest.NewRequest(http.MethodGet, "/api/dispatcher/channel-sync-logs?downstream=ds-a&only_delta=true", nil)
+	chCtx.Request = httptest.NewRequest(http.MethodGet, "/api/dispatcher/channel-sync-logs?downstream=ds-a&only_delta=true&trigger_source=scheduled&remote_status=1&source_table=dispatch&start_timestamp=1700000250&end_timestamp=1700000350", nil)
 	GetDispatcherChannelSyncLogs(chCtx)
 	require.Equal(t, http.StatusOK, chRec.Code)
 
@@ -1645,6 +1647,28 @@ func TestGetDispatcherSyncLogsRootOnlyAndFiltering(t *testing.T) {
 	assert.Equal(t, int64(4000), chResp.Data.Summary.TotalDeltaQuota)
 	require.Len(t, chResp.Data.Items, 1)
 	assert.Equal(t, "mang-alice-01", chResp.Data.Items[0].RemoteChannelName)
+
+	// Non-matching trigger_source / remote_status / source_table / time window return empty.
+	for _, emptyQuery := range []string{
+		"trigger_source=manual",
+		"remote_status=3",
+		"source_table=dispatch_history",
+		"start_timestamp=1700000400",
+	} {
+		emptyRec := httptest.NewRecorder()
+		emptyCtx, _ := gin.CreateTestContext(emptyRec)
+		emptyCtx.Set("role", common.RoleRootUser)
+		emptyCtx.Request = httptest.NewRequest(http.MethodGet, "/api/dispatcher/channel-sync-logs?"+emptyQuery, nil)
+		GetDispatcherChannelSyncLogs(emptyCtx)
+		require.Equal(t, http.StatusOK, emptyRec.Code, "query=%s", emptyQuery)
+		var emptyResp struct {
+			Data struct {
+				Total int `json:"total"`
+			} `json:"data"`
+		}
+		require.NoError(t, common.Unmarshal(emptyRec.Body.Bytes(), &emptyResp))
+		assert.Equal(t, 0, emptyResp.Data.Total, "query=%s", emptyQuery)
+	}
 }
 
 func TestChannelSyncLogsOwnerScopeAndRedaction(t *testing.T) {
@@ -1762,6 +1786,8 @@ func TestChannelSyncLogsOwnerScopeAndRedaction(t *testing.T) {
 		{query: "?keyword=invalid%20key", total: 1},
 		{query: "?keyword=own-azure", total: 2},
 		{query: "?keyword=azure-gpt", total: 2},
+		{query: "?sync_log_id=41", total: 2}, // ignored for non-root owners
+		{query: "?remote_status=3", total: 1},
 		{query: fmt.Sprintf("?channel_id=%d", foreign.Id), total: 0},
 		{query: "?downstream=ds-foreign", total: 0},
 	} {
