@@ -172,6 +172,7 @@ func TestAuditLogSeverityClassificationAndFilters(t *testing.T) {
 	require.Len(t, core, 4)
 	assert.Equal(t, []string{"ev-critical", "ev-high", "ev-medium", "ev-legacy"}, []string{core[0].EventId, core[1].EventId, core[2].EventId, core[3].EventId})
 	assert.Equal(t, []string{AuditSeverityCritical, AuditSeverityHigh, AuditSeverityMedium, AuditSeverityInfo}, []string{core[0].Severity, core[1].Severity, core[2].Severity, core[3].Severity})
+	assert.Equal(t, []string{"secret_disclosure", "sensitive_data_export", "login_failed", ""}, []string{core[0].SeverityReason, core[1].SeverityReason, core[2].SeverityReason, core[3].SeverityReason})
 
 	// High & above returns only critical and high records.
 	highPlus, total, err := GetAuditLogs(AuditLogFilter{Severities: []string{AuditSeverityCritical, AuditSeverityHigh}}, 0, 20, common.RoleRootUser)

@@ -937,7 +937,7 @@ it('defaults to Core audit excluding access token calls, displays severity tiers
     data: {
       success: true,
       data: {
-        total: 2,
+        total: 3,
         items: [
           {
             event_id: 'crit-1',
@@ -946,6 +946,7 @@ it('defaults to Core audit excluding access token calls, displays severity tiers
             actor_role: 100,
             category: 'operation',
             severity: 'critical',
+            severity_reason: 'secret_disclosure',
             action: 'channel.key_view',
             content: 'Viewed channel key',
             other: {},
@@ -959,9 +960,29 @@ it('defaults to Core audit excluding access token calls, displays severity tiers
             actor_role: 100,
             category: 'operation',
             severity: 'high',
+            severity_reason: 'sensitive_data_export',
             action: 'log.export',
             content: 'Exported system logs',
             other: {},
+            status: 200,
+            success: true,
+          },
+          {
+            event_id: 'med-1',
+            created_at: 1788600400,
+            username: 'supplier',
+            actor_role: 10,
+            category: 'operation',
+            severity: 'medium',
+            severity_reason: 'supplier_model_mapping_change',
+            action: 'channel.create',
+            content: 'Created channel supplier-az (type 3, count 1)',
+            other: {
+              op: {
+                action: 'channel.create',
+                params: { name: 'supplier-az', type: 3, count: 1 },
+              },
+            },
             status: 200,
             success: true,
           },
@@ -992,15 +1013,23 @@ it('defaults to Core audit excluding access token calls, displays severity tiers
 
   const critRow = await screen.findByRole('row', { name: /Viewed channel key/ })
   expect(critRow).toHaveTextContent('Critical')
+  expect(critRow).toHaveTextContent('Viewed sensitive credentials')
   expect(critRow).toHaveClass('bg-rose-50/50')
   const highRow = screen.getByRole('row', { name: /Exported system logs/ })
   expect(highRow).toHaveTextContent('High risk')
+  expect(highRow).toHaveTextContent('Sensitive data exported')
   expect(highRow).toHaveClass('bg-amber-50/45')
+  const medRow = screen.getByRole('row', { name: /Created channel supplier-az/ })
+  expect(medRow).toHaveTextContent('Medium risk')
+  expect(medRow).toHaveTextContent('Supplier configured model mapping')
 
   await user.click(within(critRow).getByRole('button', { name: 'Details' }))
   const dialog = await screen.findByRole('dialog', { name: 'Log Details' })
   expect(within(dialog).getByText('Critical')).toBeVisible()
   expect(within(dialog).getByText('Operation audit')).toBeVisible()
+  expect(
+    within(dialog).getByText('Risk reason: Viewed sensitive credentials')
+  ).toBeVisible()
   await user.keyboard('{Escape}')
   await waitFor(() =>
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument()

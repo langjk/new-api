@@ -32,6 +32,7 @@ export interface AuditLog {
   created_at: number
   category: string
   severity?: AuditSeverity | string
+  severity_reason?: string
   action: string
   token_ref: string
   auth_method?: string

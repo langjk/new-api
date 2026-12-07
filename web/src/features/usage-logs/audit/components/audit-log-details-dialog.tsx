@@ -36,6 +36,7 @@ import { auditFieldLabel, buildAuditDetails } from '../lib/audit-details'
 import {
   getAuditCategoryLabelKey,
   getAuditSeverityMeta,
+  getAuditSeverityReasonLabelKey,
 } from '../lib/audit-severity'
 import { AuditDetailFields } from './audit-detail-fields'
 import { AuditDetailValue } from './audit-detail-value'
@@ -77,6 +78,10 @@ export function AuditLogDetailsDialog(props: { entry: AuditLog }) {
     props.entry.severity,
     props.entry.success
   )
+  const severityReasonKey = getAuditSeverityReasonLabelKey(
+    props.entry.severity_reason
+  )
+  const severityReasonLabel = severityReasonKey ? t(severityReasonKey) : null
   const categoryLabelKey = getAuditCategoryLabelKey(props.entry.category)
   return (
     <Dialog
@@ -126,6 +131,11 @@ export function AuditLogDetailsDialog(props: { entry: AuditLog }) {
             </span>
           )}
         </div>
+        {severityReasonLabel && (
+          <p className='text-muted-foreground text-xs leading-relaxed break-words'>
+            {t('Risk reason')}: {severityReasonLabel}
+          </p>
+        )}
       </div>
       {detail.operation && (
         <DetailSection

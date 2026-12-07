@@ -332,32 +332,49 @@ func TestSecurityAlertSupplierChannelRules(t *testing.T) {
 	// Params arrive as Go values from handlers and as decoded JSON from storage.
 	decodedFields := []any{"models", "model_mapping"}
 	for _, testCase := range []struct {
-		name     string
-		role     int
-		action   string
-		params   map[string]any
-		wantRule string
+		name         string
+		role         int
+		action       string
+		params       map[string]any
+		wantRule     string
+		wantSeverity string
 	}{
 		{name: "supplier replaces a channel key", role: common.RoleAdminUser, action: "channel.update",
-			params: map[string]any{"changed_fields": []string{"key", "name"}}, wantRule: "supplier_channel_key_change"},
+			params: map[string]any{"changed_fields": []string{"key", "name"}}, wantRule: "supplier_channel_key_change", wantSeverity: SecuritySeverityHigh},
 		{name: "supplier changes a model mapping", role: common.RoleAdminUser, action: "channel.update",
-			params: map[string]any{"changed_fields": decodedFields}, wantRule: "supplier_model_mapping_change"},
+			params: map[string]any{"changed_fields": decodedFields}, wantRule: "supplier_model_mapping_change", wantSeverity: SecuritySeverityMedium},
+		{name: "supplier clears a legacy identity model mapping", role: common.RoleAdminUser, action: "channel.update",
+			params: map[string]any{
+				"changed_fields": []string{"model_mapping"},
+				"changes": map[string]any{
+					"model_mapping": map[string]any{"from": `{"gpt-6-sol":"gpt-6-sol"}`, "to": ""},
+				},
+			}},
+		{name: "supplier clears a real cross-model mapping", role: common.RoleAdminUser, action: "channel.update",
+			params: map[string]any{
+				"changed_fields": []string{"model_mapping"},
+				"changes": map[string]any{
+					"model_mapping": map[string]any{"from": `{"gpt-4o":"gpt-4o-mini"}`, "to": ""},
+				},
+			}, wantRule: "supplier_model_mapping_change", wantSeverity: SecuritySeverityMedium},
 		{name: "supplier edits only models", role: common.RoleAdminUser, action: "channel.update",
 			params: map[string]any{"changed_fields": []string{"models"}}},
 		{name: "root replaces a channel key", role: common.RoleRootUser, action: "channel.update",
 			params: map[string]any{"changed_fields": []string{"key"}}},
 		{name: "supplier creates with a model mapping", role: common.RoleAdminUser, action: "channel.create",
-			params: map[string]any{"model_mapping": `{"gpt-4o":"gpt-4o-mini"}`}, wantRule: "supplier_model_mapping_change"},
+			params: map[string]any{"model_mapping": `{"gpt-4o":"gpt-4o-mini"}`}, wantRule: "supplier_model_mapping_change", wantSeverity: SecuritySeverityMedium},
+		{name: "supplier creates with an identity-only model mapping", role: common.RoleAdminUser, action: "channel.create",
+			params: map[string]any{"model_mapping": `{"gpt-6-sol":"gpt-6-sol","gpt-6-astra":"gpt-6-astra"}`}},
 		{name: "supplier creates without a model mapping", role: common.RoleAdminUser, action: "channel.create",
 			params: map[string]any{"name": "plain"}},
 		{name: "supplier re-enables an automatically disabled channel", role: common.RoleAdminUser, action: "channel.status_update",
-			params: map[string]any{"from_status": 3, "status": 1, "changed": true}, wantRule: "supplier_channel_reenable"},
+			params: map[string]any{"from_status": 3, "status": 1, "changed": true}, wantRule: "supplier_channel_reenable", wantSeverity: SecuritySeverityHigh},
 		{name: "supplier re-enables a manually disabled channel", role: common.RoleAdminUser, action: "channel.status_update",
 			params: map[string]any{"from_status": 2, "status": 1, "changed": true}},
 		{name: "supplier status request that changed nothing", role: common.RoleAdminUser, action: "channel.status_update",
 			params: map[string]any{"from_status": 3, "status": 1, "changed": false}},
 		{name: "supplier batch re-enables automatically disabled channels", role: common.RoleAdminUser, action: "channel.status_update_batch",
-			params: map[string]any{"reenabled_auto_disabled_count": 2}, wantRule: "supplier_channel_reenable"},
+			params: map[string]any{"reenabled_auto_disabled_count": 2}, wantRule: "supplier_channel_reenable", wantSeverity: SecuritySeverityHigh},
 		{name: "root batch re-enables automatically disabled channels", role: common.RoleRootUser, action: "channel.status_update_batch",
 			params: map[string]any{"reenabled_auto_disabled_count": 2}},
 	} {
@@ -366,15 +383,17 @@ func TestSecurityAlertSupplierChannelRules(t *testing.T) {
 			severity, rule, alert := model.ClassifyAuditOperation(entry, testCase.action, testCase.params, 0)
 			assert.Equal(t, testCase.wantRule != "", alert)
 			assert.Equal(t, testCase.wantRule, rule)
-			// The stored severity uses the same rules, so the audit page's
-			// default high-risk view shows these supplier changes.
+			// The stored severity and reason use the same rules, so the audit
+			// page stays aligned with the real-time alert engine.
 			entry.Other.Op = &model.AuditOperation{Action: testCase.action, Params: testCase.params}
-			stored := model.ClassifyAuditSeverity(entry)
+			stored, reason := model.ClassifyAuditSeverityWithReason(entry)
 			if alert {
-				assert.Equal(t, SecuritySeverityHigh, severity)
-				assert.Equal(t, model.AuditSeverityHigh, stored)
+				assert.Equal(t, testCase.wantSeverity, severity)
+				assert.Equal(t, testCase.wantSeverity, stored)
+				assert.Equal(t, testCase.wantRule, reason)
 			} else {
 				assert.Equal(t, model.AuditSeverityInfo, stored)
+				assert.Equal(t, "", reason)
 			}
 		})
 	}

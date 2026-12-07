@@ -72,24 +72,46 @@ func IsBurstMonitoredAuditFailure(action string, success bool) bool {
 // ClassifyAuditSeverity derives the risk severity for an audit event using the
 // same rules as the real-time security alert engine.
 func ClassifyAuditSeverity(entry AuditLog) string {
+	severity, _ := ClassifyAuditSeverityWithReason(entry)
+	return severity
+}
+
+// ClassifyAuditSeverityWithReason derives both the risk severity and the
+// rule/reason identifier explaining why an event is not routine.
+func ClassifyAuditSeverityWithReason(entry AuditLog) (string, string) {
 	action := ResolveAuditAction(entry)
 	var params map[string]any
 	if entry.Other.Op != nil {
 		params = entry.Other.Op.Params
 	}
 	if IsBurstMonitoredAuditFailure(action, entry.Success) {
-		return AuditSeverityMedium
+		return AuditSeverityMedium, auditFailureReason(action)
 	}
 	if action == "login" && entry.Success && entry.ActorRole >= common.RoleAdminUser {
-		return AuditSeverityMedium
+		return AuditSeverityMedium, "admin_login"
 	}
-	if sev, _, ok := ClassifyAuditOperation(entry, action, params, system_setting.GetSecurityAlertSetting().QuotaAlertThreshold); ok {
-		return sev
+	if sev, rule, ok := ClassifyAuditOperation(entry, action, params, system_setting.GetSecurityAlertSetting().QuotaAlertThreshold); ok {
+		return sev, rule
 	}
 	if !entry.Success {
-		return AuditSeverityMedium
+		return AuditSeverityMedium, "operation_failed"
 	}
-	return AuditSeverityInfo
+	return AuditSeverityInfo, ""
+}
+
+func auditFailureReason(action string) string {
+	switch action {
+	case "login.failed":
+		return "login_failed"
+	case "user.security_verify_failed":
+		return "security_verify_failed"
+	case "authz.denied":
+		return "authz_denied"
+	case "payment.webhook_invalid":
+		return "payment_webhook_invalid"
+	default:
+		return "security_failure"
+	}
 }
 
 // ClassifyAuditOperation matches P0 sensitive operations and returns their
@@ -166,8 +188,8 @@ func ClassifyAuditOperation(entry AuditLog, action string, params map[string]any
 	// sites receive: replaced credentials, model substitution through a model
 	// mapping, and channels the system disabled being put back into service.
 	case "channel.create":
-		if entry.ActorRole == common.RoleAdminUser && AuditParamString(params["model_mapping"]) != "" {
-			return AuditSeverityHigh, "supplier_model_mapping_change", true
+		if entry.ActorRole == common.RoleAdminUser && HasEffectiveModelMapping(AuditParamString(params["model_mapping"])) {
+			return AuditSeverityMedium, "supplier_model_mapping_change", true
 		}
 		return "", "", false
 	case "channel.update":
@@ -178,8 +200,8 @@ func ClassifyAuditOperation(entry AuditLog, action string, params map[string]any
 		if slices.Contains(changed, "key") {
 			return AuditSeverityHigh, "supplier_channel_key_change", true
 		}
-		if slices.Contains(changed, "model_mapping") {
-			return AuditSeverityHigh, "supplier_model_mapping_change", true
+		if slices.Contains(changed, "model_mapping") && auditModelMappingChangeIsEffective(params) {
+			return AuditSeverityMedium, "supplier_model_mapping_change", true
 		}
 		return "", "", false
 	case "channel.status_update":
@@ -408,4 +430,59 @@ func hasAuditParam(params map[string]any, key string) bool {
 	}
 	_, ok := params[key]
 	return ok
+}
+
+// HasEffectiveModelMapping reports whether raw defines at least one model
+// mapping entry that maps a model to a different target name. Empty strings,
+// "null", "{}", and JSON objects whose entries all map a model to itself (or
+// to an empty string) return false. Unparseable non-empty strings return true
+// so validation and security classification fail closed.
+func HasEffectiveModelMapping(raw string) bool {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || trimmed == "null" || trimmed == "{}" {
+		return false
+	}
+	var parsed map[string]string
+	if err := common.UnmarshalJsonStr(trimmed, &parsed); err != nil {
+		return true
+	}
+	for src, dst := range parsed {
+		src = strings.TrimSpace(src)
+		dst = strings.TrimSpace(dst)
+		if src != "" && dst != "" && src != dst {
+			return true
+		}
+	}
+	return false
+}
+
+func auditModelMappingChangeIsEffective(params map[string]any) bool {
+	if params == nil {
+		return true
+	}
+	changes := auditParamMap(params["changes"])
+	if changes == nil {
+		return true
+	}
+	diff := auditParamMap(changes["model_mapping"])
+	if diff == nil {
+		return true
+	}
+	return HasEffectiveModelMapping(AuditParamString(diff["from"])) ||
+		HasEffectiveModelMapping(AuditParamString(diff["to"]))
+}
+
+func auditParamMap(v any) map[string]any {
+	switch x := v.(type) {
+	case map[string]any:
+		return x
+	case json.RawMessage:
+		var m map[string]any
+		if common.Unmarshal(x, &m) == nil {
+			return m
+		}
+		return nil
+	default:
+		return nil
+	}
 }

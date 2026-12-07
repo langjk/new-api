@@ -76,6 +76,33 @@ const AUDIT_CATEGORY_LABEL_KEYS: Record<string, string> = {
   access_token: 'Access token calls',
 }
 
+const AUDIT_SEVERITY_REASON_LABEL_KEYS: Record<string, string> = {
+  secret_disclosure: 'Viewed sensitive credentials',
+  privilege_account_change: 'Privileged account or permission change',
+  admin_user_create: 'Created user account',
+  account_security_change: 'Account security setting changed',
+  admin_password_change: 'Administrator changed password',
+  admin_access_token_change: 'Administrator access token change',
+  quota_mutation: 'Quota or balance adjustment',
+  security_alert_config_change: 'Security alert configuration changed',
+  critical_option_change: 'Critical system setting changed',
+  oauth_provider_change: 'OAuth provider configuration changed',
+  plugin_change: 'Plugin configuration or code changed',
+  infrastructure_change: 'Proxy or dispatch config changed',
+  bulk_destructive_operation: 'Bulk deletion or log cleanup',
+  sensitive_data_export: 'Sensitive data exported',
+  supplier_model_mapping_change: 'Supplier configured model mapping',
+  supplier_channel_key_change: 'Supplier replaced channel key',
+  supplier_channel_reenable: 'Supplier re-enabled auto-disabled channel',
+  admin_login: 'Administrator login',
+  login_failed: 'Login attempt failed',
+  security_verify_failed: 'Security verification failed',
+  authz_denied: 'Permission denied',
+  payment_webhook_invalid: 'Invalid payment webhook',
+  security_failure: 'Security check failed',
+  operation_failed: 'Operation failed',
+}
+
 export function normalizeAuditSeverity(
   severity?: string,
   success?: boolean
@@ -101,4 +128,9 @@ export function getAuditSeverityMeta(
 export function getAuditCategoryLabelKey(category?: string): string | null {
   if (!category) return null
   return AUDIT_CATEGORY_LABEL_KEYS[category] ?? null
+}
+
+export function getAuditSeverityReasonLabelKey(reason?: string): string | null {
+  if (!reason) return null
+  return AUDIT_SEVERITY_REASON_LABEL_KEYS[reason] ?? null
 }

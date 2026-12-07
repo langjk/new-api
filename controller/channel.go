@@ -1072,6 +1072,9 @@ func AddChannel(c *gin.Context) {
 			return
 		}
 		strippedFields = sanitizeNonRootChannelCreate(c, addChannelRequest.Channel)
+		if addChannelRequest.Channel.ModelMapping != nil && !model.HasEffectiveModelMapping(*addChannelRequest.Channel.ModelMapping) {
+			addChannelRequest.Channel.ModelMapping = nil
+		}
 	}
 
 	// New channels always enter the staging group. A later group edit starts dispatch.
@@ -1408,6 +1411,9 @@ func EditTagChannels(c *gin.Context) {
 			}
 		}
 	}
+	if channelTag.ModelMapping != nil && !model.HasEffectiveModelMapping(*channelTag.ModelMapping) {
+		channelTag.ModelMapping = common.GetPointer("")
+	}
 	err = model.EditChannelByTag(channelTag.Tag, channelTag.NewTag, channelTag.ModelMapping, channelTag.Models, channelTag.Groups, channelTag.Priority, channelTag.Weight, channelTag.ParamOverride, channelTag.HeaderOverride)
 	if err != nil {
 		common.ApiError(c, err)
@@ -1536,6 +1542,13 @@ func UpdateChannel(c *gin.Context) {
 		}
 	}
 	channel.BaseURL = originChannel.BaseURL
+	if channel.ModelMapping != nil && !model.HasEffectiveModelMapping(*channel.ModelMapping) {
+		if originChannel.ModelMapping == nil {
+			channel.ModelMapping = nil
+		} else {
+			channel.ModelMapping = common.GetPointer("")
+		}
+	}
 	settingProvided, otherSettingsProvided := false, false
 	for field := range requestData {
 		settingProvided = settingProvided || strings.EqualFold(field, "setting")

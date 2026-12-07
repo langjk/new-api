@@ -1002,6 +1002,70 @@ func TestChannelCreatePolicyAndNonRootRestrictions(t *testing.T) {
 		assert.Contains(t, putUpdateChannel(t, 1, common.RoleRootUser, rootEdit).Body.String(), `"success":true`)
 	})
 
+	t.Run("identity-only model_mapping is cleared on create and update without high severity", func(t *testing.T) {
+		identityCreate := `{"mode":"single","channel":{"type":3,"name":"az-identity-map","key":"az-key","base_url":"https://my-res.services.ai.azure.com","other":"2025-04-01-preview","models":"gpt-5.6-sol,gpt-6-sol","model_mapping":"{\"gpt-5.6-sol\":\"gpt-5.6-sol\",\"gpt-6-sol\":\"gpt-6-sol\"}"}}`
+		rec := postAddChannel(t, 2, common.RoleAdminUser, identityCreate)
+		require.Contains(t, rec.Body.String(), `"success":true`)
+
+		var created model.Channel
+		require.NoError(t, model.DB.Where("name = ?", "az-identity-map").First(&created).Error)
+		assert.Equal(t, "", created.GetModelMapping())
+
+		var createAudit model.AuditLog
+		require.NoError(t, model.LOG_DB.Where("action = ?", "channel.create").Order("id desc").First(&createAudit).Error)
+		assert.Equal(t, model.AuditSeverityInfo, createAudit.Severity)
+		require.NotNil(t, createAudit.Other.Op)
+		_, hasMapping := createAudit.Other.Op.Params["model_mapping"]
+		assert.False(t, hasMapping)
+
+		// Invalid JSON model_mapping is still rejected rather than cleared.
+		badCreate := `{"mode":"single","channel":{"type":3,"name":"az-bad-map","key":"az-key","base_url":"https://my-res.services.ai.azure.com","other":"2025-04-01-preview","models":"gpt-6-sol","model_mapping":"{not-json"}}`
+		assert.Contains(t, postAddChannel(t, 2, common.RoleAdminUser, badCreate).Body.String(), "Model mapping must be a valid JSON object of string pairs")
+
+		// Real cross-model mapping is preserved and audited as medium risk.
+		realCreate := `{"mode":"single","channel":{"type":3,"name":"az-real-map","key":"az-key","base_url":"https://my-res.services.ai.azure.com","other":"2025-04-01-preview","models":"gpt-4o","model_mapping":"{\"gpt-4o\":\"gpt-4o-mini\"}"}}`
+		require.Contains(t, postAddChannel(t, 2, common.RoleAdminUser, realCreate).Body.String(), `"success":true`)
+		var realCreated model.Channel
+		require.NoError(t, model.DB.Where("name = ?", "az-real-map").First(&realCreated).Error)
+		assert.Equal(t, `{"gpt-4o":"gpt-4o-mini"}`, realCreated.GetModelMapping())
+		var realAudit model.AuditLog
+		require.NoError(t, model.LOG_DB.Where("action = ?", "channel.create").Order("id desc").First(&realAudit).Error)
+		assert.Equal(t, model.AuditSeverityMedium, realAudit.Severity)
+
+		// Updating an existing channel with a legacy identity mapping clears it to empty without triggering elevated severity.
+		legacyMapping := `{"gpt-6-sol":"gpt-6-sol"}`
+		legacyCh := model.Channel{
+			Type:         constant.ChannelTypeAzure,
+			Name:         "az-legacy-identity",
+			Key:          "az-key",
+			BaseURL:      common.GetPointer("https://my-res.services.ai.azure.com"),
+			Other:        "2025-04-01-preview",
+			Models:       "gpt-6-sol",
+			ModelMapping: &legacyMapping,
+			Group:        "default",
+			CreatorId:    2,
+		}
+		require.NoError(t, legacyCh.Insert())
+		updateIdentity := fmt.Sprintf(`{"id":%d,"name":"az-legacy-identity-2","model_mapping":"{\"gpt-6-sol\":\"gpt-6-sol\"}"}`, legacyCh.Id)
+		require.Contains(t, putUpdateChannel(t, 2, common.RoleAdminUser, updateIdentity).Body.String(), `"success":true`)
+		storedLegacy, err := model.GetChannelById(legacyCh.Id, false)
+		require.NoError(t, err)
+		assert.Equal(t, "", storedLegacy.GetModelMapping())
+		var legacyUpdateAudit model.AuditLog
+		require.NoError(t, model.LOG_DB.Where("action = ?", "channel.update").Order("id desc").First(&legacyUpdateAudit).Error)
+		assert.Equal(t, model.AuditSeverityInfo, legacyUpdateAudit.Severity)
+
+		// Clearing a real cross-model mapping via update still records medium severity.
+		clearReal := fmt.Sprintf(`{"id":%d,"model_mapping":"{\"gpt-4o\":\"gpt-4o\"}"}`, realCreated.Id)
+		require.Contains(t, putUpdateChannel(t, 2, common.RoleAdminUser, clearReal).Body.String(), `"success":true`)
+		storedReal, err := model.GetChannelById(realCreated.Id, false)
+		require.NoError(t, err)
+		assert.Equal(t, "", storedReal.GetModelMapping())
+		var clearRealAudit model.AuditLog
+		require.NoError(t, model.LOG_DB.Where("action = ?", "channel.update").Order("id desc").First(&clearRealAudit).Error)
+		assert.Equal(t, model.AuditSeverityMedium, clearRealAudit.Severity)
+	})
+
 	t.Run("non-root FetchModels preview rejects disallowed type, domain, and header_override", func(t *testing.T) {
 		for _, payload := range []string{
 			`{"type":43,"base_url":"https://api.deepseek.com","key":"sk-1"}`,

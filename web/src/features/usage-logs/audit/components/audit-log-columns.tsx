@@ -26,7 +26,10 @@ import dayjs from '@/lib/dayjs'
 
 import type { AuditLog } from '../api'
 import { buildAuditDetails } from '../lib/audit-details'
-import { getAuditSeverityMeta } from '../lib/audit-severity'
+import {
+  getAuditSeverityMeta,
+  getAuditSeverityReasonLabelKey,
+} from '../lib/audit-severity'
 import { AuditLogDetailsDialog } from './audit-log-details-dialog'
 
 export function useAuditLogColumns(
@@ -49,18 +52,39 @@ export function useAuditLogColumns(
       {
         accessorKey: 'severity',
         header: t('Severity'),
-        size: 86,
+        size: accessOnly ? 86 : 168,
         cell: ({ row }) => {
           const meta = getAuditSeverityMeta(
             row.original.severity,
             row.original.success
           )
+          const reasonKey = getAuditSeverityReasonLabelKey(
+            row.original.severity_reason
+          )
+          const reasonLabel = reasonKey ? t(reasonKey) : null
+          if (!reasonLabel) {
+            return (
+              <StatusBadge
+                label={t(meta.labelKey)}
+                variant={meta.variant}
+                copyable={false}
+              />
+            )
+          }
           return (
-            <StatusBadge
-              label={t(meta.labelKey)}
-              variant={meta.variant}
-              copyable={false}
-            />
+            <div className='min-w-0 space-y-0.5'>
+              <StatusBadge
+                label={t(meta.labelKey)}
+                variant={meta.variant}
+                copyable={false}
+              />
+              <TruncatedCell
+                className='text-muted-foreground'
+                tooltipContent={reasonLabel}
+              >
+                {reasonLabel}
+              </TruncatedCell>
+            </div>
           )
         },
         meta: { label: t('Severity') },
