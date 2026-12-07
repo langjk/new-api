@@ -169,3 +169,133 @@ export async function getChannelUsageTotals(
   }>('/api/data/channel-totals', { signal, params })
   return response.data
 }
+
+export interface HubOverviewChannels {
+  total: number
+  enabled: number
+  auto_disabled: number
+  manually_disabled: number
+  staging: number
+  dead: number
+  azure_total: number
+  azure_probed: number
+}
+
+export interface HubOverviewChannelAlert {
+  id: number
+  name: string
+  type: number
+  status: number
+  group: string
+  test_time: number
+  created_time: number
+  creator_username?: string
+}
+
+export interface HubOverviewConsumption {
+  available: boolean
+  total_quota: number
+  recent_quota: number
+  recent_available: boolean
+  recent_status: string
+  updated_at: number
+  window_start: number
+  window_end: number
+  source_count: number
+  supplier_count?: number
+  error: string
+}
+
+export interface HubOverviewDispatcher {
+  enabled: boolean
+  running: boolean
+  counts: Record<string, number>
+  last_tick_at: number
+  last_usage_sync_at: number
+  last_man_usage_sync_at: number
+  last_dashboard_sync_at: number
+  last_group_sync_at: number
+  last_azure_probe_at: number
+  last_error: string
+  downstream_total: number
+  downstream_enabled: number
+}
+
+export interface HubOverviewDownstream {
+  name: string
+  enabled: boolean
+  statistics_mode: string
+  updated_at: number
+  error: string
+  quota_24h: number
+  requests_24h: number
+}
+
+export interface HubOverviewAuditItem {
+  event_id: string
+  created_at: number
+  severity: string
+  category: string
+  action: string
+  username: string
+  route: string
+  status: number
+  success: boolean
+}
+
+export interface HubOverviewPushItem {
+  id: number
+  pushed_at: number
+  channel_id: number
+  channel_name: string
+  downstream: string
+  downstream_group: string
+  action: string
+  status: string
+  event: string
+  error_message: string
+}
+
+export interface HubOverviewSyncItem {
+  id: number
+  started_at: number
+  sync_type: string
+  status: string
+  target_count: number
+  failed_count: number
+  summary: string
+  error_message: string
+}
+
+export interface HubOverviewIncidents {
+  audit_critical_24h: number
+  audit_high_24h: number
+  push_failed_24h: number
+  push_retry_24h: number
+  push_success_24h: number
+  sync_failed_24h: number
+  sync_partial_24h: number
+  recent_audit_alerts: HubOverviewAuditItem[]
+  recent_push_failures: HubOverviewPushItem[]
+  recent_sync_issues: HubOverviewSyncItem[]
+}
+
+export interface HubOverviewData {
+  scope: 'all' | 'own'
+  quota_per_unit: number
+  channels: HubOverviewChannels
+  consumption: HubOverviewConsumption
+  channel_alerts: HubOverviewChannelAlert[]
+  dispatcher?: HubOverviewDispatcher
+  downstreams?: HubOverviewDownstream[]
+  incidents?: HubOverviewIncidents
+}
+
+export async function getHubOverview(signal?: AbortSignal) {
+  const response = await api.get<{
+    success: boolean
+    message?: string
+    data?: HubOverviewData
+  }>('/api/data/overview', { signal })
+  return response.data
+}
