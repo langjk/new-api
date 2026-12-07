@@ -29,6 +29,7 @@ import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 
 import { api } from '@/lib/api'
+import { useAuthStore } from '@/stores/auth-store'
 
 import type { ChannelUsageTotals } from '../../../api'
 import { DEFAULT_DASHBOARD_CHART_PREFERENCES } from '../../../constants'
@@ -192,6 +193,22 @@ test('ordinary users see the own-account scope notice and long names wrap', asyn
     })
   ).toHaveClass('whitespace-normal')
   client.clear()
+})
+test('a supplier sees its sub-accounts marked and the scope notice names them', async () => {
+  useAuthStore.getState().auth.setUser({ id: 1, username: 'alice', role: 10 })
+  const data = fixture({ all_users: false })
+  data.users[1].parent_id = 1
+  const client = show(data)
+  expect(
+    await screen.findByText(
+      'Channels owned by your account and your sub-accounts are included.'
+    )
+  ).toBeInTheDocument()
+  expect(screen.getByText(/Sub-account of ID 1/)).toHaveTextContent(
+    'zero · ID 2 · Sub-account of ID 1'
+  )
+  client.clear()
+  useAuthStore.setState(useAuthStore.getInitialState(), true)
 })
 test('stale windows keep history but suppress recent values', async () => {
   const now = Math.floor(Date.now() / 1000)

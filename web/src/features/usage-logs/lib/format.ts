@@ -496,6 +496,11 @@ const AUDIT_TEMPLATES: Record<string, string> = {
   'user.topup_complete': 'Completed top-up order for the user',
   'user.reset_passkey': 'Reset the user passkey',
   'user.oauth_unbind': 'Removed an OAuth binding for the user',
+  // Supplier sub-accounts
+  'sub_account.create': 'Created sub-account {{username}} (ID: {{id}})',
+  'sub_account.update': 'Updated sub-account {{username}} (ID: {{id}})',
+  'sub_account.manage':
+    'Performed {{action}} on sub-account {{username}} (ID: {{id}})',
   // System settings
   'option.update': 'Updated system setting {{key}}',
   'option.passkey_domains':

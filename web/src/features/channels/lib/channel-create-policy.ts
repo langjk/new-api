@@ -16,10 +16,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import {
-  CHANNEL_TYPE_OPTIONS,
-  CHANNEL_TYPE_TASK_PLUGIN,
-} from '../constants'
+import { CHANNEL_TYPE_OPTIONS, CHANNEL_TYPE_TASK_PLUGIN } from '../constants'
 import { CHANNEL_TYPE_ADVANCED_CUSTOM } from './advanced-custom'
 
 export type ChannelBaseURLMode = 'optional' | 'required' | 'forbidden'
@@ -38,6 +35,9 @@ export type ChannelCreatePolicy = {
 
 export const DEFAULT_CHANNEL_CREATE_MAX_BATCH_SIZE = 100
 export const MAX_CHANNEL_CREATE_MAX_BATCH_SIZE = 1000
+// Sub-accounts one supplier may open; 0 turns sub-account creation off.
+export const DEFAULT_MAX_SUB_ACCOUNTS = 10
+export const MAX_MAX_SUB_ACCOUNTS = 1000
 
 export const DEFAULT_CHANNEL_CREATE_PROVIDERS: ChannelProviderPolicy[] = [
   {
@@ -188,4 +188,3 @@ export function findChannelProviderPolicy(
 ): ChannelProviderPolicy | undefined {
   return policy?.providers.find((provider) => provider.type === channelType)
 }
-

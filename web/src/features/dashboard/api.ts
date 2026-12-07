@@ -115,6 +115,8 @@ export interface ChannelUsageGroup {
   user_id: number
   username: string
   display_name: string
+  /** On owner rows, the supplier that opened this sub-account. */
+  parent_id?: number
   source: string
   quota: number
   recent_quota: number

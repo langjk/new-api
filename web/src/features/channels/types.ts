@@ -79,6 +79,7 @@ export const channelSchema = z.object({
   key_duplicate: z.boolean().optional(),
   key_duplicate_ids: z.array(z.number().int().positive()).nullish(),
   key_duplicates: z.array(channelKeyDuplicateRefSchema).nullish(),
+  creator_id: z.number().int().nullish(),
   creator_username: z.string().nullish(),
   openai_organization: z.string().nullish(),
   test_model: z.string().nullish(),

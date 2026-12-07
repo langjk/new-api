@@ -31,6 +31,7 @@ import { toIntlLocale } from '@/i18n/languages'
 import { formatBillingCurrencyFromUSD } from '@/lib/currency'
 import { createServerError } from '@/lib/server-error-message'
 import { formatChartTime, type TimeGranularity } from '@/lib/time'
+import { useAuthStore } from '@/stores/auth-store'
 
 import {
   getChannelUsageTotals,
@@ -184,6 +185,9 @@ function UsageTable(props: {
               {props.users && (
                 <p className='text-muted-foreground text-xs'>
                   {row.username} · ID {row.user_id}
+                  {row.parent_id
+                    ? ` · ${t('Sub-account of ID {{id}}', { id: row.parent_id })}`
+                    : null}
                 </p>
               )}
             </div>
@@ -232,6 +236,7 @@ function UsageTable(props: {
 
 export function ChannelTotalsDashboard() {
   const { t, i18n } = useTranslation()
+  const viewerId = useAuthStore((s) => s.auth.user?.id)
   const [search, setSearch] = useState('')
   const [sort, setSort] = useState<'quota' | 'recent_quota'>('quota')
   const [chartRangeDays, setChartRangeDays] = useState<ChartRangeDays>(1)
@@ -315,6 +320,18 @@ export function ChannelTotalsDashboard() {
     0
   )
   const selected = data.users.find((row) => row.user_id === selectedUser)
+  const includesSubAccounts =
+    !data.all_users &&
+    viewerId !== undefined &&
+    data.users.some((row) => row.parent_id === viewerId)
+  let scopeNote = 'Only channels owned by your account are included.'
+  if (data.all_users) {
+    scopeNote =
+      'Administrators see all channel owners; users see only their own channels.'
+  } else if (includesSubAccounts) {
+    scopeNote =
+      'Channels owned by your account and your sub-accounts are included.'
+  }
   let primaryValue = money(total)
   let primaryDescription = `${t('Last sync')}: ${stamp(data.updated_at)}`
   if (period) {
@@ -375,11 +392,7 @@ export function ChannelTotalsDashboard() {
         />
       </div>
       <p role='status' className='text-muted-foreground text-sm'>
-        {t(
-          data.all_users
-            ? 'Administrators see all channel owners; users see only their own channels.'
-            : 'Only channels owned by your account are included.'
-        )}
+        {t(scopeNote)}
       </p>
       {data.error && (
         <p role='alert'>

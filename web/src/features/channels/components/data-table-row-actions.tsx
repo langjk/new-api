@@ -69,6 +69,7 @@ import {
   handleToggleChannelStatus,
   isChannelEnabled,
   isMultiKeyChannel,
+  isSubAccountChannel,
 } from '../lib'
 import type { Channel } from '../types'
 import { ChannelRowActionsLayoutContext } from './channel-row-actions-context'
@@ -99,6 +100,8 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
     ADMIN_PERMISSION_RESOURCES.CHANNEL,
     ADMIN_PERMISSION_ACTIONS.SENSITIVE_WRITE
   )
+  // A sub-account's channel offers only enable and disable to its parent.
+  const statusOnly = isSubAccountChannel(channel, currentUser)
 
   const handleEdit = () => {
     setCurrentRow(channel)
@@ -166,6 +169,34 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
     statusIcon = <PowerOff className='size-4' />
   }
 
+  const statusToggle = (
+    <Tooltip>
+      <TooltipTrigger
+        render={
+          <Button
+            variant='ghost'
+            size='icon-sm'
+            onClick={handleToggleStatus}
+            disabled={isTogglingStatus}
+            aria-label={isEnabled ? t('Disable') : t('Enable')}
+            className={
+              isEnabled
+                ? 'text-destructive hover:text-destructive'
+                : 'text-success hover:text-success'
+            }
+          />
+        }
+      >
+        {statusIcon}
+      </TooltipTrigger>
+      <TooltipContent>{isEnabled ? t('Disable') : t('Enable')}</TooltipContent>
+    </Tooltip>
+  )
+
+  if (statusOnly) {
+    return <div className='-ml-1.5 flex items-center gap-1'>{statusToggle}</div>
+  }
+
   return (
     <div className='-ml-1.5 flex items-center gap-1'>
       {layout !== 'card' && (
@@ -231,29 +262,7 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
         </Tooltip>
       )}
 
-      <Tooltip>
-        <TooltipTrigger
-          render={
-            <Button
-              variant='ghost'
-              size='icon-sm'
-              onClick={handleToggleStatus}
-              disabled={isTogglingStatus}
-              aria-label={isEnabled ? t('Disable') : t('Enable')}
-              className={
-                isEnabled
-                  ? 'text-destructive hover:text-destructive'
-                  : 'text-success hover:text-success'
-              }
-            />
-          }
-        >
-          {statusIcon}
-        </TooltipTrigger>
-        <TooltipContent>
-          {isEnabled ? t('Disable') : t('Enable')}
-        </TooltipContent>
-      </Tooltip>
+      {statusToggle}
 
       <DropdownMenu>
         <DropdownMenuTrigger

@@ -442,6 +442,7 @@ export type SecuritySettings = {
   'security_alert.quota_alert_threshold': number
   'channel_create_policy.providers': ChannelProviderPolicy[]
   'channel_create_policy.max_batch_size': number
+  'channel_create_policy.max_sub_accounts': number
 }
 
 export type UpstreamChannel = {

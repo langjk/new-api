@@ -36,6 +36,7 @@ import {
   ShieldCheck,
   Ticket,
   User,
+  UserCog,
   Users,
   Wallet,
   Workflow,
@@ -43,6 +44,7 @@ import {
 import { useTranslation } from 'react-i18next'
 
 import type { SidebarBadges, SidebarData } from '@/components/layout/types'
+import { canManageSubAccounts } from '@/features/sub-accounts/lib/permissions'
 import { ROLE } from '@/lib/roles'
 import { useAuthStore } from '@/stores/auth-store'
 
@@ -55,6 +57,7 @@ import { useAuthStore } from '@/stores/auth-store'
 export function useSidebarData(badges: SidebarBadges = {}): SidebarData {
   const { t } = useTranslation()
   const userRole = useAuthStore((s) => s.auth.user?.role)
+  const showSubAccounts = useAuthStore((s) => canManageSubAccounts(s.auth.user))
   const isSuperAdmin = Boolean(userRole && userRole >= ROLE.SUPER_ADMIN)
 
   return {
@@ -162,6 +165,16 @@ export function useSidebarData(badges: SidebarBadges = {}): SidebarData {
             url: '/channels',
             icon: Radio,
           },
+          // Top-level suppliers open sign-in accounts for their own suppliers.
+          ...(showSubAccounts
+            ? [
+                {
+                  title: t('Sub-accounts'),
+                  url: '/sub-accounts',
+                  icon: UserCog,
+                },
+              ]
+            : []),
           {
             title: t('Models'),
             url: '/models/metadata',

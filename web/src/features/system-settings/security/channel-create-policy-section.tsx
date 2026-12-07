@@ -43,7 +43,9 @@ import {
   CONFIGURABLE_NON_ROOT_CHANNEL_TYPE_OPTIONS,
   DEFAULT_CHANNEL_CREATE_MAX_BATCH_SIZE,
   DEFAULT_CHANNEL_CREATE_PROVIDERS,
+  DEFAULT_MAX_SUB_ACCOUNTS,
   MAX_CHANNEL_CREATE_MAX_BATCH_SIZE,
+  MAX_MAX_SUB_ACCOUNTS,
   isValidDomainSuffixRule,
   normalizeDomainSuffixRule,
   type ChannelBaseURLMode,
@@ -61,6 +63,7 @@ import { useUpdateOption } from '../hooks/use-update-option'
 export type ChannelCreatePolicySectionValues = {
   'channel_create_policy.providers': ChannelProviderPolicy[]
   'channel_create_policy.max_batch_size': number
+  'channel_create_policy.max_sub_accounts': number
 }
 
 type ChannelCreatePolicySectionProps = {
@@ -81,10 +84,25 @@ function toDrafts(providers: ChannelProviderPolicy[]): ProviderDraft[] {
   }))
 }
 
+// 0 is a valid limit (sub-account creation off), so only a missing value
+// falls back to the default.
+function subAccountLimitText(value: number | undefined): string {
+  return String(value ?? DEFAULT_MAX_SUB_ACCOUNTS)
+}
+
 function getProviderLabel(channelType: number): string {
   return (
     CHANNEL_TYPES[channelType as keyof typeof CHANNEL_TYPES] ??
     `Type #${channelType}`
+  )
+}
+
+function SettingsControlHeading(props: { title: string; description: string }) {
+  return (
+    <div className='space-y-1'>
+      <h4 className='text-sm font-medium'>{props.title}</h4>
+      <p className='text-muted-foreground text-xs'>{props.description}</p>
+    </div>
   )
 }
 
@@ -101,6 +119,11 @@ export function ChannelCreatePolicySection(
         DEFAULT_CHANNEL_CREATE_MAX_BATCH_SIZE
     )
   )
+  const [maxSubAccounts, setMaxSubAccounts] = useState<string>(() =>
+    subAccountLimitText(
+      props.defaultValues['channel_create_policy.max_sub_accounts']
+    )
+  )
   const [providers, setProviders] = useState<ProviderDraft[]>(() =>
     toDrafts(props.defaultValues['channel_create_policy.providers'])
   )
@@ -112,6 +135,11 @@ export function ChannelCreatePolicySection(
       String(
         props.defaultValues['channel_create_policy.max_batch_size'] ||
           DEFAULT_CHANNEL_CREATE_MAX_BATCH_SIZE
+      )
+    )
+    setMaxSubAccounts(
+      subAccountLimitText(
+        props.defaultValues['channel_create_policy.max_sub_accounts']
       )
     )
     setProviders(
@@ -144,7 +172,11 @@ export function ChannelCreatePolicySection(
 
   const handleAddProvider = () => {
     const typeNum = Number(selectedAddType)
-    if (!Number.isInteger(typeNum) || typeNum <= 0 || existingTypeSet.has(typeNum)) {
+    if (
+      !Number.isInteger(typeNum) ||
+      typeNum <= 0 ||
+      existingTypeSet.has(typeNum)
+    ) {
       return
     }
     setProviders((previous) => [
@@ -192,6 +224,7 @@ export function ChannelCreatePolicySection(
 
   const handleRestoreDefaults = () => {
     setMaxBatchSize(String(DEFAULT_CHANNEL_CREATE_MAX_BATCH_SIZE))
+    setMaxSubAccounts(String(DEFAULT_MAX_SUB_ACCOUNTS))
     setProviders(toDrafts(DEFAULT_CHANNEL_CREATE_PROVIDERS))
     setValidationError(null)
   }
@@ -208,6 +241,22 @@ export function ChannelCreatePolicySection(
       const msg = t('Batch limit must be an integer between 1 and {{max}}', {
         max: MAX_CHANNEL_CREATE_MAX_BATCH_SIZE,
       })
+      setValidationError(msg)
+      toast.error(msg)
+      return
+    }
+
+    const parsedSubAccounts = Number(maxSubAccounts.trim())
+    if (
+      maxSubAccounts.trim() === '' ||
+      !Number.isInteger(parsedSubAccounts) ||
+      parsedSubAccounts < 0 ||
+      parsedSubAccounts > MAX_MAX_SUB_ACCOUNTS
+    ) {
+      const msg = t(
+        'Sub-account limit must be an integer between 0 and {{max}}',
+        { max: MAX_MAX_SUB_ACCOUNTS }
+      )
       setValidationError(msg)
       toast.error(msg)
       return
@@ -266,10 +315,22 @@ export function ChannelCreatePolicySection(
     )
 
     const updates: Array<{ key: string; value: string | number }> = []
-    if (parsedBatch !== props.defaultValues['channel_create_policy.max_batch_size']) {
+    if (
+      parsedBatch !==
+      props.defaultValues['channel_create_policy.max_batch_size']
+    ) {
       updates.push({
         key: 'channel_create_policy.max_batch_size',
         value: parsedBatch,
+      })
+    }
+    if (
+      parsedSubAccounts !==
+      props.defaultValues['channel_create_policy.max_sub_accounts']
+    ) {
+      updates.push({
+        key: 'channel_create_policy.max_sub_accounts',
+        value: parsedSubAccounts,
       })
     }
     if (nextProvidersJSON !== prevProvidersJSON) {
@@ -301,12 +362,13 @@ export function ChannelCreatePolicySection(
           saveLabel='Save channel creation policy'
         />
 
-        <SettingsControlGroup
-          title={t('Batch Creation Limit')}
-          description={t(
-            'Maximum number of channels a non-root administrator can create in a single batch submission.'
-          )}
-        >
+        <SettingsControlGroup>
+          <SettingsControlHeading
+            title={t('Batch Creation Limit')}
+            description={t(
+              'Maximum number of channels a non-root administrator can create in a single batch submission.'
+            )}
+          />
           <div className='max-w-xs space-y-2'>
             <Label htmlFor='channel-create-max-batch'>
               {t('Max channels per batch')}
@@ -325,12 +387,38 @@ export function ChannelCreatePolicySection(
           </div>
         </SettingsControlGroup>
 
-        <SettingsControlGroup
-          title={t('Allowed Providers & Base URL Rules')}
-          description={t(
-            'Only whitelisted providers are available to non-root administrators. Non-root custom Base URLs must use HTTPS and match one of the configured domain suffixes.'
-          )}
-        >
+        <SettingsControlGroup>
+          <SettingsControlHeading
+            title={t('Supplier Sub-accounts')}
+            description={t(
+              'Maximum number of sub-accounts each top-level supplier administrator can open for its own suppliers. Suppliers also need the Manage sub-accounts permission. Set 0 to stop new sub-accounts.'
+            )}
+          />
+          <div className='max-w-xs space-y-2'>
+            <Label htmlFor='channel-create-max-sub-accounts'>
+              {t('Max sub-accounts per supplier')}
+            </Label>
+            <Input
+              id='channel-create-max-sub-accounts'
+              type='number'
+              min={0}
+              max={MAX_MAX_SUB_ACCOUNTS}
+              value={maxSubAccounts}
+              onChange={(event) => {
+                setMaxSubAccounts(event.target.value)
+                setValidationError(null)
+              }}
+            />
+          </div>
+        </SettingsControlGroup>
+
+        <SettingsControlGroup>
+          <SettingsControlHeading
+            title={t('Allowed Providers & Base URL Rules')}
+            description={t(
+              'Only whitelisted providers are available to non-root administrators. Non-root custom Base URLs must use HTTPS and match one of the configured domain suffixes.'
+            )}
+          />
           <div className='flex flex-wrap items-center gap-2'>
             <div className='min-w-56 flex-1 sm:max-w-xs'>
               <Select
@@ -407,7 +495,10 @@ export function ChannelCreatePolicySection(
                       <div className='flex items-center gap-2.5'>
                         <ChannelTypeLogo type={provider.type} size={20} />
                         <span className='text-sm font-semibold'>{label}</span>
-                        <Badge variant='secondary' className='font-mono text-xs'>
+                        <Badge
+                          variant='secondary'
+                          className='font-mono text-xs'
+                        >
                           #{provider.type}
                         </Badge>
                       </div>
@@ -492,4 +583,3 @@ export function ChannelCreatePolicySection(
     </SettingsSection>
   )
 }
-

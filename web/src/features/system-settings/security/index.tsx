@@ -19,6 +19,7 @@ For commercial licensing, please contact support@quantumnous.com
 import {
   DEFAULT_CHANNEL_CREATE_MAX_BATCH_SIZE,
   DEFAULT_CHANNEL_CREATE_PROVIDERS,
+  DEFAULT_MAX_SUB_ACCOUNTS,
 } from '@/features/channels/lib/channel-create-policy'
 
 import { SettingsPage } from '../components/settings-page'
@@ -61,6 +62,7 @@ const defaultSecuritySettings: SecuritySettings = {
   'security_alert.quota_alert_threshold': 5000000,
   'channel_create_policy.providers': DEFAULT_CHANNEL_CREATE_PROVIDERS,
   'channel_create_policy.max_batch_size': DEFAULT_CHANNEL_CREATE_MAX_BATCH_SIZE,
+  'channel_create_policy.max_sub_accounts': DEFAULT_MAX_SUB_ACCOUNTS,
 }
 
 export function SecuritySettings() {

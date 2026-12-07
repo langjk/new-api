@@ -18,6 +18,7 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { formatCurrencyFromUSD, formatQuotaWithCurrency } from '@/lib/currency'
 import { formatTimestampToDate } from '@/lib/format'
+import { ROLE } from '@/lib/roles'
 
 import {
   CHANNEL_STATUS_CONFIG,
@@ -161,6 +162,19 @@ export function isChannelEnabled(channel: Channel): boolean {
  */
 export function isMultiKeyChannel(channel: Channel): boolean {
   return channel.channel_info?.is_multi_key || false
+}
+
+/**
+ * True when a supplier admin views a channel uploaded by one of its
+ * sub-accounts. The supplier may only enable or disable such a channel; the
+ * server rejects every other change. Root manages every channel.
+ */
+export function isSubAccountChannel(
+  channel: Pick<Channel, 'creator_id'>,
+  viewer: { id: number; role: number } | null | undefined
+): boolean {
+  if (!viewer || viewer.role >= ROLE.SUPER_ADMIN) return false
+  return channel.creator_id != null && channel.creator_id !== viewer.id
 }
 
 // ============================================================================

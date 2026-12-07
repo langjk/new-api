@@ -127,6 +127,8 @@ const SECURITY_SECTIONS = [
             settings['channel_create_policy.providers'],
           'channel_create_policy.max_batch_size':
             settings['channel_create_policy.max_batch_size'],
+          'channel_create_policy.max_sub_accounts':
+            settings['channel_create_policy.max_sub_accounts'],
         }}
       />
     ),
