@@ -2222,6 +2222,7 @@
     "Disable Two-Factor Authentication": "Vô hiệu hóa Xác thực hai yếu tố",
     "disabled": "vô hiệu hóa",
     "Disabled": "Đã tắt",
+    "Disabled (skip dashboard sync)": "Tắt (bỏ qua đồng bộ bảng điều khiển)",
     "Disabled {{count}} keys": "Đã tắt {{count}} khóa",
     "Disabled all channels with tag: {{tag}}": "Đã tắt tất cả kênh với nhãn: {{tag}}",
     "Disabled at": "Disabled at",

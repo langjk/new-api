@@ -640,7 +640,7 @@ func RunDashboardSyncWithReport(ctx context.Context, cfg model.DispatchConfig) (
 
 	enabled := make([]model.DispatchDownstreamConfig, 0, len(cfg.Downstreams))
 	for _, ds := range cfg.Downstreams {
-		if ds.Enabled {
+		if ds.Enabled && ds.StatisticsMode != "none" {
 			enabled = append(enabled, ds)
 		}
 	}

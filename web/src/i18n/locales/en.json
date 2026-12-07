@@ -2222,6 +2222,7 @@
     "Disable Two-Factor Authentication": "Disable Two-Factor Authentication",
     "disabled": "disabled",
     "Disabled": "Disabled",
+    "Disabled (skip dashboard sync)": "Disabled (skip dashboard sync)",
     "Disabled {{count}} keys": "Disabled {{count}} keys",
     "Disabled all channels with tag: {{tag}}": "Disabled all channels with tag: {{tag}}",
     "Disabled at": "Disabled at",

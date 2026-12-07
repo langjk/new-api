@@ -2222,6 +2222,7 @@
     "Disable Two-Factor Authentication": "禁用双重身份验证",
     "disabled": "已禁用",
     "Disabled": "已禁用",
+    "Disabled (skip dashboard sync)": "禁用（跳过看板同步）",
     "Disabled {{count}} keys": "已禁用 {{count}} 个密钥",
     "Disabled all channels with tag: {{tag}}": "已禁用标签「{{tag}}」下的所有渠道",
     "Disabled at": "禁用时间",

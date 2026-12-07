@@ -2222,6 +2222,7 @@
     "Disable Two-Factor Authentication": "二要素認証を無効にする",
     "disabled": "無効",
     "Disabled": "無効",
+    "Disabled (skip dashboard sync)": "無効（ダッシュボード同期をスキップ）",
     "Disabled {{count}} keys": "{{count}} 個のキーを無効にしました",
     "Disabled all channels with tag: {{tag}}": "タグ「{{tag}}」の全チャネルを無効にしました",
     "Disabled at": "Disabled at",

@@ -1409,7 +1409,15 @@ func (r *Runner) scheduleUsageSync(ctx context.Context, cfg model.DispatchConfig
 		started := time.Now()
 		targets := r.collectUsageTargets(cfg, false)
 		snapshot := r.fetchUsageBatch(ctx, cfg, targets, 4)
+		if ctx.Err() != nil {
+			common.SysLog(common.LogText("dispatcher usage sync cancelled due to shutdown"))
+			return
+		}
 		report, err := r.UsageSync(ctx, cfg, false, snapshot)
+		if ctx.Err() != nil || errors.Is(err, context.Canceled) {
+			common.SysLog(common.LogText("dispatcher usage sync cancelled due to shutdown"))
+			return
+		}
 		r.recordUsageSyncLog(model.DispatchSyncTypeUsage, model.DispatchSyncTriggerScheduled, started, report, err)
 		if err != nil {
 			common.SysError(common.LogText("dispatcher usage sync error: %s", err.Error()))
@@ -1491,7 +1499,15 @@ func (r *Runner) scheduleManUsageSync(ctx context.Context, cfg model.DispatchCon
 
 		started := time.Now()
 		snapshot := r.fetchUsageBatch(ctx, cfg, batch, 1)
+		if ctx.Err() != nil {
+			common.SysLog(common.LogText("dispatcher man usage sync cancelled due to shutdown"))
+			return
+		}
 		report, err := r.UsageSync(ctx, cfg, false, snapshot)
+		if ctx.Err() != nil || errors.Is(err, context.Canceled) {
+			common.SysLog(common.LogText("dispatcher man usage sync cancelled due to shutdown"))
+			return
+		}
 		r.recordUsageSyncLog(model.DispatchSyncTypeManUsage, model.DispatchSyncTriggerScheduled, started, report, err)
 		if err != nil {
 			common.SysError(common.LogText("dispatcher man usage sync error: %s", err.Error()))
@@ -1590,9 +1606,19 @@ func (r *Runner) fetchUsageBatch(ctx context.Context, cfg model.DispatchConfig, 
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, max(1, workers))
 	for _, t := range targets {
+		if ctx.Err() != nil {
+			break
+		}
 		wg.Go(func() {
-			sem <- struct{}{}
-			defer func() { <-sem }()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				return
+			}
+			if ctx.Err() != nil {
+				return
+			}
 			var res ChannelStatsFetch
 			if client, err := r.getUsageClient(cfg, t.downstream); err == nil {
 				res = client.FetchChannelStats(ctx, t.remoteID)
@@ -1796,6 +1822,9 @@ func deletedChannelDisabledStats(prevQuota *int64, prevBanReason *string, prevBa
 
 func (r *Runner) UsageSync(ctx context.Context, cfg model.DispatchConfig, force bool, snapshot map[usageTarget]ChannelStatsFetch) (UsageSyncReport, error) {
 	report := UsageSyncReport{}
+	if err := ctx.Err(); err != nil {
+		return report, err
+	}
 	syncedAt := time.Now().Unix()
 	dsMap := cfg.DownstreamMap()
 	enabledDS := make(map[string]bool)
@@ -2338,6 +2367,10 @@ func (r *Runner) startDashboardSync(ctx context.Context, cfg model.DispatchConfi
 		}()
 		started := time.Now()
 		report, err := RunDashboardSyncWithReport(ctx, cfg)
+		if ctx.Err() != nil || errors.Is(err, context.Canceled) {
+			common.SysLog(common.LogText("dispatcher dashboard sync cancelled due to shutdown"))
+			return
+		}
 		r.recordDashboardSyncLog(model.DispatchSyncTriggerScheduled, started, report, err)
 		if err != nil {
 			common.SysError(common.LogText("dispatcher dashboard sync error: %s", err.Error()))

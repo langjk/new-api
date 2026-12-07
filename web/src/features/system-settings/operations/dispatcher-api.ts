@@ -30,7 +30,7 @@ export type DispatcherDownstreamConfig = {
   enabled: boolean
   proxy: string
   overrides?: Record<string, unknown>
-  statistics_mode: 'data' | 'log_stat'
+  statistics_mode: 'data' | 'log_stat' | 'none'
 }
 
 export type DispatcherExactRoute = {

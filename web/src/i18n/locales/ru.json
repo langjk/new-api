@@ -2222,6 +2222,7 @@
     "Disable Two-Factor Authentication": "Отключить двухфакторную аутентификацию",
     "disabled": "отключено",
     "Disabled": "Отключено",
+    "Disabled (skip dashboard sync)": "Отключено (пропустить дашборд)",
     "Disabled {{count}} keys": "Отключено ключей: {{count}}",
     "Disabled all channels with tag: {{tag}}": "Все каналы с тегом {{tag}} отключены",
     "Disabled at": "Disabled at",

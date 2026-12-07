@@ -31,7 +31,7 @@ type DispatchDownstreamConfig struct {
 	Enabled         bool           `json:"enabled"`
 	Proxy           string         `json:"proxy"`
 	Overrides       map[string]any `json:"overrides,omitempty"`
-	StatisticsMode  string         `json:"statistics_mode"` // data | log_stat
+	StatisticsMode  string         `json:"statistics_mode"` // data | log_stat | none
 }
 
 type DispatchExactRoute struct {
@@ -245,7 +245,7 @@ func validateDispatchConfig(cfg *DispatchConfig) error {
 		if ds.AuthMode != "token" && ds.AuthMode != "bearer" && ds.AuthMode != "cookie" {
 			return ErrDispatchConfigInvalid
 		}
-		if ds.StatisticsMode != "data" && ds.StatisticsMode != "log_stat" {
+		if ds.StatisticsMode != "data" && ds.StatisticsMode != "log_stat" && ds.StatisticsMode != "none" {
 			return ErrDispatchConfigInvalid
 		}
 		if ds.Proxy != "" {

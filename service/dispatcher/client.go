@@ -180,6 +180,9 @@ func SafeFailure(err error) string {
 	if errors.As(err, &de) {
 		return de.Message
 	}
+	if errors.Is(err, context.Canceled) {
+		return "任务已取消"
+	}
 	if errors.Is(err, context.DeadlineExceeded) {
 		return "请求超时"
 	}
@@ -400,7 +403,8 @@ func (c *DownstreamClient) FindDispatchChannel(ctx context.Context, name string,
 		return nil, err
 	}
 	if resp.StatusCode >= 400 {
-		return nil, newDispatchError(fmt.Sprintf("HTTP %d（%s）", resp.StatusCode, httpStatusHint(resp.StatusCode)))
+		msg, _ := formatHTTPError(resp.StatusCode, data)
+		return nil, newDispatchError(msg)
 	}
 	var body map[string]any
 	if err := common.Unmarshal(data, &body); err != nil || body == nil {
@@ -473,7 +477,8 @@ func (c *DownstreamClient) GetGroups(ctx context.Context) ([]string, error) {
 		return nil, err
 	}
 	if resp.StatusCode >= 400 {
-		return nil, newDispatchError(fmt.Sprintf("HTTP %d（%s）", resp.StatusCode, httpStatusHint(resp.StatusCode)))
+		msg, _ := formatHTTPError(resp.StatusCode, data)
+		return nil, newDispatchError(msg)
 	}
 	var body struct {
 		Success bool     `json:"success"`
@@ -531,6 +536,23 @@ func sanitizeRemoteMessage(raw string) string {
 	return truncateString(cleaned, 160)
 }
 
+func formatHTTPError(statusCode int, data []byte) (string, bool) {
+	base := fmt.Sprintf("HTTP %d（%s）", statusCode, httpStatusHint(statusCode))
+	notFound := false
+	var errBody map[string]any
+	if common.Unmarshal(data, &errBody) == nil && errBody != nil {
+		if statusCode == http.StatusNotFound {
+			notFound = true
+		}
+		if msg, _ := errBody["message"].(string); msg != "" {
+			if cleaned := sanitizeRemoteMessage(msg); cleaned != "" {
+				return base + ": " + cleaned, notFound
+			}
+		}
+	}
+	return base, notFound
+}
+
 func (c *DownstreamClient) GetChannelStats(ctx context.Context, channelID int) *ChannelStats {
 	return c.FetchChannelStats(ctx, channelID).Stats
 }
@@ -544,16 +566,7 @@ func (c *DownstreamClient) FetchChannelStats(ctx context.Context, channelID int)
 		if err != nil {
 			warn = SafeFailure(err)
 		} else {
-			warn = fmt.Sprintf("HTTP %d（%s）", resp.StatusCode, httpStatusHint(resp.StatusCode))
-			if resp.StatusCode == http.StatusNotFound {
-				var errBody map[string]any
-				if common.Unmarshal(data, &errBody) == nil && errBody != nil {
-					if msg, _ := errBody["message"].(string); msg != "" {
-						warn = fmt.Sprintf("HTTP 404: %s", sanitizeRemoteMessage(msg))
-					}
-					notFound = true
-				}
-			}
+			warn, notFound = formatHTTPError(resp.StatusCode, data)
 		}
 		if c.supplierQuota {
 			c.usageMu.Lock()
@@ -946,7 +959,8 @@ func (c *DownstreamClient) GetHourlyData(ctx context.Context, start int64, end i
 		return nil, err
 	}
 	if resp.StatusCode >= 400 {
-		return nil, newDispatchError(fmt.Sprintf("HTTP %d（%s）", resp.StatusCode, httpStatusHint(resp.StatusCode)))
+		msg, _ := formatHTTPError(resp.StatusCode, data)
+		return nil, newDispatchError(msg)
 	}
 	var body struct {
 		Success bool                  `json:"success"`
@@ -975,7 +989,8 @@ func (c *DownstreamClient) GetLogStatQuota(ctx context.Context, start int64, end
 		return 0, err
 	}
 	if resp.StatusCode >= 400 {
-		return 0, newDispatchError(fmt.Sprintf("HTTP %d（%s）", resp.StatusCode, httpStatusHint(resp.StatusCode)))
+		msg, _ := formatHTTPError(resp.StatusCode, data)
+		return 0, newDispatchError(msg)
 	}
 	var body map[string]any
 	if err := common.Unmarshal(data, &body); err != nil || body == nil {

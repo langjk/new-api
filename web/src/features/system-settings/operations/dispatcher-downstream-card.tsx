@@ -246,6 +246,9 @@ export function DispatcherDownstreamCard(props: DispatcherDownstreamCardProps) {
             <NativeSelectOption value='log_stat'>
               {t('Log summary (/api/log/stat)')}
             </NativeSelectOption>
+            <NativeSelectOption value='none'>
+              {t('Disabled (skip dashboard sync)')}
+            </NativeSelectOption>
           </NativeSelect>
         </div>
         <div className='space-y-1.5'>

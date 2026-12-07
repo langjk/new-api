@@ -969,4 +969,40 @@ func TestDeadSyncBackoffFairQuotaNotFoundFinalizeAndMutex(t *testing.T) {
 	assert.Equal(t, 0, overflow)
 	assert.Equal(t, int64(50000), totals[31])
 	assert.Equal(t, int64(50000), totals[41])
+
+	// Cancelled context returns clean message and skips UsageSync writes.
+	assert.Equal(t, "任务已取消", SafeFailure(context.Canceled))
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, err = runner.UsageSync(canceledCtx, savedCfg, false, nil)
+	assert.ErrorIs(t, err, context.Canceled)
+
+	// HTTP 403 JSON error message is preserved cleanly by FetchChannelStats & GetHourlyData.
+	denyClient := makeClient("http://deny.local", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+		raw, _ := common.Marshal(map[string]any{"success": false, "message": "该访问令牌不允许从当前 IP 使用"})
+		_, _ = w.Write(raw)
+	})
+	fetchRes := denyClient.FetchChannelStats(context.Background(), 999)
+	assert.Nil(t, fetchRes.Stats)
+	assert.Contains(t, fetchRes.Error, "HTTP 403")
+	assert.Contains(t, fetchRes.Error, "该访问令牌不允许从当前 IP 使用")
+
+	_, dashErr := denyClient.GetHourlyData(context.Background(), now-3600, now)
+	require.Error(t, dashErr)
+	assert.Contains(t, SafeFailure(dashErr), "HTTP 403")
+	assert.Contains(t, SafeFailure(dashErr), "该访问令牌不允许从当前 IP 使用")
+
+	// statistics_mode="none" is valid and skipped during dashboard sync.
+	skipCfg := savedCfg
+	skipCfg.Downstreams = []model.DispatchDownstreamConfig{
+		{Name: "man", BaseURL: "http://man.local", AuthMode: "token", Token: "t", UserID: "1", Enabled: true, StatisticsMode: "none"},
+	}
+	skipCfg.RoutePrefixes = map[string]string{"man": "man"}
+	savedSkip, err := model.SaveDispatchConfig(skipCfg, false)
+	require.NoError(t, err)
+	dashReport, err := RunDashboardSyncWithReport(context.Background(), savedSkip)
+	require.NoError(t, err)
+	assert.Equal(t, 0, dashReport.SiteTotal)
+	assert.Equal(t, 0, dashReport.SiteFailed)
 }
