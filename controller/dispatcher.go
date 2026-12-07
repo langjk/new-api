@@ -274,6 +274,131 @@ func GetDispatcherChannelSyncLogs(c *gin.Context) {
 	})
 }
 
+func GetDispatcherPushLogs(c *gin.Context) {
+	if c.GetInt("role") < common.RoleRootUser {
+		common.ApiErrorStatus(c, http.StatusForbidden, common.NewMessage("Unauthorized, insufficient privileges"))
+		return
+	}
+	filter := model.DispatchPushLogFilter{
+		Action:          strings.TrimSpace(c.Query("action")),
+		Event:           strings.TrimSpace(c.Query("event")),
+		Status:          strings.TrimSpace(c.Query("status")),
+		TriggerSource:   strings.TrimSpace(c.Query("trigger_source")),
+		Downstream:      strings.TrimSpace(c.Query("downstream")),
+		DownstreamGroup: strings.TrimSpace(c.Query("downstream_group")),
+		Keyword:         strings.TrimSpace(c.Query("keyword")),
+	}
+	switch filter.Action {
+	case "",
+		model.DispatchPushActionCreate,
+		model.DispatchPushActionUpdateGroup,
+		model.DispatchPushActionRepush,
+		model.DispatchPushActionBind:
+	default:
+		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid parameters"))
+		return
+	}
+	switch filter.Event {
+	case "",
+		model.DispatchPushEventCreated,
+		model.DispatchPushEventDeduplicated,
+		model.DispatchPushEventRecovered,
+		model.DispatchPushEventGroupUpdated,
+		model.DispatchPushEventRepushReset,
+		model.DispatchPushEventBound,
+		model.DispatchPushEventRetry,
+		model.DispatchPushEventExhausted,
+		model.DispatchPushEventArchived,
+		model.DispatchPushEventBindFailed:
+	default:
+		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid parameters"))
+		return
+	}
+	switch filter.Status {
+	case "",
+		model.DispatchPushStatusSuccess,
+		model.DispatchPushStatusRetry,
+		model.DispatchPushStatusFailed,
+		model.DispatchPushStatusSkipped:
+	default:
+		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid parameters"))
+		return
+	}
+	switch filter.TriggerSource {
+	case "", model.DispatchSyncTriggerScheduled, model.DispatchSyncTriggerManual:
+	default:
+		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid parameters"))
+		return
+	}
+	if len(filter.Downstream) > 64 || len(filter.DownstreamGroup) > 191 || len(filter.Keyword) > 128 {
+		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid parameters"))
+		return
+	}
+	if raw := strings.TrimSpace(c.Query("channel_id")); raw != "" {
+		v, err := strconv.Atoi(raw)
+		if err != nil || v <= 0 {
+			common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid parameters"))
+			return
+		}
+		filter.ChannelId = v
+	}
+	if raw := strings.TrimSpace(c.Query("remote_channel_id")); raw != "" {
+		v, err := strconv.Atoi(raw)
+		if err != nil || v <= 0 {
+			common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid parameters"))
+			return
+		}
+		filter.RemoteChannelId = v
+	}
+	if raw := strings.TrimSpace(c.Query("start_timestamp")); raw != "" {
+		v, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || v < 0 {
+			common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid parameters"))
+			return
+		}
+		filter.StartTime = v
+	}
+	if raw := strings.TrimSpace(c.Query("end_timestamp")); raw != "" {
+		v, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || v < 0 {
+			common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid parameters"))
+			return
+		}
+		filter.EndTime = v
+	}
+	if filter.StartTime > 0 && filter.EndTime > 0 && filter.StartTime > filter.EndTime {
+		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid parameters"))
+		return
+	}
+
+	pageInfo := common.GetPageQuery(c)
+	pageSize := min(pageInfo.GetPageSize(), 100)
+	pageInfo.PageSize = pageSize
+	items, total, summary, err := model.GetDispatchPushLogs(filter, pageInfo.GetStartIdx(), pageSize)
+	if err != nil {
+		common.ApiErrorStatus(c, http.StatusInternalServerError, common.NewMessage("Failed to load push logs"))
+		return
+	}
+
+	downstreams := make([]string, 0)
+	if cfg, cfgErr := model.GetDispatchConfig(); cfgErr == nil {
+		for _, ds := range cfg.Downstreams {
+			if ds.Name != "" {
+				downstreams = append(downstreams, ds.Name)
+			}
+		}
+	}
+
+	common.ApiSuccess(c, gin.H{
+		"page":        pageInfo.Page,
+		"page_size":   pageSize,
+		"total":       total,
+		"items":       items,
+		"summary":     summary,
+		"downstreams": downstreams,
+	})
+}
+
 func TriggerDispatcherAction(c *gin.Context) {
 	var req struct {
 		Action string `json:"action"`

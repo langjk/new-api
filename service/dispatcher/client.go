@@ -23,11 +23,14 @@ import (
 )
 
 type CreateResult struct {
-	OK        bool
-	RemoteID  *int
-	Message   string
-	Retryable bool
-	Uncertain bool
+	OK           bool
+	RemoteID     *int
+	Message      string
+	Retryable    bool
+	Uncertain    bool
+	HTTPStatus   int
+	LatencyMs    int64
+	ResponseBody any
 }
 
 type GatewaySummaryFetch struct {
@@ -961,6 +964,7 @@ func (c *DownstreamClient) fetchGatewaySummary(ctx context.Context, channelID in
 }
 
 func (c *DownstreamClient) UpdateChannelGroup(ctx context.Context, channelID int, downstreamGroup string) CreateResult {
+	started := time.Now()
 	payload := map[string]any{
 		"id":     channelID,
 		"group":  downstreamGroup,
@@ -971,64 +975,154 @@ func (c *DownstreamClient) UpdateChannelGroup(ctx context.Context, channelID int
 		return CreateResult{OK: false, Message: "序列化改组请求失败", Retryable: false}
 	}
 	resp, data, err := c.doRequest(ctx, http.MethodPut, c.baseURL+"/api/channel/", raw, 30*time.Second)
+	latencyMs := max(0, time.Since(started).Milliseconds())
 	if err != nil {
-		return CreateResult{OK: false, Message: "网络错误：" + SafeFailure(err), Retryable: true}
+		return CreateResult{OK: false, Message: "网络错误：" + SafeFailure(err), Retryable: true, LatencyMs: latencyMs}
 	}
-	if resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests {
-		return CreateResult{OK: false, Message: fmt.Sprintf("HTTP %d（%s）", resp.StatusCode, httpStatusHint(resp.StatusCode)), Retryable: true}
+	httpStatus := resp.StatusCode
+	if httpStatus >= 500 || httpStatus == http.StatusTooManyRequests {
+		return CreateResult{
+			OK:           false,
+			Message:      fmt.Sprintf("HTTP %d（%s）", httpStatus, httpStatusHint(httpStatus)),
+			Retryable:    true,
+			HTTPStatus:   httpStatus,
+			LatencyMs:    latencyMs,
+			ResponseBody: sanitizeRawResponseBody(data),
+		}
 	}
-	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
-		return CreateResult{OK: false, Message: fmt.Sprintf("意外重定向 HTTP %d", resp.StatusCode), Retryable: false}
+	if httpStatus >= 300 && httpStatus < 400 {
+		return CreateResult{
+			OK:           false,
+			Message:      fmt.Sprintf("意外重定向 HTTP %d", httpStatus),
+			Retryable:    false,
+			HTTPStatus:   httpStatus,
+			LatencyMs:    latencyMs,
+			ResponseBody: sanitizeRawResponseBody(data),
+		}
 	}
 	var body map[string]any
 	if err := common.Unmarshal(data, &body); err != nil || body == nil {
-		return CreateResult{OK: false, Message: fmt.Sprintf("非 JSON 响应 HTTP %d", resp.StatusCode), Retryable: false}
+		return CreateResult{
+			OK:           false,
+			Message:      fmt.Sprintf("非 JSON 响应 HTTP %d", httpStatus),
+			Retryable:    false,
+			HTTPStatus:   httpStatus,
+			LatencyMs:    latencyMs,
+			ResponseBody: sanitizeRawResponseBody(data),
+		}
 	}
+	sanitizedBody := sanitizeDownstreamValue(body, "", 0)
 	if ok, _ := body["success"].(bool); ok {
 		rid := channelID
 		msg, _ := body["message"].(string)
-		return CreateResult{OK: true, RemoteID: &rid, Message: msg}
+		return CreateResult{
+			OK:           true,
+			RemoteID:     &rid,
+			Message:      msg,
+			HTTPStatus:   httpStatus,
+			LatencyMs:    latencyMs,
+			ResponseBody: sanitizedBody,
+		}
 	}
 	msg, _ := body["message"].(string)
-	retryable := resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden
-	return CreateResult{OK: false, Message: "下游拒绝：" + truncateString(msg, 300), Retryable: retryable}
+	retryable := httpStatus == http.StatusUnauthorized || httpStatus == http.StatusForbidden
+	return CreateResult{
+		OK:           false,
+		Message:      "下游拒绝：" + truncateString(msg, 300),
+		Retryable:    retryable,
+		HTTPStatus:   httpStatus,
+		LatencyMs:    latencyMs,
+		ResponseBody: sanitizedBody,
+	}
 }
 
 func (c *DownstreamClient) CreateChannel(ctx context.Context, payload map[string]any, gatewayFallback bool) CreateResult {
+	started := time.Now()
 	raw, err := common.Marshal(payload)
 	if err != nil {
 		return CreateResult{OK: false, Message: "序列化创建请求失败", Retryable: false, Uncertain: false}
 	}
 	resp, data, err := c.doRequest(ctx, http.MethodPost, c.baseURL+"/api/channel/", raw, 60*time.Second)
+	latencyMs := max(0, time.Since(started).Milliseconds())
 	if err != nil {
-		return CreateResult{OK: false, Message: SafeFailure(err), Retryable: true, Uncertain: true}
+		return CreateResult{OK: false, Message: SafeFailure(err), Retryable: true, Uncertain: true, LatencyMs: latencyMs}
 	}
-	if resp.StatusCode >= 500 {
-		return CreateResult{OK: false, Message: fmt.Sprintf("creation HTTP %d; outcome unknown", resp.StatusCode), Retryable: true, Uncertain: true}
+	httpStatus := resp.StatusCode
+	if httpStatus >= 500 {
+		return CreateResult{
+			OK:           false,
+			Message:      fmt.Sprintf("creation HTTP %d; outcome unknown", httpStatus),
+			Retryable:    true,
+			Uncertain:    true,
+			HTTPStatus:   httpStatus,
+			LatencyMs:    latencyMs,
+			ResponseBody: sanitizeRawResponseBody(data),
+		}
 	}
-	switch resp.StatusCode {
+	switch httpStatus {
 	case 301, 302, 307, 308, 401, 403, 429:
-		retryable := resp.StatusCode == 401 || resp.StatusCode == 403 || resp.StatusCode == 429
-		return CreateResult{OK: false, Message: fmt.Sprintf("creation rejected: HTTP %d", resp.StatusCode), Retryable: retryable, Uncertain: false}
+		retryable := httpStatus == 401 || httpStatus == 403 || httpStatus == 429
+		return CreateResult{
+			OK:           false,
+			Message:      fmt.Sprintf("creation rejected: HTTP %d", httpStatus),
+			Retryable:    retryable,
+			Uncertain:    false,
+			HTTPStatus:   httpStatus,
+			LatencyMs:    latencyMs,
+			ResponseBody: sanitizeRawResponseBody(data),
+		}
 	}
 	var body map[string]any
 	if err := common.Unmarshal(data, &body); err != nil || body == nil {
-		return CreateResult{OK: false, Message: fmt.Sprintf("invalid creation response: HTTP %d", resp.StatusCode), Retryable: false, Uncertain: true}
+		return CreateResult{
+			OK:           false,
+			Message:      fmt.Sprintf("invalid creation response: HTTP %d", httpStatus),
+			Retryable:    false,
+			Uncertain:    true,
+			HTTPStatus:   httpStatus,
+			LatencyMs:    latencyMs,
+			ResponseBody: sanitizeRawResponseBody(data),
+		}
 	}
+	sanitizedBody := sanitizeDownstreamValue(body, "", 0)
 	successVal, hasSuccess := body["success"]
 	if !hasSuccess {
-		return CreateResult{OK: false, Message: "creation response has no success flag", Retryable: false, Uncertain: true}
+		return CreateResult{
+			OK:           false,
+			Message:      "creation response has no success flag",
+			Retryable:    false,
+			Uncertain:    true,
+			HTTPStatus:   httpStatus,
+			LatencyMs:    latencyMs,
+			ResponseBody: sanitizedBody,
+		}
 	}
 	successBool, isBool := successVal.(bool)
 	if !isBool {
-		return CreateResult{OK: false, Message: "creation response has no success flag", Retryable: false, Uncertain: true}
+		return CreateResult{
+			OK:           false,
+			Message:      "creation response has no success flag",
+			Retryable:    false,
+			Uncertain:    true,
+			HTTPStatus:   httpStatus,
+			LatencyMs:    latencyMs,
+			ResponseBody: sanitizedBody,
+		}
 	}
 	if successBool {
 		rid := extractRemoteID(body["data"])
 		if rid == nil {
 			rid = extractRemoteID(body)
 		}
-		return CreateResult{OK: true, RemoteID: rid, Retryable: false, Uncertain: false}
+		return CreateResult{
+			OK:           true,
+			RemoteID:     rid,
+			Retryable:    false,
+			Uncertain:    false,
+			HTTPStatus:   httpStatus,
+			LatencyMs:    latencyMs,
+			ResponseBody: sanitizedBody,
+		}
 	}
 
 	message, _ := body["message"].(string)
@@ -1069,6 +1163,11 @@ func (c *DownstreamClient) CreateChannel(ctx context.Context, payload map[string
 	}
 
 	message = redactCreationError(message, payload)
+	if m, ok := sanitizedBody.(map[string]any); ok {
+		if rawMsg, okMsg := m["message"].(string); okMsg && rawMsg != "" {
+			m["message"] = redactCreationError(rawMsg, payload)
+		}
+	}
 	lowerMsg := strings.ToLower(message)
 	retryable := strings.Contains(lowerMsg, "unauthorized") ||
 		strings.Contains(lowerMsg, "invalid access token") ||
@@ -1077,10 +1176,13 @@ func (c *DownstreamClient) CreateChannel(ctx context.Context, payload map[string
 		strings.Contains(message, "频繁") ||
 		strings.Contains(message, "限流")
 	return CreateResult{
-		OK:        false,
-		Message:   "downstream rejected creation: " + message,
-		Retryable: retryable,
-		Uncertain: false,
+		OK:           false,
+		Message:      "downstream rejected creation: " + message,
+		Retryable:    retryable,
+		Uncertain:    false,
+		HTTPStatus:   httpStatus,
+		LatencyMs:    latencyMs,
+		ResponseBody: sanitizedBody,
 	}
 }
 

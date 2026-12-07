@@ -51,6 +51,30 @@ const (
 	DispatchChannelSyncLogRetentionSeconds int64 = 30 * 86400
 	DispatchChannelSyncLogMaxRows                = 200000
 
+	DispatchPushLogRetentionSeconds int64 = 30 * 86400
+	DispatchPushLogMaxRows                = 100000
+
+	DispatchPushActionCreate      = "create"
+	DispatchPushActionUpdateGroup = "update_group"
+	DispatchPushActionRepush      = "repush"
+	DispatchPushActionBind        = "bind"
+
+	DispatchPushStatusSuccess = "success"
+	DispatchPushStatusRetry   = "retry"
+	DispatchPushStatusFailed  = "failed"
+	DispatchPushStatusSkipped = "skipped"
+
+	DispatchPushEventCreated      = "created"
+	DispatchPushEventDeduplicated = "deduplicated"
+	DispatchPushEventRecovered    = "recovered"
+	DispatchPushEventGroupUpdated = "group_updated"
+	DispatchPushEventRepushReset  = "repush_reset"
+	DispatchPushEventBound        = "bound"
+	DispatchPushEventRetry        = "retry"
+	DispatchPushEventExhausted    = "exhausted"
+	DispatchPushEventArchived     = "archived"
+	DispatchPushEventBindFailed   = "bind_failed"
+
 	DispatchChannelEventQuotaChanged   = "quota_changed"
 	DispatchChannelEventMarkedDead     = "marked_dead"
 	DispatchChannelEventReactivated    = "reactivated"
@@ -254,6 +278,51 @@ type DispatchChannelSyncLogSummary struct {
 	TotalDeltaQuota int64 `json:"total_delta_quota"`
 	FailedCount     int64 `json:"failed_count"`
 	DeadCount       int64 `json:"dead_count"`
+}
+
+// DispatchPushLog records per-channel downstream delivery, group-update, repush, and bind attempts for Root inspection.
+type DispatchPushLog struct {
+	Id                int      `json:"id" gorm:"primaryKey;autoIncrement"`
+	PushedAt          int64    `json:"pushed_at" gorm:"type:bigint;not null;index:idx_dpl_pushed_at;index:idx_dpl_ds_time,priority:2;index:idx_dpl_channel_time,priority:2"`
+	TriggerSource     string   `json:"trigger_source" gorm:"type:varchar(16);not null;default:'scheduled'"`
+	Action            string   `json:"action" gorm:"type:varchar(24);not null;index"`
+	Event             string   `json:"event" gorm:"type:varchar(32);not null;index"`
+	Status            string   `json:"status" gorm:"type:varchar(16);not null;index"`
+	Stage             string   `json:"stage" gorm:"type:varchar(64);not null;default:''"`
+	ChannelId         int      `json:"channel_id" gorm:"not null;index:idx_dpl_channel_time,priority:1"`
+	ChannelName       string   `json:"channel_name" gorm:"type:varchar(191);not null;default:''"`
+	Downstream        string   `json:"downstream" gorm:"type:varchar(64);not null;index:idx_dpl_ds_time,priority:1"`
+	DownstreamGroup   string   `json:"downstream_group" gorm:"type:varchar(191);not null;default:''"`
+	RemoteChannelId   int      `json:"remote_channel_id" gorm:"not null;default:0;index"`
+	RemoteChannelName string   `json:"remote_channel_name" gorm:"type:varchar(191);not null;default:''"`
+	Attempt           int      `json:"attempt" gorm:"not null;default:1"`
+	HTTPStatus        int      `json:"http_status" gorm:"not null;default:0"`
+	DurationMs        int64    `json:"duration_ms" gorm:"type:bigint;not null;default:0"`
+	NodeName          string   `json:"node_name" gorm:"type:varchar(64);not null;default:''"`
+	ErrorMessage      string   `json:"error_message" gorm:"type:text"`
+	Details           LongText `json:"details,omitempty"`
+}
+
+// DispatchPushLogFilter specifies query filters for listing per-channel push logs.
+type DispatchPushLogFilter struct {
+	Action          string
+	Event           string
+	Status          string
+	TriggerSource   string
+	Downstream      string
+	DownstreamGroup string
+	ChannelId       int
+	RemoteChannelId int
+	Keyword         string
+	StartTime       int64
+	EndTime         int64
+}
+
+// DispatchPushLogSummary holds aggregate counts for the current filtered push log query.
+type DispatchPushLogSummary struct {
+	SuccessCount int64 `json:"success_count"`
+	RetryCount   int64 `json:"retry_count"`
+	FailedCount  int64 `json:"failed_count"`
 }
 
 // DispatchDueItem represents a delivery item ready for execution.
@@ -2255,6 +2324,147 @@ func PruneDispatchChannelSyncLogs(retentionSeconds int64, maxRows int) error {
 		return silentDB().Where("synced_at < ? OR (synced_at = ? AND id <= ?)",
 			boundary.SyncedAt, boundary.SyncedAt, boundary.Id).
 			Delete(&DispatchChannelSyncLog{}).Error
+	}
+	return nil
+}
+
+// CreateDispatchPushLog persists a single per-channel downstream push/delivery log entry.
+func CreateDispatchPushLog(entry *DispatchPushLog) error {
+	if DB == nil || entry == nil {
+		return nil
+	}
+	if entry.PushedAt <= 0 {
+		entry.PushedAt = time.Now().Unix()
+	}
+	if entry.TriggerSource == "" {
+		entry.TriggerSource = DispatchSyncTriggerScheduled
+	}
+	if entry.Attempt <= 0 {
+		entry.Attempt = 1
+	}
+	if entry.NodeName == "" {
+		entry.NodeName = common.NodeName
+	}
+	entry.Action = truncateString(entry.Action, 24)
+	entry.Event = truncateString(entry.Event, 32)
+	entry.Status = truncateString(entry.Status, 16)
+	entry.Stage = truncateString(entry.Stage, 64)
+	entry.ChannelName = truncateString(entry.ChannelName, 191)
+	entry.Downstream = truncateString(entry.Downstream, 64)
+	entry.DownstreamGroup = truncateString(entry.DownstreamGroup, 191)
+	entry.RemoteChannelName = truncateString(entry.RemoteChannelName, 191)
+	entry.NodeName = truncateString(entry.NodeName, 64)
+	entry.ErrorMessage = truncateString(entry.ErrorMessage, 512)
+	return silentDB().Create(entry).Error
+}
+
+func applyDispatchPushLogFilter(tx *gorm.DB, filter DispatchPushLogFilter) *gorm.DB {
+	if filter.Action != "" {
+		tx = tx.Where("action = ?", filter.Action)
+	}
+	if filter.Event != "" {
+		tx = tx.Where("event = ?", filter.Event)
+	}
+	if filter.Status != "" {
+		tx = tx.Where("status = ?", filter.Status)
+	}
+	if filter.TriggerSource != "" {
+		tx = tx.Where("trigger_source = ?", filter.TriggerSource)
+	}
+	if filter.Downstream != "" {
+		tx = tx.Where("downstream = ?", filter.Downstream)
+	}
+	if filter.DownstreamGroup != "" {
+		like := "%" + filter.DownstreamGroup + "%"
+		tx = tx.Where("downstream_group LIKE ?", like)
+	}
+	if filter.ChannelId > 0 {
+		tx = tx.Where("channel_id = ?", filter.ChannelId)
+	}
+	if filter.RemoteChannelId > 0 {
+		tx = tx.Where("remote_channel_id = ?", filter.RemoteChannelId)
+	}
+	if filter.Keyword != "" {
+		like := "%" + filter.Keyword + "%"
+		tx = tx.Where("channel_name LIKE ? OR remote_channel_name LIKE ? OR downstream_group LIKE ? OR stage LIKE ? OR error_message LIKE ?",
+			like, like, like, like, like)
+	}
+	if filter.StartTime > 0 {
+		tx = tx.Where("pushed_at >= ?", filter.StartTime)
+	}
+	if filter.EndTime > 0 {
+		tx = tx.Where("pushed_at <= ?", filter.EndTime)
+	}
+	return tx
+}
+
+// GetDispatchPushLogs returns paginated push logs and aggregate counts ordered newest first.
+func GetDispatchPushLogs(filter DispatchPushLogFilter, startIdx int, num int) ([]*DispatchPushLog, int64, DispatchPushLogSummary, error) {
+	var summary DispatchPushLogSummary
+	if DB == nil {
+		return []*DispatchPushLog{}, 0, summary, nil
+	}
+	base := applyDispatchPushLogFilter(silentDB().Model(&DispatchPushLog{}), filter)
+	var total int64
+	if err := base.Count(&total).Error; err != nil {
+		return nil, 0, summary, err
+	}
+	var agg struct {
+		SuccessCount int64
+		RetryCount   int64
+		FailedCount  int64
+	}
+	aggQuery := applyDispatchPushLogFilter(silentDB().Model(&DispatchPushLog{}), filter).
+		Select(
+			"COALESCE(SUM(CASE WHEN status = ? THEN 1 ELSE 0 END), 0) AS success_count, "+
+				"COALESCE(SUM(CASE WHEN status = ? THEN 1 ELSE 0 END), 0) AS retry_count, "+
+				"COALESCE(SUM(CASE WHEN status = ? THEN 1 ELSE 0 END), 0) AS failed_count",
+			DispatchPushStatusSuccess,
+			DispatchPushStatusRetry,
+			DispatchPushStatusFailed,
+		)
+	if err := aggQuery.Scan(&agg).Error; err != nil {
+		return nil, 0, summary, err
+	}
+	summary.SuccessCount = agg.SuccessCount
+	summary.RetryCount = agg.RetryCount
+	summary.FailedCount = agg.FailedCount
+
+	var rows []*DispatchPushLog
+	listQuery := applyDispatchPushLogFilter(silentDB().Model(&DispatchPushLog{}), filter)
+	if err := listQuery.Order("pushed_at DESC, id DESC").Limit(num).Offset(startIdx).Find(&rows).Error; err != nil {
+		return nil, 0, summary, err
+	}
+	return rows, total, summary, nil
+}
+
+// PruneDispatchPushLogs deletes expired or overflow push log rows across SQLite, MySQL, and PostgreSQL.
+func PruneDispatchPushLogs(retentionSeconds int64, maxRows int) error {
+	if DB == nil {
+		return nil
+	}
+	if retentionSeconds > 0 {
+		cutoff := time.Now().Unix() - retentionSeconds
+		if err := silentDB().Where("pushed_at < ?", cutoff).Delete(&DispatchPushLog{}).Error; err != nil {
+			return err
+		}
+	}
+	if maxRows > 0 {
+		var boundary DispatchPushLog
+		err := silentDB().Select("id", "pushed_at").
+			Order("pushed_at DESC, id DESC").
+			Limit(1).
+			Offset(maxRows).
+			First(&boundary).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		return silentDB().Where("pushed_at < ? OR (pushed_at = ? AND id <= ?)",
+			boundary.PushedAt, boundary.PushedAt, boundary.Id).
+			Delete(&DispatchPushLog{}).Error
 	}
 	return nil
 }

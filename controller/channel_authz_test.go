@@ -1451,3 +1451,84 @@ func TestGetDispatcherSyncLogsRootOnlyAndFiltering(t *testing.T) {
 	require.Len(t, chResp.Data.Items, 1)
 	assert.Equal(t, "mang-alice-01", chResp.Data.Items[0].RemoteChannelName)
 }
+
+func TestGetDispatcherPushLogsRootOnlyAndFiltering(t *testing.T) {
+	setupChannelCreateTest(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.DispatchPushLog{}))
+	gin.SetMode(gin.TestMode)
+
+	require.NoError(t, model.CreateDispatchPushLog(&model.DispatchPushLog{
+		PushedAt:          1700001000,
+		TriggerSource:     model.DispatchSyncTriggerScheduled,
+		Action:            model.DispatchPushActionCreate,
+		Event:             model.DispatchPushEventCreated,
+		Status:            model.DispatchPushStatusSuccess,
+		Stage:             "保存下游渠道 ID",
+		ChannelId:         11,
+		ChannelName:       "master-openai-11",
+		Downstream:        "noahgrape",
+		DownstreamGroup:   "gpt",
+		RemoteChannelId:   501,
+		RemoteChannelName: "mang-alice-501",
+		Attempt:           1,
+		HTTPStatus:        200,
+		DurationMs:        145,
+	}))
+	require.NoError(t, model.CreateDispatchPushLog(&model.DispatchPushLog{
+		PushedAt:        1700001100,
+		TriggerSource:   model.DispatchSyncTriggerManual,
+		Action:          model.DispatchPushActionCreate,
+		Event:           model.DispatchPushEventExhausted,
+		Status:          model.DispatchPushStatusFailed,
+		Stage:           "创建被拒绝",
+		ChannelId:       12,
+		ChannelName:     "master-openai-12",
+		Downstream:      "man",
+		DownstreamGroup: "azure",
+		Attempt:         3,
+		HTTPStatus:      400,
+		DurationMs:      95,
+		ErrorMessage:    "downstream rejected creation",
+	}))
+
+	for _, role := range []int{common.RoleCommonUser, common.RoleAdminUser} {
+		rec := httptest.NewRecorder()
+		ctx, _ := gin.CreateTestContext(rec)
+		ctx.Set("role", role)
+		ctx.Request = httptest.NewRequest(http.MethodGet, "/api/dispatcher/push-logs", nil)
+		GetDispatcherPushLogs(ctx)
+		assert.Equal(t, http.StatusForbidden, rec.Code, "push-logs role=%d", role)
+	}
+
+	for _, query := range []string{"action=invalid", "event=invalid", "status=invalid", "channel_id=abc"} {
+		rec := httptest.NewRecorder()
+		ctx, _ := gin.CreateTestContext(rec)
+		ctx.Set("role", common.RoleRootUser)
+		ctx.Request = httptest.NewRequest(http.MethodGet, "/api/dispatcher/push-logs?"+query, nil)
+		GetDispatcherPushLogs(ctx)
+		assert.Equal(t, http.StatusBadRequest, rec.Code, "query=%s", query)
+	}
+
+	okRec := httptest.NewRecorder()
+	okCtx, _ := gin.CreateTestContext(okRec)
+	okCtx.Set("role", common.RoleRootUser)
+	okCtx.Request = httptest.NewRequest(http.MethodGet, "/api/dispatcher/push-logs?downstream=noahgrape&action=create&status=success", nil)
+	GetDispatcherPushLogs(okCtx)
+	require.Equal(t, http.StatusOK, okRec.Code)
+
+	var resp struct {
+		Success bool `json:"success"`
+		Data    struct {
+			Total   int                          `json:"total"`
+			Items   []model.DispatchPushLog      `json:"items"`
+			Summary model.DispatchPushLogSummary `json:"summary"`
+		} `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(okRec.Body.Bytes(), &resp))
+	assert.True(t, resp.Success)
+	assert.Equal(t, 1, resp.Data.Total)
+	assert.Equal(t, int64(1), resp.Data.Summary.SuccessCount)
+	assert.Equal(t, int64(0), resp.Data.Summary.FailedCount)
+	require.Len(t, resp.Data.Items, 1)
+	assert.Equal(t, "mang-alice-501", resp.Data.Items[0].RemoteChannelName)
+}

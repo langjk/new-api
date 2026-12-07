@@ -226,6 +226,7 @@ func SetApiRouter(router *gin.Engine) {
 		dispatcherRoute.GET("/status", controller.GetDispatcherStatus)
 		dispatcherRoute.GET("/sync-logs", controller.GetDispatcherSyncLogs)
 		dispatcherRoute.GET("/channel-sync-logs", controller.GetDispatcherChannelSyncLogs)
+		dispatcherRoute.GET("/push-logs", controller.GetDispatcherPushLogs)
 		dispatcherRoute.POST("/trigger", controller.TriggerDispatcherAction)
 		dispatcherRoute.POST("/downstreams/test", controller.TestDispatcherDownstream)
 		dispatcherRoute.POST("/import-config", controller.ImportDispatcherConfigYAML)

@@ -76,6 +76,7 @@ func setupDispatcherTestDB(t *testing.T) {
 			&model.DispatchSnapshot{},
 			&model.DispatchSyncLog{},
 			&model.DispatchChannelSyncLog{},
+			&model.DispatchPushLog{},
 		), "AutoMigrate pass %d", pass+1)
 	}
 }
@@ -1710,4 +1711,137 @@ func TestChannelSyncLogPersistsFullSanitizedDetails(t *testing.T) {
 	require.True(t, ok)
 	assert.Equal(t, "rate limited", respBody["message"])
 	assert.Equal(t, "[REDACTED]", respBody["access_token"])
+}
+
+func TestDispatchPushLogPersistenceRedactionAndPruning(t *testing.T) {
+	setupDispatcherTestDB(t)
+	ratio_setting.UpdateGroupRatioByJSONString(`{"default":1,"ds-gpt":1,"ds-fail":1}`)
+
+	now := time.Now().Unix()
+	proxySetting := `{"proxy":"socks5://proxyuser:proxypass@10.0.0.9:1080"}`
+	chOK := model.Channel{
+		Id:          101,
+		Type:        constant.ChannelTypeOpenAI,
+		Status:      common.ChannelStatusEnabled,
+		Name:        "master-push-ok",
+		Group:       "ds-gpt",
+		Key:         "sk-push-secret-key-must-redact",
+		Setting:     &proxySetting,
+		CreatedTime: now - 60,
+	}
+	chFail := model.Channel{
+		Id:          102,
+		Type:        constant.ChannelTypeOpenAI,
+		Status:      common.ChannelStatusEnabled,
+		Name:        "master-push-fail",
+		Group:       "ds-fail",
+		Key:         "sk-fail-secret-key-must-redact",
+		CreatedTime: now - 60,
+	}
+	require.NoError(t, model.DB.Create(&chOK).Error)
+	require.NoError(t, model.DB.Create(&chFail).Error)
+
+	cfg := model.DefaultDispatchConfig()
+	cfg.Enabled = true
+	cfg.RetryMaxAttempts = 1
+	cfg.RoutePrefixes = map[string]string{"ds": "ds"}
+	cfg.Downstreams = []model.DispatchDownstreamConfig{
+		{
+			Name:           "ds",
+			BaseURL:        "http://ds.local",
+			AuthMode:       "token",
+			Token:          "tok-ds-secret",
+			UserID:         "1",
+			Enabled:        true,
+			StatisticsMode: "none",
+		},
+	}
+	savedCfg, err := model.SaveDispatchConfig(cfg, false)
+	require.NoError(t, err)
+
+	client := &DownstreamClient{
+		baseURL:  "http://ds.local",
+		authMode: "token",
+		token:    "tok-ds-secret",
+		httpClient: &http.Client{
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				rec := httptest.NewRecorder()
+				switch {
+				case r.Method == http.MethodGet && r.URL.Path == "/api/channel/search":
+					_, _ = rec.WriteString(`{"success":true,"data":{"items":[],"total":0}}`)
+				case r.Method == http.MethodPost && r.URL.Path == "/api/channel/":
+					bodyBytes, _ := io.ReadAll(r.Body)
+					if strings.Contains(string(bodyBytes), "sk-fail-secret-key-must-redact") {
+						_, _ = rec.WriteString(`{"success":false,"message":"rejected bad key sk-fail-secret-key-must-redact"}`)
+					} else {
+						_, _ = rec.WriteString(`{"success":true,"data":{"id":9001}}`)
+					}
+				case r.Method == http.MethodGet && r.URL.Path == "/api/channel/9001":
+					_, _ = rec.WriteString(`{"success":true,"data":{"id":9001,"status":1,"used_quota":0,"name":"remote-9001","group":"gpt"}}`)
+				default:
+					rec.WriteHeader(http.StatusNotFound)
+				}
+				return rec.Result(), nil
+			}),
+		},
+	}
+
+	runner := NewRunner()
+	runner.clients["ds"] = client
+
+	require.NoError(t, runner.tick(context.Background(), savedCfg, model.DispatchSyncTriggerManual))
+
+	// Verify created & exhausted push logs were persisted with secrets redacted.
+	allLogs, total, summary, err := model.GetDispatchPushLogs(model.DispatchPushLogFilter{}, 0, 20)
+	require.NoError(t, err)
+	require.Equal(t, int64(2), total)
+	assert.Equal(t, int64(1), summary.SuccessCount)
+	assert.Equal(t, int64(0), summary.RetryCount)
+	assert.Equal(t, int64(1), summary.FailedCount)
+
+	var okLog, failLog *model.DispatchPushLog
+	for _, entry := range allLogs {
+		if entry.ChannelId == 101 {
+			okLog = entry
+		} else if entry.ChannelId == 102 {
+			failLog = entry
+		}
+	}
+	require.NotNil(t, okLog)
+	assert.Equal(t, model.DispatchPushActionCreate, okLog.Action)
+	assert.Equal(t, model.DispatchPushEventCreated, okLog.Event)
+	assert.Equal(t, model.DispatchPushStatusSuccess, okLog.Status)
+	assert.Equal(t, model.DispatchSyncTriggerManual, okLog.TriggerSource)
+	assert.Equal(t, 9001, okLog.RemoteChannelId)
+	assert.Equal(t, "master-push-ok", okLog.ChannelName)
+	assert.Equal(t, 200, okLog.HTTPStatus)
+	assert.NotContains(t, string(okLog.Details), "sk-push-secret-key-must-redact")
+	assert.NotContains(t, string(okLog.Details), "proxypass")
+
+	require.NotNil(t, failLog)
+	assert.Equal(t, model.DispatchPushActionCreate, failLog.Action)
+	assert.Equal(t, model.DispatchPushEventExhausted, failLog.Event)
+	assert.Equal(t, model.DispatchPushStatusFailed, failLog.Status)
+	assert.NotContains(t, failLog.ErrorMessage, "sk-fail-secret-key-must-redact")
+	assert.NotContains(t, string(failLog.Details), "sk-fail-secret-key-must-redact")
+
+	// Queue manual repush for channel 101 and verify repush_reset log.
+	require.NoError(t, model.CreateDispatchRequest(101, "ds", "gpt", 1))
+	require.NoError(t, runner.ProcessRepush(context.Background(), savedCfg))
+
+	repushLogs, repushTotal, _, err := model.GetDispatchPushLogs(model.DispatchPushLogFilter{
+		Action: model.DispatchPushActionRepush,
+		Event:  model.DispatchPushEventRepushReset,
+	}, 0, 10)
+	require.NoError(t, err)
+	require.Equal(t, int64(1), repushTotal)
+	require.Len(t, repushLogs, 1)
+	assert.Equal(t, 9001, repushLogs[0].RemoteChannelId)
+	assert.Equal(t, model.DispatchSyncTriggerManual, repushLogs[0].TriggerSource)
+
+	// Verify pruning respects maxRows.
+	require.NoError(t, model.PruneDispatchPushLogs(model.DispatchPushLogRetentionSeconds, 1))
+	_, remTotal, _, err := model.GetDispatchPushLogs(model.DispatchPushLogFilter{}, 0, 10)
+	require.NoError(t, err)
+	assert.Equal(t, int64(1), remTotal)
 }

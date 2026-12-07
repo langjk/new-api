@@ -455,7 +455,7 @@ func (r *Runner) Trigger(ctx context.Context, action string) error {
 	}
 	switch action {
 	case "tick":
-		return r.Tick(ctx, cfg)
+		return r.tick(ctx, cfg, model.DispatchSyncTriggerManual)
 	case "usage_sync":
 		r.mu.Lock()
 		if r.usageRunning {
@@ -514,6 +514,10 @@ func (r *Runner) Trigger(ctx context.Context, action string) error {
 }
 
 func (r *Runner) Tick(ctx context.Context, cfg model.DispatchConfig) error {
+	return r.tick(ctx, cfg, model.DispatchSyncTriggerScheduled)
+}
+
+func (r *Runner) tick(ctx context.Context, cfg model.DispatchConfig, triggerSource string) error {
 	if err := r.Rescan(cfg); err != nil {
 		return err
 	}
@@ -526,7 +530,7 @@ func (r *Runner) Tick(ctx context.Context, cfg model.DispatchConfig) error {
 	if err := r.RetryOrphans(); err != nil {
 		return err
 	}
-	if err := r.Deliver(ctx, cfg); err != nil {
+	if err := r.deliver(ctx, cfg, triggerSource); err != nil {
 		return err
 	}
 	if err := r.SyncDispatchInfo(cfg); err != nil {
@@ -802,6 +806,10 @@ func (r *Runner) RetryOrphans() error {
 }
 
 func (r *Runner) Deliver(ctx context.Context, cfg model.DispatchConfig) error {
+	return r.deliver(ctx, cfg, model.DispatchSyncTriggerScheduled)
+}
+
+func (r *Runner) deliver(ctx context.Context, cfg model.DispatchConfig, triggerSource string) error {
 	dsMap := cfg.DownstreamMap()
 	due, err := model.ClaimDueDispatchMappings(cfg.DeliveryBatch, cfg.EnabledDownstreamNames())
 	if err != nil {
@@ -815,28 +823,135 @@ func (r *Runner) Deliver(ctx context.Context, cfg model.DispatchConfig) error {
 		if !ok || !ds.Enabled {
 			continue
 		}
+		started := time.Now()
+		attempt := item.Attempts + 1
+		action := model.DispatchPushActionCreate
+		remoteIDVal := 0
+		if item.RemoteChannelId != nil {
+			action = model.DispatchPushActionUpdateGroup
+			remoteIDVal = *item.RemoteChannelId
+		}
 		if !r.deliveryAllowed(cfg, item.ChannelId, item.Downstream, item.DownstreamGroup) {
 			_ = model.ArchiveDispatchMapping(item.ChannelId, item.Downstream, item.DownstreamGroup)
+			r.recordPushLog(&model.DispatchPushLog{
+				PushedAt:        started.Unix(),
+				TriggerSource:   triggerSource,
+				Action:          action,
+				Event:           model.DispatchPushEventArchived,
+				Status:          model.DispatchPushStatusSkipped,
+				Stage:           "校验路由权限",
+				ChannelId:       item.ChannelId,
+				Downstream:      item.Downstream,
+				DownstreamGroup: item.DownstreamGroup,
+				RemoteChannelId: remoteIDVal,
+				Attempt:         attempt,
+				DurationMs:      max(0, time.Since(started).Milliseconds()),
+				ErrorMessage:    "当前分组路由不允许派发，已归档",
+			})
 			continue
 		}
 
 		client, err := r.getClient(cfg, item.Downstream)
 		if err != nil {
-			_ = model.MarkDispatchRetry(item.ChannelId, item.Downstream, item.DownstreamGroup, SafeFailure(err), time.Now().Unix()+int64(cfg.RetryMaxDelaySeconds), true)
+			errMsg := SafeFailure(err)
+			nextAt := time.Now().Unix() + int64(cfg.RetryMaxDelaySeconds)
+			_ = model.MarkDispatchRetry(item.ChannelId, item.Downstream, item.DownstreamGroup, errMsg, nextAt, true)
+			r.recordPushLog(&model.DispatchPushLog{
+				PushedAt:        started.Unix(),
+				TriggerSource:   triggerSource,
+				Action:          action,
+				Event:           model.DispatchPushEventRetry,
+				Status:          model.DispatchPushStatusRetry,
+				Stage:           "初始化下游客户端",
+				ChannelId:       item.ChannelId,
+				Downstream:      item.Downstream,
+				DownstreamGroup: item.DownstreamGroup,
+				RemoteChannelId: remoteIDVal,
+				Attempt:         attempt,
+				DurationMs:      max(0, time.Since(started).Milliseconds()),
+				ErrorMessage:    errMsg,
+				Details:         encodeChannelSyncDetails(map[string]any{"next_attempt_at": nextAt}),
+			})
 			continue
 		}
 
 		// In-place group update for already-created remote channels.
 		if item.RemoteChannelId != nil {
 			res := client.UpdateChannelGroup(ctx, *item.RemoteChannelId, item.DownstreamGroup)
+			details := map[string]any{
+				"request": map[string]any{
+					"id":     *item.RemoteChannelId,
+					"group":  item.DownstreamGroup,
+					"groups": []string{item.DownstreamGroup},
+				},
+				"response": map[string]any{
+					"ok":          res.OK,
+					"http_status": res.HTTPStatus,
+					"latency_ms":  res.LatencyMs,
+					"retryable":   res.Retryable,
+					"body":        res.ResponseBody,
+				},
+			}
 			if res.OK {
 				_ = model.MarkDispatchOK(item.ChannelId, item.Downstream, item.DownstreamGroup, item.RemoteChannelId, nil)
+				r.recordPushLog(&model.DispatchPushLog{
+					PushedAt:        started.Unix(),
+					TriggerSource:   triggerSource,
+					Action:          model.DispatchPushActionUpdateGroup,
+					Event:           model.DispatchPushEventGroupUpdated,
+					Status:          model.DispatchPushStatusSuccess,
+					Stage:           "更新下游分组",
+					ChannelId:       item.ChannelId,
+					Downstream:      item.Downstream,
+					DownstreamGroup: item.DownstreamGroup,
+					RemoteChannelId: *item.RemoteChannelId,
+					Attempt:         attempt,
+					HTTPStatus:      res.HTTPStatus,
+					DurationMs:      max(0, time.Since(started).Milliseconds()),
+					Details:         encodeChannelSyncDetails(details),
+				})
 			} else if res.Retryable && item.Attempts+1 < cfg.RetryMaxAttempts {
 				delay := int64(cfg.RetryBaseDelaySeconds) * (1 << min(item.Attempts, 20))
 				delay = min(delay, int64(cfg.RetryMaxDelaySeconds))
-				_ = model.MarkDispatchRetry(item.ChannelId, item.Downstream, item.DownstreamGroup, res.Message, time.Now().Unix()+delay, true)
+				nextAt := time.Now().Unix() + delay
+				details["next_attempt_at"] = nextAt
+				_ = model.MarkDispatchRetry(item.ChannelId, item.Downstream, item.DownstreamGroup, res.Message, nextAt, true)
+				r.recordPushLog(&model.DispatchPushLog{
+					PushedAt:        started.Unix(),
+					TriggerSource:   triggerSource,
+					Action:          model.DispatchPushActionUpdateGroup,
+					Event:           model.DispatchPushEventRetry,
+					Status:          model.DispatchPushStatusRetry,
+					Stage:           "更新下游分组",
+					ChannelId:       item.ChannelId,
+					Downstream:      item.Downstream,
+					DownstreamGroup: item.DownstreamGroup,
+					RemoteChannelId: *item.RemoteChannelId,
+					Attempt:         attempt,
+					HTTPStatus:      res.HTTPStatus,
+					DurationMs:      max(0, time.Since(started).Milliseconds()),
+					ErrorMessage:    res.Message,
+					Details:         encodeChannelSyncDetails(details),
+				})
 			} else {
 				_ = model.MarkDispatchExhausted(item.ChannelId, item.Downstream, item.DownstreamGroup, res.Message)
+				r.recordPushLog(&model.DispatchPushLog{
+					PushedAt:        started.Unix(),
+					TriggerSource:   triggerSource,
+					Action:          model.DispatchPushActionUpdateGroup,
+					Event:           model.DispatchPushEventExhausted,
+					Status:          model.DispatchPushStatusFailed,
+					Stage:           "更新下游分组",
+					ChannelId:       item.ChannelId,
+					Downstream:      item.Downstream,
+					DownstreamGroup: item.DownstreamGroup,
+					RemoteChannelId: *item.RemoteChannelId,
+					Attempt:         attempt,
+					HTTPStatus:      res.HTTPStatus,
+					DurationMs:      max(0, time.Since(started).Milliseconds()),
+					ErrorMessage:    res.Message,
+					Details:         encodeChannelSyncDetails(details),
+				})
 			}
 			continue
 		}
@@ -844,22 +959,120 @@ func (r *Runner) Deliver(ctx context.Context, cfg model.DispatchConfig) error {
 		var row model.Channel
 		if err := model.DB.First(&row, item.ChannelId).Error; err != nil {
 			_ = model.MarkDispatchExhausted(item.ChannelId, item.Downstream, item.DownstreamGroup, "master 渠道已不存在")
+			r.recordPushLog(&model.DispatchPushLog{
+				PushedAt:        started.Unix(),
+				TriggerSource:   triggerSource,
+				Action:          model.DispatchPushActionCreate,
+				Event:           model.DispatchPushEventExhausted,
+				Status:          model.DispatchPushStatusFailed,
+				Stage:           "读取主站渠道",
+				ChannelId:       item.ChannelId,
+				Downstream:      item.Downstream,
+				DownstreamGroup: item.DownstreamGroup,
+				Attempt:         attempt,
+				DurationMs:      max(0, time.Since(started).Milliseconds()),
+				ErrorMessage:    "master 渠道已不存在",
+			})
 			continue
 		}
 
-		r.deliverCreate(ctx, cfg, ds, client, item, &row)
+		r.deliverCreate(ctx, cfg, ds, client, item, &row, triggerSource)
 	}
 	return nil
 }
 
-func (r *Runner) deliverCreate(ctx context.Context, cfg model.DispatchConfig, ds model.DispatchDownstreamConfig, client *DownstreamClient, item model.DispatchDueItem, row *model.Channel) {
+func (r *Runner) deliverCreate(ctx context.Context, cfg model.DispatchConfig, ds model.DispatchDownstreamConfig, client *DownstreamClient, item model.DispatchDueItem, row *model.Channel, triggerSource string) {
+	started := time.Now()
+	attempt := item.Attempts + 1
 	stage := "准备派发身份"
 	action := "本轮未提交创建"
+	var identity *model.DispatchIdentity
+	var sanitizedReq any
+	var createRes *CreateResult
+	var remoteID *int
+	foundBeforePost := false
+
+	recordOutcome := func(event string, status string, errMsg string, nextAttemptAt int64) {
+		rid := 0
+		if remoteID != nil {
+			rid = *remoteID
+		}
+		remoteName := ""
+		details := make(map[string]any, 6)
+		details["master_channel"] = map[string]any{
+			"id":     row.Id,
+			"name":   row.Name,
+			"type":   row.Type,
+			"status": row.Status,
+			"group":  row.Group,
+		}
+		if identity != nil {
+			remoteName = identity.Name
+			idInfo := map[string]any{
+				"id":        identity.Id,
+				"sequence":  identity.Sequence,
+				"name":      identity.Name,
+				"attempted": identity.Attempted,
+			}
+			if identity.ProxyPoolId != "" {
+				idInfo["proxy_pool_id"] = identity.ProxyPoolId
+			}
+			if identity.ProxyURL != "" {
+				idInfo["proxy_url"] = sanitizeSyncString(identity.ProxyURL)
+			}
+			details["identity"] = idInfo
+		}
+		if sanitizedReq != nil {
+			details["request"] = sanitizedReq
+		}
+		httpStatus := 0
+		if createRes != nil {
+			httpStatus = createRes.HTTPStatus
+			respObj := map[string]any{
+				"ok":          createRes.OK,
+				"http_status": createRes.HTTPStatus,
+				"latency_ms":  createRes.LatencyMs,
+				"retryable":   createRes.Retryable,
+				"uncertain":   createRes.Uncertain,
+			}
+			if createRes.RemoteID != nil {
+				respObj["remote_id"] = *createRes.RemoteID
+			}
+			if createRes.ResponseBody != nil {
+				respObj["body"] = createRes.ResponseBody
+			}
+			details["response"] = respObj
+		}
+		if nextAttemptAt > 0 {
+			details["next_attempt_at"] = nextAttemptAt
+		}
+		r.recordPushLog(&model.DispatchPushLog{
+			PushedAt:          started.Unix(),
+			TriggerSource:     triggerSource,
+			Action:            model.DispatchPushActionCreate,
+			Event:             event,
+			Status:            status,
+			Stage:             stage,
+			ChannelId:         item.ChannelId,
+			ChannelName:       row.Name,
+			Downstream:        item.Downstream,
+			DownstreamGroup:   item.DownstreamGroup,
+			RemoteChannelId:   rid,
+			RemoteChannelName: remoteName,
+			Attempt:           attempt,
+			HTTPStatus:        httpStatus,
+			DurationMs:        max(0, time.Since(started).Milliseconds()),
+			ErrorMessage:      errMsg,
+			Details:           encodeChannelSyncDetails(details),
+		})
+	}
+
 	failRetry := func(err error) {
 		due := time.Now().Unix() + int64(cfg.RetryMaxDelaySeconds)
 		retryAt := time.Unix(due, 0).Format("01-02 15:04:05 -0700")
 		msg := fmt.Sprintf("%s：%s；%s；下次重试 %s", stage, SafeFailure(err), action, retryAt)
 		_ = model.MarkDispatchRetry(item.ChannelId, item.Downstream, item.DownstreamGroup, msg, due, true)
+		recordOutcome(model.DispatchPushEventRetry, model.DispatchPushStatusRetry, msg, due)
 	}
 
 	var creatorRemark string
@@ -874,13 +1087,17 @@ func (r *Runner) deliverCreate(ctx context.Context, cfg model.DispatchConfig, ds
 		prefix = fmt.Sprintf("mang-%s-", creatorRemark)
 	}
 
-	identity, err := model.ReserveDispatchIdentity(item.ChannelId, item.Downstream, item.DownstreamGroup, prefix)
+	var err error
+	identity, err = model.ReserveDispatchIdentity(item.ChannelId, item.Downstream, item.DownstreamGroup, prefix)
 	if err != nil {
 		failRetry(err)
 		return
 	}
 	if row.Status != common.ChannelStatusEnabled {
-		_ = model.MarkDispatchExhausted(item.ChannelId, item.Downstream, item.DownstreamGroup, "主站渠道已禁用，不派发")
+		stage = "检查主站渠道状态"
+		msg := "主站渠道已禁用，不派发"
+		_ = model.MarkDispatchExhausted(item.ChannelId, item.Downstream, item.DownstreamGroup, msg)
+		recordOutcome(model.DispatchPushEventExhausted, model.DispatchPushStatusFailed, msg, 0)
 		return
 	}
 
@@ -889,12 +1106,14 @@ func (r *Runner) deliverCreate(ctx context.Context, cfg model.DispatchConfig, ds
 		stage = "核对创建结果"
 		action = "只查询，不重复创建"
 	}
-	remoteID, err := client.FindDispatchChannel(ctx, identity.Name, item.DownstreamGroup)
+	remoteID, err = client.FindDispatchChannel(ctx, identity.Name, item.DownstreamGroup)
 	if err != nil {
 		failRetry(err)
 		return
 	}
-	if remoteID == nil {
+	if remoteID != nil {
+		foundBeforePost = true
+	} else {
 		if identity.Attempted {
 			failRetry(newDispatchError("下游仍未查到已尝试创建的渠道"))
 			return
@@ -911,7 +1130,10 @@ func (r *Runner) deliverCreate(ctx context.Context, cfg model.DispatchConfig, ds
 			stage = "选择派发代理"
 			selected, pErr := r.proxyPool.selectProxy(identity)
 			if pErr != nil {
-				_ = model.MarkDispatchRetry(item.ChannelId, item.Downstream, item.DownstreamGroup, SafeFailure(pErr), time.Now().Unix()+30, false)
+				errMsg := SafeFailure(pErr)
+				nextAt := time.Now().Unix() + 30
+				_ = model.MarkDispatchRetry(item.ChannelId, item.Downstream, item.DownstreamGroup, errMsg, nextAt, false)
+				recordOutcome(model.DispatchPushEventRetry, model.DispatchPushStatusRetry, errMsg, nextAt)
 				return
 			}
 			assigned, aErr := model.AssignDispatchIdentityProxy(identity.Id, selected.ID, selected.Proxy)
@@ -923,6 +1145,8 @@ func (r *Runner) deliverCreate(ctx context.Context, cfg model.DispatchConfig, ds
 				failRetry(newDispatchError("创建结果待核对，未更换代理"))
 				return
 			}
+			identity.ProxyPoolId = selected.ID
+			identity.ProxyURL = selected.Proxy
 			settingOverrides["proxy"] = selected.Proxy
 			pCopy := selected.Proxy
 			expectedProxy = &pCopy
@@ -940,14 +1164,20 @@ func (r *Runner) deliverCreate(ctx context.Context, cfg model.DispatchConfig, ds
 			failRetry(pErr)
 			return
 		}
+		sanitizedReq = sanitizeDownstreamValue(payload, "", 0)
 
 		if !r.deliveryAllowed(cfg, item.ChannelId, item.Downstream, item.DownstreamGroup) {
+			stage = "复核路由权限"
 			_ = model.ArchiveDispatchMapping(item.ChannelId, item.Downstream, item.DownstreamGroup)
+			recordOutcome(model.DispatchPushEventArchived, model.DispatchPushStatusSkipped, "当前分组路由不允许派发，已归档", 0)
 			return
 		}
 		var current model.Channel
 		if err := model.DB.Select("id", "status").First(&current, item.ChannelId).Error; err != nil || current.Status != common.ChannelStatusEnabled {
-			_ = model.MarkDispatchExhausted(item.ChannelId, item.Downstream, item.DownstreamGroup, "主站渠道已禁用，不派发")
+			stage = "复核主站渠道状态"
+			msg := "主站渠道已禁用，不派发"
+			_ = model.MarkDispatchExhausted(item.ChannelId, item.Downstream, item.DownstreamGroup, msg)
+			recordOutcome(model.DispatchPushEventExhausted, model.DispatchPushStatusFailed, msg, 0)
 			return
 		}
 
@@ -966,13 +1196,16 @@ func (r *Runner) deliverCreate(ctx context.Context, cfg model.DispatchConfig, ds
 		stage = "提交创建请求"
 		action = "结果待确认，只查询，不重复创建"
 		res := client.CreateChannel(ctx, payload, false)
+		createRes = &res
 		if !res.OK {
 			if !res.Uncertain {
 				_ = model.ReleaseRejectedDispatchPost(identity.Id)
 				stage = "创建被拒绝"
 				action = "允许重试创建"
 				if !res.Retryable || item.Attempts+1 >= cfg.RetryMaxAttempts {
-					_ = model.MarkDispatchExhausted(item.ChannelId, item.Downstream, item.DownstreamGroup, fmt.Sprintf("创建被拒绝：%s；已停止自动重试", truncateString(res.Message, 120)))
+					msg := fmt.Sprintf("创建被拒绝：%s；已停止自动重试", truncateString(res.Message, 120))
+					_ = model.MarkDispatchExhausted(item.ChannelId, item.Downstream, item.DownstreamGroup, msg)
+					recordOutcome(model.DispatchPushEventExhausted, model.DispatchPushStatusFailed, msg, 0)
 					return
 				}
 			}
@@ -999,7 +1232,17 @@ func (r *Runner) deliverCreate(ctx context.Context, cfg model.DispatchConfig, ds
 	action = "下次重新核对渠道 ID"
 	if err := model.MarkDispatchOK(item.ChannelId, item.Downstream, item.DownstreamGroup, remoteID, nil); err != nil {
 		failRetry(err)
+		return
 	}
+	ev := model.DispatchPushEventCreated
+	if foundBeforePost {
+		if identity.Attempted {
+			ev = model.DispatchPushEventRecovered
+		} else {
+			ev = model.DispatchPushEventDeduplicated
+		}
+	}
+	recordOutcome(ev, model.DispatchPushStatusSuccess, "", 0)
 }
 
 func (r *Runner) SyncDispatchInfo(cfg model.DispatchConfig) error {
@@ -1227,9 +1470,14 @@ func (r *Runner) repushOne(ctx context.Context, cfg model.DispatchConfig, cid in
 		return nil
 	}
 
+	started := time.Now()
 	var masterCh model.Channel
-	if err := model.DB.Select("id", "type", "status", "group").First(&masterCh, cid).Error; err != nil {
+	if err := model.DB.Select("id", "name", "type", "status", "group").First(&masterCh, cid).Error; err != nil {
 		return nil
+	}
+	prevRemoteID := 0
+	if row != nil && row.RemoteChannelId != nil {
+		prevRemoteID = *row.RemoteChannelId
 	}
 	masterGroups := make([]string, 0)
 	for g := range strings.SplitSeq(masterCh.Group, ",") {
@@ -1284,7 +1532,31 @@ func (r *Runner) repushOne(ctx context.Context, cfg model.DispatchConfig, cid in
 		}
 	}
 	reqID := requestID
-	return model.ArchiveAndResetDispatchMapping(cid, ds, group, &reqID)
+	if err := model.ArchiveAndResetDispatchMapping(cid, ds, group, &reqID); err != nil {
+		return err
+	}
+	r.recordPushLog(&model.DispatchPushLog{
+		PushedAt:        started.Unix(),
+		TriggerSource:   model.DispatchSyncTriggerManual,
+		Action:          model.DispatchPushActionRepush,
+		Event:           model.DispatchPushEventRepushReset,
+		Status:          model.DispatchPushStatusSuccess,
+		Stage:           "重推归档并重置",
+		ChannelId:       cid,
+		ChannelName:     masterCh.Name,
+		Downstream:      ds,
+		DownstreamGroup: group,
+		RemoteChannelId: prevRemoteID,
+		Attempt:         1,
+		DurationMs:      max(0, time.Since(started).Milliseconds()),
+		Details: encodeChannelSyncDetails(map[string]any{
+			"request_id":               requestID,
+			"off_group":                offGroup,
+			"previous_remote_id":       prevRemoteID,
+			"master_group_before_push": masterCh.Group,
+		}),
+	})
+	return nil
 }
 
 func (r *Runner) groupBeforeDead(cfg model.DispatchConfig, cid int, channelType int, ds string, group string) string {
@@ -1339,10 +1611,18 @@ func (r *Runner) ProcessBindings(ctx context.Context, cfg model.DispatchConfig) 
 	registered := registeredGroupsSet()
 	dsMap := cfg.DownstreamMap()
 	for _, req := range requests {
+		started := time.Now()
 		message := ""
 		var ch model.Channel
-		hasChannel := model.DB.Select("id").First(&ch, req.ChannelId).Error == nil
+		hasChannel := model.DB.Select("id", "name").First(&ch, req.ChannelId).Error == nil
 		routes := cfg.RoutesFor(req.MasterGroup, 0, nil, false)
+		targetDS := ""
+		targetGroup := req.MasterGroup
+		remoteName := ""
+		if len(routes) == 1 {
+			targetDS = routes[0].Downstream
+			targetGroup = routes[0].DownstreamGroup
+		}
 		switch {
 		case !hasChannel:
 			message = "Channel does not exist"
@@ -1363,6 +1643,7 @@ func (r *Runner) ProcessBindings(ctx context.Context, cfg model.DispatchConfig) 
 					if stats == nil || stats.Status == nil || (*stats.Status != 1 && *stats.Status != 2 && *stats.Status != 3) {
 						message = "Unable to verify downstream channel ID or access permission"
 					} else {
+						remoteName = stats.Name
 						groupMatched := false
 						for part := range strings.SplitSeq(stats.Group, ",") {
 							if strings.TrimSpace(part) == route.DownstreamGroup {
@@ -1387,12 +1668,37 @@ func (r *Runner) ProcessBindings(ctx context.Context, cfg model.DispatchConfig) 
 			}
 		}
 		status := "bound"
+		pushStatus := model.DispatchPushStatusSuccess
+		pushEvent := model.DispatchPushEventBound
 		if message != "" {
 			status = "failed"
+			pushStatus = model.DispatchPushStatusFailed
+			pushEvent = model.DispatchPushEventBindFailed
 		}
 		if err := model.FinishDispatchBindingRequest(req.Id, status, message); err != nil {
 			return err
 		}
+		r.recordPushLog(&model.DispatchPushLog{
+			PushedAt:          started.Unix(),
+			TriggerSource:     model.DispatchSyncTriggerManual,
+			Action:            model.DispatchPushActionBind,
+			Event:             pushEvent,
+			Status:            pushStatus,
+			Stage:             "绑定已有下游渠道",
+			ChannelId:         req.ChannelId,
+			ChannelName:       ch.Name,
+			Downstream:        targetDS,
+			DownstreamGroup:   targetGroup,
+			RemoteChannelId:   req.RemoteChannelId,
+			RemoteChannelName: remoteName,
+			Attempt:           1,
+			DurationMs:        max(0, time.Since(started).Milliseconds()),
+			ErrorMessage:      message,
+			Details: encodeChannelSyncDetails(map[string]any{
+				"binding_request_id": req.Id,
+				"master_group":       req.MasterGroup,
+			}),
+		})
 	}
 	return nil
 }
@@ -2752,6 +3058,32 @@ func (r *Runner) maybePruneSyncLogs(now time.Time) {
 	if err := model.PruneDispatchChannelSyncLogs(model.DispatchChannelSyncLogRetentionSeconds, model.DispatchChannelSyncLogMaxRows); err != nil {
 		common.SysError(common.LogText("dispatcher channel sync log prune error: %s", err.Error()))
 	}
+	if err := model.PruneDispatchPushLogs(model.DispatchPushLogRetentionSeconds, model.DispatchPushLogMaxRows); err != nil {
+		common.SysError(common.LogText("dispatcher push log prune error: %s", err.Error()))
+	}
+}
+
+func (r *Runner) recordPushLog(entry *model.DispatchPushLog) {
+	if entry == nil {
+		return
+	}
+	if entry.ChannelId > 0 && entry.ChannelName == "" {
+		var ch model.Channel
+		if err := model.DB.Select("name").First(&ch, entry.ChannelId).Error; err == nil {
+			entry.ChannelName = ch.Name
+		}
+	}
+	if entry.RemoteChannelId > 0 && entry.RemoteChannelName == "" && entry.Downstream != "" {
+		var rn model.DispatchRemoteName
+		if err := model.DB.Where("downstream = ? AND remote_channel_id = ?", entry.Downstream, entry.RemoteChannelId).First(&rn).Error; err == nil {
+			entry.RemoteChannelName = rn.Name
+		}
+	}
+	if err := model.CreateDispatchPushLog(entry); err != nil {
+		common.SysError(common.LogText("failed to record dispatcher push log: %s", err.Error()))
+		return
+	}
+	r.maybePruneSyncLogs(time.Now())
 }
 
 func (r *Runner) persistSyncLog(entry *model.DispatchSyncLog, channelLogs []model.DispatchChannelSyncLog) {

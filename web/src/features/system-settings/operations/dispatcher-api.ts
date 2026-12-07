@@ -218,6 +218,75 @@ export type DispatcherChannelSyncLogsParams = {
   endTimestamp?: number
 }
 
+export type DispatcherPushAction = 'create' | 'update_group' | 'repush' | 'bind'
+
+export type DispatcherPushStatus = 'success' | 'retry' | 'failed' | 'skipped'
+
+export type DispatcherPushEvent =
+  | 'created'
+  | 'deduplicated'
+  | 'recovered'
+  | 'group_updated'
+  | 'repush_reset'
+  | 'bound'
+  | 'retry'
+  | 'exhausted'
+  | 'archived'
+  | 'bind_failed'
+
+export type DispatcherPushLog = {
+  id: number
+  pushed_at: number
+  trigger_source: DispatcherSyncTriggerSource | string
+  action: DispatcherPushAction | string
+  event: DispatcherPushEvent | string
+  status: DispatcherPushStatus | string
+  stage: string
+  channel_id: number
+  channel_name: string
+  downstream: string
+  downstream_group: string
+  remote_channel_id: number
+  remote_channel_name: string
+  attempt: number
+  http_status: number
+  duration_ms: number
+  node_name: string
+  error_message: string
+  details?: string
+}
+
+export type DispatcherPushLogSummary = {
+  success_count: number
+  retry_count: number
+  failed_count: number
+}
+
+export type DispatcherPushLogPage = {
+  page: number
+  page_size: number
+  total: number
+  items: DispatcherPushLog[]
+  summary: DispatcherPushLogSummary
+  downstreams: string[]
+}
+
+export type DispatcherPushLogsParams = {
+  page?: number
+  pageSize?: number
+  action?: string
+  event?: string
+  status?: string
+  triggerSource?: string
+  downstream?: string
+  downstreamGroup?: string
+  channelId?: number
+  remoteChannelId?: number
+  keyword?: string
+  startTimestamp?: number
+  endTimestamp?: number
+}
+
 type ServerResponse<T> = {
   success: boolean
   message: string
@@ -284,6 +353,49 @@ export const DISPATCHER_CHANNEL_SYNC_LOGS_QUERY_KEY = [
   'usage-logs',
   'dispatcher-channel-sync-logs',
 ] as const
+
+export const DISPATCHER_PUSH_LOGS_QUERY_KEY = [
+  'usage-logs',
+  'dispatcher-push-logs',
+] as const
+
+export async function getDispatcherPushLogs(
+  params: DispatcherPushLogsParams = {}
+): Promise<DispatcherPushLogPage> {
+  const query: Record<string, string | number> = {
+    p: params.page ?? 1,
+    page_size: params.pageSize ?? 20,
+  }
+  if (params.action) query.action = params.action
+  if (params.event) query.event = params.event
+  if (params.status) query.status = params.status
+  if (params.triggerSource) query.trigger_source = params.triggerSource
+  if (params.downstream) query.downstream = params.downstream
+  if (params.downstreamGroup) query.downstream_group = params.downstreamGroup
+  if (params.channelId) query.channel_id = params.channelId
+  if (params.remoteChannelId) query.remote_channel_id = params.remoteChannelId
+  if (params.keyword) query.keyword = params.keyword
+  if (params.startTimestamp) query.start_timestamp = params.startTimestamp
+  if (params.endTimestamp) query.end_timestamp = params.endTimestamp
+
+  const response = await api.get<ServerResponse<DispatcherPushLogPage>>(
+    '/api/dispatcher/push-logs',
+    { params: query }
+  )
+  const data = requireServerSuccess(response.data).data
+  return {
+    page: data?.page ?? 1,
+    page_size: data?.page_size ?? params.pageSize ?? 20,
+    total: data?.total ?? 0,
+    items: Array.isArray(data?.items) ? data.items : [],
+    summary: data?.summary ?? {
+      success_count: 0,
+      retry_count: 0,
+      failed_count: 0,
+    },
+    downstreams: Array.isArray(data?.downstreams) ? data.downstreams : [],
+  }
+}
 
 export async function getDispatcherChannelSyncLogs(
   params: DispatcherChannelSyncLogsParams = {}

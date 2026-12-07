@@ -389,6 +389,7 @@ func migrateDB() error {
 		&DispatchSnapshot{},
 		&DispatchSyncLog{},
 		&DispatchChannelSyncLog{},
+		&DispatchPushLog{},
 	)
 	if err != nil {
 		return err

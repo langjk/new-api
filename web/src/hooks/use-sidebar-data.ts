@@ -30,6 +30,7 @@ import {
   PlugZap,
   Radio,
   RefreshCw,
+  Send,
   ServerCog,
   Settings,
   ShieldCheck,
@@ -114,6 +115,12 @@ export function useSidebarData(badges: SidebarBadges = {}): SidebarData {
             title: t('Sync Logs'),
             url: '/usage-logs/sync',
             icon: RefreshCw,
+            requiredRole: ROLE.SUPER_ADMIN,
+          },
+          {
+            title: t('Push Logs'),
+            url: '/usage-logs/push',
+            icon: Send,
             requiredRole: ROLE.SUPER_ADMIN,
           },
           {
