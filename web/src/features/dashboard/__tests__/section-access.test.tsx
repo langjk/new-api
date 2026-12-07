@@ -35,6 +35,11 @@ import { useAuthStore } from '@/stores/auth-store'
 
 import { Dashboard } from '..'
 
+vi.mock('@visactor/react-vchart', () => ({ VChart: () => null }))
+vi.mock('@visactor/vchart', () => ({
+  ThemeManager: { setCurrentTheme: vi.fn() },
+}))
+
 afterEach(() => {
   cleanup()
   vi.restoreAllMocks()

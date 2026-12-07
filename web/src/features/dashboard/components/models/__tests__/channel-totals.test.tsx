@@ -17,7 +17,14 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { act, cleanup, render, screen, within } from '@testing-library/react'
+import {
+  act,
+  cleanup,
+  render,
+  screen,
+  waitFor,
+  within,
+} from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 
@@ -28,11 +35,25 @@ import { DEFAULT_DASHBOARD_CHART_PREFERENCES } from '../../../constants'
 import { ChannelTotalsDashboard } from '../channel-totals-dashboard'
 import { ModelsFilter } from '../models-filter-dialog'
 
+const capturedChartSpecs: Array<Record<string, unknown>> = []
+vi.mock('@visactor/react-vchart', () => ({
+  VChart: (props: { spec?: Record<string, unknown> }) => {
+    if (props.spec) {
+      capturedChartSpecs.push(props.spec)
+    }
+    return null
+  },
+}))
+vi.mock('@visactor/vchart', () => ({
+  ThemeManager: { setCurrentTheme: vi.fn() },
+}))
+
 const originalAnimations = Object.getOwnPropertyDescriptor(
   Element.prototype,
   'getAnimations'
 )
 beforeEach(() => {
+  capturedChartSpecs.length = 0
   Object.defineProperty(Element.prototype, 'getAnimations', {
     configurable: true,
     value: () => [],
@@ -408,4 +429,102 @@ test('time-only filter rejects inverted dates while existing model filters keep 
   )
   await user.click(screen.getByRole('button', { name: 'Filter' }))
   expect(screen.getByText('Time Granularity')).toBeInTheDocument()
+})
+
+test('renders stacked bar chart grouped by channel source and switches range windows in all-time mode', async () => {
+  const anchorEnd = Math.floor(new Date('2026-12-07T13:15:00').getTime() / 1000)
+  const endHour = anchorEnd - (anchorEnd % 3600)
+  const data = fixture({
+    updated_at: anchorEnd,
+    window_start: anchorEnd - 300,
+    window_end: anchorEnd,
+    timeline: [
+      {
+        created_at: endHour - 3 * 86400,
+        source: 'gemini-google',
+        quota: 2_500_000,
+      },
+      {
+        created_at: endHour - 2 * 3600,
+        source: 'gpt-openai',
+        quota: 1_000_000,
+      },
+      {
+        created_at: endHour,
+        source: 'claude-azure',
+        quota: 500_000,
+      },
+    ],
+  })
+  const client = show(data)
+  const user = userEvent.setup()
+
+  expect(
+    await screen.findByText('Channel source · Quota Distribution')
+  ).toBeInTheDocument()
+  await waitFor(() => expect(capturedChartSpecs.length).toBeGreaterThan(0))
+
+  const hourlySpec = capturedChartSpecs.at(-1) as {
+    type: string
+    stack: boolean
+    legends: { visible: boolean }
+    data: Array<{
+      values: Array<{ Time: string; Model: string; rawQuota: number }>
+    }>
+  }
+  expect(hourlySpec.type).toBe('bar')
+  expect(hourlySpec.stack).toBe(true)
+  expect(hourlySpec.legends.visible).toBe(true)
+
+  const hourlyValues = hourlySpec.data[0].values
+  const hourlySources = [
+    ...new Set(hourlyValues.map((row) => row.Model)),
+  ].sort()
+  expect(hourlySources).toEqual(['claude-azure', 'gpt-openai'])
+  expect(new Set(hourlyValues.map((row) => row.Time)).size).toBe(24)
+
+  // Switch to 7 Days: daily buckets include the 3-day-old gemini-google point.
+  await user.click(screen.getByRole('button', { name: '7 Days' }))
+  expect(screen.getByRole('button', { name: '7 Days' })).toHaveAttribute(
+    'aria-pressed',
+    'true'
+  )
+  await waitFor(() => {
+    const latest = capturedChartSpecs.at(-1) as typeof hourlySpec
+    const sources = [
+      ...new Set(latest.data[0].values.map((row) => row.Model)),
+    ].sort()
+    expect(sources).toEqual(['claude-azure', 'gemini-google', 'gpt-openai'])
+  })
+  client.clear()
+})
+
+test('hides chart quick-range buttons during a filtered period and clears chart when history is unavailable', async () => {
+  const data = fixture({
+    timeline: [],
+    range: {
+      active: true,
+      requested_start: 100,
+      requested_end: 1000,
+      actual_start: 0,
+      actual_end: 0,
+      available_from: 2000,
+      available_until: 2300,
+      samples: 0,
+      status: 'unavailable',
+    },
+  })
+  const client = show(data)
+  expect(
+    await screen.findByText('Channel source · Quota Distribution')
+  ).toBeInTheDocument()
+  expect(
+    screen.queryByRole('button', { name: '1 Day' })
+  ).not.toBeInTheDocument()
+  await waitFor(() => expect(capturedChartSpecs.length).toBeGreaterThan(0))
+  const spec = capturedChartSpecs.at(-1) as {
+    data: Array<{ values: unknown[] }>
+  }
+  expect(spec.data[0].values).toEqual([])
+  client.clear()
 })

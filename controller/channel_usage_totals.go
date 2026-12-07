@@ -1,9 +1,12 @@
 package controller
 
 import (
+	"cmp"
 	"net/http"
 	"os"
+	"slices"
 	"sort"
+	"strings"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
@@ -53,6 +56,12 @@ type channelUsageRange struct {
 	AvailableUntil int64  `json:"available_until"`
 	Samples        int    `json:"samples"`
 	Status         string `json:"status"`
+}
+
+type channelUsageTimelinePoint struct {
+	CreatedAt int64  `json:"created_at"`
+	Source    string `json:"source"`
+	Quota     int64  `json:"quota"`
 }
 
 // Snapshot quotas are integers within JavaScript's exact range. Attribution
@@ -183,6 +192,7 @@ func GetChannelUsageTotals(c *gin.Context) {
 		}
 	}
 	selected := make([]channelUsageGroup, 0)
+	timelineIntervals := make([]channelUsageInterval, 0)
 	if len(data.History) > 0 {
 		selection.AvailableFrom = data.History[0].Start
 		selection.AvailableUntil = data.History[len(data.History)-1].End
@@ -212,11 +222,64 @@ func GetChannelUsageTotals(c *gin.Context) {
 			selection.ActualEnd = interval.End
 			selection.Samples++
 			selected = append(selected, interval.Rows...)
+			timelineIntervals = append(timelineIntervals, interval)
 		}
 		if selection.Samples == 0 {
 			selection.Status = "unavailable"
 		}
+	} else {
+		for _, interval := range data.History {
+			if interval.Start <= 0 || interval.Error != "" || interval.End-interval.Start < 240 || interval.End-interval.Start > 360 {
+				continue
+			}
+			timelineIntervals = append(timelineIntervals, interval)
+		}
 	}
+	type timelineKey struct {
+		hour   int64
+		source string
+	}
+	timelineTotals := map[timelineKey]int64{}
+	for _, interval := range timelineIntervals {
+		hour := interval.Start - interval.Start%3600
+		for _, row := range interval.Rows {
+			if !allUsers && row.UserID != c.GetInt("id") {
+				continue
+			}
+			if row.Quota < 0 {
+				common.ApiErrorT(c, "Downstream statistics are not available yet")
+				return
+			}
+			if row.Quota == 0 {
+				continue
+			}
+			source := row.Source
+			if source == "" {
+				source = "unknown"
+			}
+			key := timelineKey{hour: hour, source: source}
+			total := timelineTotals[key]
+			if !addChannelUsageAmount(&total, row.Quota) {
+				common.ApiErrorT(c, "Downstream statistics are not available yet")
+				return
+			}
+			timelineTotals[key] = total
+		}
+	}
+	timeline := make([]channelUsageTimelinePoint, 0, len(timelineTotals))
+	for key, quota := range timelineTotals {
+		timeline = append(timeline, channelUsageTimelinePoint{
+			CreatedAt: key.hour,
+			Source:    key.source,
+			Quota:     quota,
+		})
+	}
+	slices.SortFunc(timeline, func(a, b channelUsageTimelinePoint) int {
+		if a.CreatedAt != b.CreatedAt {
+			return cmp.Compare(a.CreatedAt, b.CreatedAt)
+		}
+		return strings.Compare(a.Source, b.Source)
+	})
 	for pass, rows := range [][]channelUsageGroup{data.Rows, selected} {
 		for _, row := range rows {
 			if !allUsers && row.UserID != c.GetInt("id") {
@@ -261,7 +324,7 @@ func GetChannelUsageTotals(c *gin.Context) {
 		}
 	}
 	c.JSON(http.StatusOK, gin.H{"success": true, "quota_per_unit": common.QuotaPerUnit, "data": gin.H{
-		"sources": sourceRows, "users": userRows, "all_users": allUsers, "metric": data.Metric,
+		"sources": sourceRows, "users": userRows, "timeline": timeline, "all_users": allUsers, "metric": data.Metric,
 		"updated_at": data.UpdatedAt, "window_start": data.WindowStart, "window_end": data.WindowEnd,
 		"error": errorText, "recent_error": recentErrorText, "range": selection,
 	}})

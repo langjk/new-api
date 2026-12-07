@@ -18,7 +18,7 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { useQuery } from '@tanstack/react-query'
 import { Clock3, Coins } from 'lucide-react'
-import { useState } from 'react'
+import { useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { StaticDataTable } from '@/components/data-table'
@@ -30,16 +30,115 @@ import { Input } from '@/components/ui/input'
 import { toIntlLocale } from '@/i18n/languages'
 import { formatBillingCurrencyFromUSD } from '@/lib/currency'
 import { createServerError } from '@/lib/server-error-message'
+import { formatChartTime, type TimeGranularity } from '@/lib/time'
 
-import { getChannelUsageTotals, type ChannelUsageGroup } from '../../api'
+import {
+  getChannelUsageTotals,
+  type ChannelUsageGroup,
+  type ChannelUsageTimelinePoint,
+  type ChannelUsageTotals,
+} from '../../api'
 import {
   DEFAULT_DASHBOARD_CHART_PREFERENCES,
   EMPTY_DASHBOARD_FILTERS,
 } from '../../constants'
-import type { DashboardFilters } from '../../types'
+import type { DashboardFilters, QuotaDataItem } from '../../types'
 import { StatCard } from '../ui/stat-card'
+import { ConsumptionDistributionChart } from './consumption-distribution-chart'
 import { ModelsFilter } from './models-filter-dialog'
 import { UserDownstreamDialog } from './user-downstream-dialog'
+
+const CHART_RANGE_OPTIONS = [
+  { days: 1, labelKey: '1 Day' },
+  { days: 7, labelKey: '7 Days' },
+  { days: 30, labelKey: '30 Days' },
+] as const
+
+type ChartRangeDays = (typeof CHART_RANGE_OPTIONS)[number]['days']
+
+function buildChannelSourceTimeline(
+  timeline: ChannelUsageTimelinePoint[],
+  updatedAt: number,
+  range: ChannelUsageTotals['range'],
+  chartRangeDays: ChartRangeDays
+): { items: QuotaDataItem[]; granularity: TimeGranularity } {
+  const period = Boolean(range?.active)
+  if (period && range?.status === 'unavailable') {
+    return { items: [], granularity: 'hour' }
+  }
+
+  let granularity: TimeGranularity
+  let filtered: ChannelUsageTimelinePoint[]
+  let startTs: number
+  let endTs: number
+
+  if (period && range) {
+    const spanSeconds = Math.max(0, range.requested_end - range.requested_start)
+    granularity = spanSeconds <= 2 * 86400 ? 'hour' : 'day'
+    filtered = timeline
+    if (filtered.length === 0) {
+      return { items: [], granularity }
+    }
+    if (granularity === 'hour') {
+      startTs = range.requested_start - (range.requested_start % 3600)
+      const lastSec = Math.max(startTs, range.requested_end - 1)
+      endTs = lastSec - (lastSec % 3600)
+    } else {
+      startTs = range.requested_start
+      endTs = Math.max(startTs, range.requested_end - 1)
+    }
+  } else {
+    granularity = chartRangeDays === 1 ? 'hour' : 'day'
+    const anchorEnd = updatedAt || Math.floor(Date.now() / 1000)
+    const endHour = anchorEnd - (anchorEnd % 3600)
+    let cutoff = 0
+    if (chartRangeDays === 1) {
+      cutoff = endHour - 23 * 3600
+    } else if (chartRangeDays === 7) {
+      cutoff = endHour - (7 * 24 - 1) * 3600
+    }
+    filtered =
+      cutoff > 0
+        ? timeline.filter((point) => point.created_at >= cutoff)
+        : timeline
+    if (filtered.length === 0) {
+      return { items: [], granularity }
+    }
+    if (chartRangeDays === 1) {
+      startTs = endHour - 23 * 3600
+      endTs = endHour
+    } else if (chartRangeDays === 7) {
+      startTs = Math.min(filtered[0].created_at, endHour - 6 * 86400)
+      endTs = endHour
+    } else {
+      startTs = filtered[0].created_at
+      endTs = endHour
+    }
+  }
+
+  const items: QuotaDataItem[] = filtered.map((point) => ({
+    created_at: point.created_at,
+    model_name: point.source,
+    quota: point.quota,
+  }))
+  const existingLabels = new Set(
+    items.map((item) => formatChartTime(item.created_at, granularity))
+  )
+  const anchorSource = filtered[0].source
+  const step = granularity === 'hour' ? 3600 : 86400
+  for (let ts = startTs; ts <= endTs; ts += step) {
+    const label = formatChartTime(ts, granularity)
+    if (!existingLabels.has(label)) {
+      existingLabels.add(label)
+      items.push({ created_at: ts, model_name: anchorSource, quota: 0 })
+    }
+  }
+  const endLabel = formatChartTime(endTs, granularity)
+  if (!existingLabels.has(endLabel)) {
+    items.push({ created_at: endTs, model_name: anchorSource, quota: 0 })
+  }
+  return { items, granularity }
+}
 
 function UsageTable(props: {
   rows: ChannelUsageGroup[]
@@ -135,6 +234,7 @@ export function ChannelTotalsDashboard() {
   const { t, i18n } = useTranslation()
   const [search, setSearch] = useState('')
   const [sort, setSort] = useState<'quota' | 'recent_quota'>('quota')
+  const [chartRangeDays, setChartRangeDays] = useState<ChartRangeDays>(1)
   const [filters, setFilters] = useState<DashboardFilters>(
     EMPTY_DASHBOARD_FILTERS
   )
@@ -162,6 +262,19 @@ export function ChannelTotalsDashboard() {
     staleTime: 15_000,
     meta: { errorToast: false },
   })
+  const responseData = query.data?.data
+  const sourceChartData = useMemo(
+    () =>
+      responseData
+        ? buildChannelSourceTimeline(
+            responseData.timeline ?? [],
+            responseData.updated_at,
+            responseData.range,
+            chartRangeDays
+          )
+        : { items: [], granularity: 'hour' as TimeGranularity },
+    [responseData, chartRangeDays]
+  )
   if (query.isPending) return <LoadingState />
   if (query.isError || !query.data.data) {
     return (
@@ -354,6 +467,33 @@ export function ChannelTotalsDashboard() {
           )}
         </div>
       )}
+      <ConsumptionDistributionChart
+        title={`${t('Channel source')} · ${t('Quota Distribution')}`}
+        data={sourceChartData.items}
+        defaultChartType='bar'
+        timeGranularity={sourceChartData.granularity}
+        headerActions={
+          !period ? (
+            <div className='bg-muted/60 inline-flex h-7 w-full overflow-x-auto rounded-lg border p-0.5 sm:h-8 sm:w-auto'>
+              {CHART_RANGE_OPTIONS.map((option) => (
+                <button
+                  key={option.days}
+                  type='button'
+                  aria-pressed={chartRangeDays === option.days}
+                  onClick={() => setChartRangeDays(option.days)}
+                  className={`inline-flex shrink-0 items-center rounded-md px-2.5 text-xs font-medium transition-colors ${
+                    chartRangeDays === option.days
+                      ? 'bg-background text-foreground shadow-sm'
+                      : 'text-muted-foreground hover:text-foreground'
+                  }`}
+                >
+                  {t(option.labelKey)}
+                </button>
+              ))}
+            </div>
+          ) : null
+        }
+      />
       <section className='space-y-2'>
         <h3 className='font-medium'>{t('Consumption by channel source')}</h3>
         <UsageTable

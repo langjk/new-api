@@ -129,9 +129,15 @@ export interface ChannelUsageDownstream {
   recent_quota: number
   period_quota: number
 }
+export interface ChannelUsageTimelinePoint {
+  created_at: number
+  source: string
+  quota: number
+}
 export interface ChannelUsageTotals {
   sources: ChannelUsageGroup[]
   users: ChannelUsageGroup[]
+  timeline?: ChannelUsageTimelinePoint[]
   all_users: boolean
   metric: string
   updated_at: number

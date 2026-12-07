@@ -137,3 +137,66 @@ func TestChannelUsageTotalsRejectsNonReconcilingBreakdown(t *testing.T) {
 	amount := int64(9007199254740991)
 	assert.False(t, addChannelUsageAmount(&amount, 1))
 }
+
+func TestChannelUsageTotalsTimelineAggregationAndOwnerIsolation(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "snapshot.json")
+	t.Setenv("DOWNSTREAM_USAGE_SNAPSHOT", path)
+	require.NoError(t, os.WriteFile(path, []byte(`{"channel_totals":{"updated_at":7800,"rows":[{"user_id":1,"source":"gpt-azure","quota":100},{"user_id":1,"source":"claude-azure","quota":50},{"user_id":2,"source":"gpt-openai","quota":300}],"users":[{"id":1,"username":"alice"},{"id":2,"username":"bob"}],"history":[{"start":3600,"end":3900,"rows":[{"user_id":1,"source":"gpt-azure","quota":10},{"user_id":2,"source":"gpt-openai","quota":100}]},{"start":3900,"end":4200,"rows":[{"user_id":1,"source":"gpt-azure","quota":25},{"user_id":1,"source":"claude-azure","quota":15}]},{"start":4200,"end":4500,"error":"counter_changed","rows":[{"user_id":1,"source":"gpt-azure","quota":999}]},{"start":7200,"end":7500,"rows":[{"user_id":1,"source":"claude-azure","quota":35},{"user_id":2,"source":"gpt-azure","quota":40}]}]}}`), 0600))
+
+	type timelineResp struct {
+		Success bool `json:"success"`
+		Data    struct {
+			Timeline []channelUsageTimelinePoint `json:"timeline"`
+		} `json:"data"`
+	}
+
+	// Non-root supplier sees only own channel sources, aggregated by hour, excluding error intervals.
+	adminRec := httptest.NewRecorder()
+	adminCtx, _ := gin.CreateTestContext(adminRec)
+	adminCtx.Set("id", 1)
+	adminCtx.Set("role", common.RoleAdminUser)
+	adminCtx.Request = httptest.NewRequest(http.MethodGet, "/api/data/channel-totals", nil)
+	GetChannelUsageTotals(adminCtx)
+	var adminBody timelineResp
+	require.NoError(t, common.Unmarshal(adminRec.Body.Bytes(), &adminBody))
+	require.True(t, adminBody.Success, adminRec.Body.String())
+	assert.Equal(t, []channelUsageTimelinePoint{
+		{CreatedAt: 3600, Source: "claude-azure", Quota: 15},
+		{CreatedAt: 3600, Source: "gpt-azure", Quota: 35},
+		{CreatedAt: 7200, Source: "claude-azure", Quota: 35},
+	}, adminBody.Data.Timeline)
+	assert.NotContains(t, adminRec.Body.String(), "gpt-openai")
+
+	// Root sees all owners combined by hour and channel source.
+	rootRec := httptest.NewRecorder()
+	rootCtx, _ := gin.CreateTestContext(rootRec)
+	rootCtx.Set("id", 1)
+	rootCtx.Set("role", common.RoleRootUser)
+	rootCtx.Request = httptest.NewRequest(http.MethodGet, "/api/data/channel-totals", nil)
+	GetChannelUsageTotals(rootCtx)
+	var rootBody timelineResp
+	require.NoError(t, common.Unmarshal(rootRec.Body.Bytes(), &rootBody))
+	require.True(t, rootBody.Success, rootRec.Body.String())
+	assert.Equal(t, []channelUsageTimelinePoint{
+		{CreatedAt: 3600, Source: "claude-azure", Quota: 15},
+		{CreatedAt: 3600, Source: "gpt-azure", Quota: 35},
+		{CreatedAt: 3600, Source: "gpt-openai", Quota: 100},
+		{CreatedAt: 7200, Source: "claude-azure", Quota: 35},
+		{CreatedAt: 7200, Source: "gpt-azure", Quota: 40},
+	}, rootBody.Data.Timeline)
+
+	// Time-filtered query restricts timeline to the selected range.
+	rangeRec := httptest.NewRecorder()
+	rangeCtx, _ := gin.CreateTestContext(rangeRec)
+	rangeCtx.Set("id", 1)
+	rangeCtx.Set("role", common.RoleAdminUser)
+	rangeCtx.Request = httptest.NewRequest(http.MethodGet, "/api/data/channel-totals?start_timestamp=3600&end_timestamp=4200", nil)
+	GetChannelUsageTotals(rangeCtx)
+	var rangeBody timelineResp
+	require.NoError(t, common.Unmarshal(rangeRec.Body.Bytes(), &rangeBody))
+	require.True(t, rangeBody.Success, rangeRec.Body.String())
+	assert.Equal(t, []channelUsageTimelinePoint{
+		{CreatedAt: 3600, Source: "claude-azure", Quota: 15},
+		{CreatedAt: 3600, Source: "gpt-azure", Quota: 35},
+	}, rangeBody.Data.Timeline)
+}
