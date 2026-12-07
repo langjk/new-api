@@ -163,8 +163,8 @@ export type DispatcherChannelSyncEvent =
 
 /**
  * Rows from the 'own' scope (non-root channel owners) omit sync_log_id,
- * remote_channel_name, ban_reason and details, and carry a fixed English
- * error_message that is an i18n key.
+ * remote_channel_name and details, and carry a fixed English error_message
+ * that is an i18n key.
  */
 export type DispatcherChannelSyncLog = {
   id: number
@@ -185,7 +185,7 @@ export type DispatcherChannelSyncLog = {
   used_quota: number | null
   delta_quota: number
   remote_status: number | null
-  ban_reason?: string
+  ban_reason: string
   ban_time: number | null
   error_message: string
   details?: string

@@ -1621,7 +1621,7 @@ func TestChannelSyncLogsOwnerScopeAndRedaction(t *testing.T) {
 			ChannelId: own.Id, ChannelName: "own-azure", Downstream: "ds-own", DownstreamGroup: "azure-gpt",
 			RemoteChannelId: 88, RemoteChannelName: "mang-hidden-name", Status: model.DispatchSyncStatusSuccess,
 			Event: model.DispatchChannelEventMarkedDead, PrevUsedQuota: &prevQ, UsedQuota: &nextQ, DeltaQuota: 4000,
-			RemoteStatus: &remoteSt, BanReason: "hidden-ban-reason", BanTime: &banTime,
+			RemoteStatus: &remoteSt, BanReason: "[自动禁用] upstream 401 invalid key", BanTime: &banTime,
 			Details: model.LongText(`{"remote_channel":{"name":"hidden-details"}}`),
 		},
 		{
@@ -1669,17 +1669,18 @@ func TestChannelSyncLogsOwnerScopeAndRedaction(t *testing.T) {
 	require.Len(t, page.Data.Items, 2)
 	for _, item := range page.Data.Items {
 		assert.Equal(t, float64(own.Id), item["channel_id"])
-		for _, field := range []string{"sync_log_id", "remote_channel_name", "ban_reason", "details"} {
+		for _, field := range []string{"sync_log_id", "remote_channel_name", "details"} {
 			assert.NotContains(t, item, field)
 		}
 	}
 	failed, deadRow := page.Data.Items[0], page.Data.Items[1]
 	assert.Equal(t, "Failed to fetch downstream channel stats", failed["error_message"])
 	assert.Equal(t, "", deadRow["error_message"])
+	assert.Equal(t, "[自动禁用] upstream 401 invalid key", deadRow["ban_reason"], "owners see why a downstream disabled their channel")
 	assert.Equal(t, float64(88), deadRow["remote_channel_id"])
 	assert.Equal(t, float64(banTime), deadRow["ban_time"])
 	assert.Equal(t, float64(remoteSt), deadRow["remote_status"])
-	for _, hidden := range []string{"mang-hidden-name", "hidden-ban-reason", "hidden-details", "hidden-fetch-error", "foreign-azure", "ds-foreign"} {
+	for _, hidden := range []string{"mang-hidden-name", "hidden-details", "hidden-fetch-error", "foreign-azure", "ds-foreign"} {
 		assert.NotContains(t, body, hidden)
 	}
 
@@ -1689,6 +1690,7 @@ func TestChannelSyncLogsOwnerScopeAndRedaction(t *testing.T) {
 	}{
 		{query: "?keyword=hidden", total: 0},
 		{query: "?keyword=mang-hidden", total: 0},
+		{query: "?keyword=invalid%20key", total: 1},
 		{query: "?keyword=own-azure", total: 2},
 		{query: "?keyword=azure-gpt", total: 2},
 		{query: fmt.Sprintf("?channel_id=%d", foreign.Id), total: 0},

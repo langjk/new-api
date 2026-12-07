@@ -2251,7 +2251,7 @@ func applyDispatchChannelSyncLogFilter(tx *gorm.DB, filter DispatchChannelSyncLo
 		like := "%" + filter.Keyword + "%"
 		if filter.OwnerId > 0 {
 			// Matching hidden columns would let an owner probe their content.
-			tx = tx.Where("channel_name LIKE ? OR downstream_group LIKE ?", like, like)
+			tx = tx.Where("channel_name LIKE ? OR downstream_group LIKE ? OR ban_reason LIKE ?", like, like, like)
 		} else {
 			tx = tx.Where("channel_name LIKE ? OR remote_channel_name LIKE ? OR downstream_group LIKE ? OR ban_reason LIKE ? OR error_message LIKE ?",
 				like, like, like, like, like)

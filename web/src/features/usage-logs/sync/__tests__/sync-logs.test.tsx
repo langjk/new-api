@@ -131,6 +131,7 @@ const ownerChannelPage: DispatcherChannelSyncLogPage = {
       used_quota: null,
       delta_quota: 0,
       remote_status: null,
+      ban_reason: '',
       ban_time: null,
       error_message: 'Failed to fetch downstream channel stats',
     },
@@ -388,14 +389,37 @@ describe('ChannelSyncLogsViewer owner scope', () => {
     )
   })
 
-  it('limits keyword search to channel and group when scope is own', async () => {
+  it('shows owners the downstream ban reason in the row and details', async () => {
+    const user = userEvent.setup()
+    const banReason = '[自动禁用] status code 401: invalid api key'
+    get.mockResolvedValueOnce({
+      data: {
+        success: true,
+        message: '',
+        data: {
+          ...ownerChannelPage,
+          items: [
+            {
+              ...ownerChannelPage.items[0],
+              status: 'success',
+              event: 'marked_dead',
+              remote_status: 3,
+              ban_reason: banReason,
+              ban_time: 1700000590,
+              error_message: '',
+            },
+          ],
+        },
+      },
+    })
     renderViewer('own')
 
-    expect(await screen.findByText('prod-openai-01')).toBeTruthy()
-    expect(screen.getByLabelText('Search channel or group')).toBeTruthy()
-    expect(screen.queryByLabelText('Search channel, group, or reason')).toBe(
-      null
-    )
+    expect(await screen.findByText(banReason)).toBeTruthy()
+    await user.click(screen.getByRole('button', { name: 'View' }))
+    expect(
+      await screen.findByText('Downstream channel sync details')
+    ).toBeTruthy()
+    expect(screen.getAllByText(banReason)).toHaveLength(2)
   })
 
   it('opens owner details without sync batch, raw JSON, or copy action', async () => {

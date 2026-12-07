@@ -374,12 +374,15 @@ export function ChannelSyncLogsViewer(props: ChannelSyncLogsViewerProps) {
         size: 240,
         cell: ({ row }) => {
           const item = row.original
-          const rawMsg = item.error_message || item.ban_reason
-          if (!rawMsg) {
+          // An owner's error_message is a fixed English sentence that is an
+          // i18n key; ban reasons are downstream text and are shown as is.
+          let msg = item.ban_reason
+          if (item.error_message) {
+            msg = ownScope ? t(item.error_message) : item.error_message
+          }
+          if (!msg) {
             return <span className='text-muted-foreground text-xs'>-</span>
           }
-          // Owner rows carry a fixed English sentence that is an i18n key.
-          const msg = ownScope ? t(rawMsg) : rawMsg
           return (
             <p
               className={
@@ -623,16 +626,8 @@ export function ChannelSyncLogsViewer(props: ChannelSyncLogsViewerProps) {
               />
 
               <Input
-                aria-label={
-                  ownScope
-                    ? t('Search channel or group')
-                    : t('Search channel, group, or reason')
-                }
-                placeholder={
-                  ownScope
-                    ? t('Search channel or group')
-                    : t('Search channel, group, or reason')
-                }
+                aria-label={t('Search channel, group, or reason')}
+                placeholder={t('Search channel, group, or reason')}
                 value={draft.keyword}
                 className='h-8 w-56'
                 onChange={(e) =>

@@ -155,10 +155,11 @@ func GetDispatcherSyncLogs(c *gin.Context) {
 }
 
 // channelOwnerSyncLog is the per-channel sync log row shown to a non-root
-// channel owner. Like redactChannelDispatchInfo it carries only structured
-// fields: downstream channel names, free-form downstream text (ban reasons and
-// fetch errors), sync details and the root-only sync run id are left out, so a
-// field added to the stored log stays root-only until it is listed here.
+// channel owner. Like redactChannelDispatchInfo it lists each field it carries:
+// downstream channel names, raw fetch errors, sync details and the root-only
+// sync run id are left out, so a field added to the stored log stays root-only
+// until it is listed here. The ban reason is shown so owners can see why a
+// downstream disabled their channel.
 type channelOwnerSyncLog struct {
 	Id              int    `json:"id"`
 	SyncType        string `json:"sync_type"`
@@ -176,6 +177,7 @@ type channelOwnerSyncLog struct {
 	UsedQuota       *int64 `json:"used_quota"`
 	DeltaQuota      int64  `json:"delta_quota"`
 	RemoteStatus    *int   `json:"remote_status"`
+	BanReason       string `json:"ban_reason"`
 	BanTime         *int64 `json:"ban_time"`
 	ErrorMessage    string `json:"error_message"`
 }
@@ -319,6 +321,7 @@ func GetDispatcherChannelSyncLogs(c *gin.Context) {
 				UsedQuota:       item.UsedQuota,
 				DeltaQuota:      item.DeltaQuota,
 				RemoteStatus:    item.RemoteStatus,
+				BanReason:       item.BanReason,
 				BanTime:         item.BanTime,
 				ErrorMessage:    errorMessage,
 			})
