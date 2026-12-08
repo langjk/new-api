@@ -63,8 +63,9 @@ func callerOwnsChannels(c *gin.Context, ids ...int) bool {
 }
 
 // callerSupervisesChannels is callerOwnsChannels widened to the channels of
-// the caller's sub-accounts. A top-level supplier may read and
-// enable/disable those channels, so only those routes use it.
+// the caller's sub-accounts. A top-level supplier may read, test, fetch
+// upstream models, enable/disable, and update the model list of those
+// channels, so only those routes use it.
 func callerSupervisesChannels(c *gin.Context, ids ...int) bool {
 	return authorizeChannelOwnership(c, true, ids)
 }
@@ -140,16 +141,23 @@ func channelTransferredFromSubAccount(channel *model.Channel) bool {
 	return transferred
 }
 
+// isRedactedSubAccountChannelForCaller reports whether credential-bearing
+// fields and diagnostic errors on channel must be redacted for caller c: any
+// non-root caller acting on a live or transferred sub-account channel.
+func isRedactedSubAccountChannelForCaller(c *gin.Context, channel *model.Channel) bool {
+	if channel == nil || c == nil || c.GetInt("role") >= common.RoleRootUser {
+		return false
+	}
+	return channel.CreatorId != c.GetInt("id") || channelTransferredFromSubAccount(channel)
+}
+
 // redactSubAccountChannel hides fields that may embed upstream credentials
 // (proxy URLs in setting, auth headers, override bodies, and plugin/custom
 // route configs in settings) when a non-root caller reads a channel created by
 // one of its sub-accounts, including after sub-account deletion transfers
 // creator_id to the parent supplier.
 func redactSubAccountChannel(c *gin.Context, channel *model.Channel) {
-	if channel == nil || c.GetInt("role") >= common.RoleRootUser {
-		return
-	}
-	if channel.CreatorId == c.GetInt("id") && !channelTransferredFromSubAccount(channel) {
+	if !isRedactedSubAccountChannelForCaller(c, channel) {
 		return
 	}
 	channel.Setting = nil

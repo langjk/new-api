@@ -98,11 +98,13 @@ var rootOnlyChannelRoutes = []string{
 }
 
 // subAccountSupervisedChannelRoutes are the :id routes a top-level supplier
-// may also use on its sub-accounts' channels: reading one and enabling or
-// disabling it. Every other :id route stays limited to the caller's own
-// channels.
+// may also use on its sub-accounts' channels: reading one, testing it,
+// fetching its upstream models, and enabling or disabling it. Every other :id
+// route stays limited to the caller's own channels.
 var subAccountSupervisedChannelRoutes = []string{
 	http.MethodGet + " /:id",
+	http.MethodGet + " /test/:id",
+	http.MethodGet + " /fetch_models/:id",
 	http.MethodPost + " /:id/status",
 }
 

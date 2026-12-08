@@ -166,8 +166,9 @@ export function isMultiKeyChannel(channel: Channel): boolean {
 
 /**
  * True when a supplier admin views a channel uploaded by one of its
- * sub-accounts. The supplier may only enable or disable such a channel; the
- * server rejects every other change. Root manages every channel.
+ * sub-accounts. The supplier may test status, edit or fetch the model list,
+ * and enable/disable such a channel; the server rejects all other edits. Root
+ * manages every channel.
  */
 export function isSubAccountChannel(
   channel: Pick<Channel, 'creator_id'>,

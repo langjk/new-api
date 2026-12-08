@@ -459,20 +459,32 @@ func FetchUpstreamModels(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
+	if !callerSupervisesChannels(c, id) {
+		return
+	}
 
 	channel, err := model.GetChannelById(id, true)
 	if err != nil {
 		common.ApiError(c, err)
 		return
 	}
+	redactErr := isRedactedSubAccountChannelForCaller(c, channel)
 	if err := validateAdminChannelURLs(c, channel, true, true); err != nil {
+		if redactErr {
+			common.ApiError(c, errors.New(redactPreflightError(err.Error(), channel, "")))
+			return
+		}
 		common.ApiError(c, err)
 		return
 	}
 
 	ids, err := fetchChannelUpstreamModelIDs(channel)
 	if err != nil {
-		common.ApiErrorT(c, "Failed to fetch models: {{error}}", map[string]any{"error": err.Error()})
+		errMsg := err.Error()
+		if redactErr {
+			errMsg = redactPreflightError(errMsg, channel, "")
+		}
+		common.ApiErrorT(c, "Failed to fetch models: {{error}}", map[string]any{"error": errMsg})
 		return
 	}
 
@@ -1553,13 +1565,53 @@ func UpdateChannel(c *gin.Context) {
 	}
 
 	// Preserve existing ChannelInfo to ensure multi-key channels keep correct state even if the client does not send ChannelInfo in the request.
-	if !callerOwnsChannels(c, channel.Id) {
+	if !callerSupervisesChannels(c, channel.Id) {
 		return
 	}
 	originChannel, err := model.GetChannelById(channel.Id, true)
 	if err != nil {
 		common.ApiError(c, err)
 		return
+	}
+	// A top-level supplier may edit only the model list of a live sub-account's
+	// channel; all other fields stay owned by the sub-account.
+	if c.GetInt("role") < common.RoleRootUser && originChannel.CreatorId != c.GetInt("id") {
+		modelsProvided := false
+		for field := range requestData {
+			if strings.EqualFold(field, "id") {
+				continue
+			}
+			if strings.EqualFold(field, "models") {
+				modelsProvided = true
+				continue
+			}
+			common.ApiErrorT(c, "Only channel models can be updated for sub-account channels")
+			return
+		}
+		if !modelsProvided {
+			common.ApiErrorT(c, "Only channel models can be updated for sub-account channels")
+			return
+		}
+		normalizedModels := make([]string, 0)
+		for item := range strings.SplitSeq(channel.Models, ",") {
+			if item = strings.TrimSpace(item); item != "" && !slices.Contains(normalizedModels, item) {
+				normalizedModels = append(normalizedModels, item)
+			}
+		}
+		if len(normalizedModels) == 0 {
+			common.ApiErrorT(c, "At least one model is required")
+			return
+		}
+		channel = PatchChannel{
+			Channel: model.Channel{
+				Id:     originChannel.Id,
+				Models: strings.Join(normalizedModels, ","),
+			},
+		}
+		requestData = map[string]any{
+			"id":     originChannel.Id,
+			"models": channel.Models,
+		}
 	}
 	if channel.Type == constant.ChannelTypeAdvancedCustom && originChannel.Type != constant.ChannelTypeAdvancedCustom {
 		common.ApiErrorT(c, "Creating Advanced Custom channels is not allowed")

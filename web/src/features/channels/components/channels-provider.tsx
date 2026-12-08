@@ -39,6 +39,7 @@ import type { Channel } from '../types'
 type DialogType =
   | 'create-channel'
   | 'update-channel'
+  | 'edit-models'
   | 'test-channel'
   | 'balance-query'
   | 'fetch-models'

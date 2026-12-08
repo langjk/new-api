@@ -1100,6 +1100,7 @@ export const STATIC_I18N_KEYS = [
   'Only top-level supplier administrators can manage sub-accounts',
   'Sub-account limit reached',
   'Sub-account does not exist',
+  'Only channel models can be updated for sub-account channels',
   'This sub-account was disabled by a system administrator and can only be re-enabled by root',
   // Channel usage dashboard scope notices.
   'Only channels owned by your account are included.',

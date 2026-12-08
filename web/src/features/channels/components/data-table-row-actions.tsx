@@ -100,12 +100,19 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
     ADMIN_PERMISSION_RESOURCES.CHANNEL,
     ADMIN_PERMISSION_ACTIONS.SENSITIVE_WRITE
   )
-  // A sub-account's channel offers only enable and disable to its parent.
-  const statusOnly = isSubAccountChannel(channel, currentUser)
+  // A sub-account's channel lets its parent test status, edit models, fetch
+  // upstream models, and enable/disable, while keeping all other edits owned
+  // by the sub-account.
+  const isSubAccount = isSubAccountChannel(channel, currentUser)
 
   const handleEdit = () => {
     setCurrentRow(channel)
     setOpen('update-channel')
+  }
+
+  const handleEditModels = () => {
+    setCurrentRow(channel)
+    setOpen('edit-models')
   }
 
   const handleTest = () => {
@@ -193,9 +200,8 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
     </Tooltip>
   )
 
-  if (statusOnly) {
-    return <div className='-ml-1.5 flex items-center gap-1'>{statusToggle}</div>
-  }
+  const editActionLabel = isSubAccount ? t('Edit Models') : t('Edit')
+  const handlePrimaryEdit = isSubAccount ? handleEditModels : handleEdit
 
   return (
     <div className='-ml-1.5 flex items-center gap-1'>
@@ -208,15 +214,15 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
                 size='icon-sm'
                 onClick={(e) => {
                   e.stopPropagation()
-                  handleEdit()
+                  handlePrimaryEdit()
                 }}
-                aria-label={t('Edit')}
+                aria-label={editActionLabel}
               />
             }
           >
             <Pencil className='size-4' />
           </TooltipTrigger>
-          <TooltipContent>{t('Edit')}</TooltipContent>
+          <TooltipContent>{editActionLabel}</TooltipContent>
         </Tooltip>
       )}
 
@@ -278,8 +284,8 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
         </DropdownMenuTrigger>
         <DropdownMenuContent align='end' className='w-48'>
           {layout === 'card' && (
-            <DropdownMenuItem onClick={handleEdit}>
-              {t('Edit')}
+            <DropdownMenuItem onClick={handlePrimaryEdit}>
+              {editActionLabel}
               <DropdownMenuShortcut>
                 <Pencil size={16} />
               </DropdownMenuShortcut>
@@ -295,7 +301,7 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
           </DropdownMenuItem>
 
           {/* Query Balance */}
-          {balanceQueryable && (
+          {!isSubAccount && balanceQueryable && (
             <DropdownMenuItem onClick={handleQueryBalance}>
               {t('Query Balance')}
               <DropdownMenuShortcut>
@@ -313,7 +319,7 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
           </DropdownMenuItem>
 
           {/* Detect Upstream Updates (only for fetchable channel types) */}
-          {modelFetchable && (
+          {!isSubAccount && modelFetchable && (
             <DropdownMenuItem
               onClick={() => upstream.detectChannelUpdates(channel)}
             >
@@ -325,7 +331,7 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
           )}
 
           {/* Ollama Models (only for Ollama channels) */}
-          {channel.type === 4 && (
+          {!isSubAccount && channel.type === 4 && (
             <DropdownMenuItem onClick={handleManageOllamaModels}>
               {t('Manage Ollama Models')}
               <DropdownMenuShortcut>
@@ -334,10 +340,12 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
             </DropdownMenuItem>
           )}
 
-          {(canCopyChannel || isMultiKey) && <DropdownMenuSeparator />}
+          {!isSubAccount && (canCopyChannel || isMultiKey) && (
+            <DropdownMenuSeparator />
+          )}
 
           {/* Copy Channel */}
-          {canCopyChannel && (
+          {!isSubAccount && canCopyChannel && (
             <>
               <DropdownMenuItem
                 disabled={!canEditSensitive}
@@ -357,7 +365,7 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
           )}
 
           {/* Manage Keys (only for multi-key channels) */}
-          {isMultiKey && (
+          {!isSubAccount && isMultiKey && (
             <DropdownMenuItem onClick={handleManageKeys}>
               {t('Manage Keys')}
               <DropdownMenuShortcut>
@@ -366,7 +374,7 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
             </DropdownMenuItem>
           )}
 
-          <DropdownMenuSeparator />
+          {!isSubAccount && <DropdownMenuSeparator />}
 
           {/* Delete — 暂时隐藏，保留代码备用
           <DropdownMenuItem

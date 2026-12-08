@@ -39,6 +39,10 @@ func TestChannelStatusRoutesUseExpectedPermissions(t *testing.T) {
 	assertChannelRoutePermission(t, http.MethodGet, "/:id/sglang/status", authz.ChannelRead, controller.GetSGLangChannelStatus)
 	assertChannelRoutePermission(t, http.MethodPost, "/:id/status", authz.ChannelOperate, controller.UpdateChannelStatus)
 	assertChannelRoutePermission(t, http.MethodPost, "/status/batch", authz.ChannelOperate, controller.BatchUpdateChannelStatus)
+	assertChannelRoutePermission(t, http.MethodGet, "/test/:id", authz.ChannelOperate, controller.TestChannel)
+	assertChannelRoutePermission(t, http.MethodGet, "/fetch_models/:id", authz.ChannelOperate, controller.FetchUpstreamModels)
+	assert.Contains(t, subAccountSupervisedChannelRoutes, http.MethodGet+" /test/:id")
+	assert.Contains(t, subAccountSupervisedChannelRoutes, http.MethodGet+" /fetch_models/:id")
 	assertChannelRoutePermission(t, http.MethodPut, "/", authz.ChannelWrite, controller.UpdateChannel)
 }
 

@@ -25,7 +25,7 @@ import { isSubAccountChannel } from '../channel-utils'
 describe('isSubAccountChannel', () => {
   const supplier = { id: 3, role: ROLE.ADMIN }
 
-  it('marks a channel another account uploaded as status-only for a supplier', () => {
+  it('identifies a channel uploaded by another account for a supplier', () => {
     expect(isSubAccountChannel({ creator_id: 8 }, supplier)).toBe(true)
   })
 

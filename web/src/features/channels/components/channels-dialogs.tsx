@@ -21,6 +21,7 @@ import { useChannels } from './channels-provider'
 import { BalanceQueryDialog } from './dialogs/balance-query-dialog'
 import { ChannelTestDialog } from './dialogs/channel-test-dialog'
 import { CopyChannelDialog } from './dialogs/copy-channel-dialog'
+import { EditChannelModelsDialog } from './dialogs/edit-channel-models-dialog'
 import { EditTagDialog } from './dialogs/edit-tag-dialog'
 import { FetchModelsDialog } from './dialogs/fetch-models-dialog'
 import { InferenceStatusDialog } from './dialogs/inference-status-dialog'
@@ -55,6 +56,12 @@ export function ChannelsDialogs() {
         open={open === 'create-channel' || open === 'update-channel'}
         onOpenChange={(v) => !v && setOpen(null)}
         currentRow={open === 'update-channel' ? currentRow : null}
+      />
+
+      {/* Sub-account Channel Models Dialog */}
+      <EditChannelModelsDialog
+        open={open === 'edit-models'}
+        onOpenChange={(v) => !v && setOpen(null)}
       />
 
       {/* Test Channel Dialog */}

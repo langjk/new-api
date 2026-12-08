@@ -333,9 +333,10 @@ func ListVendorOptions(ownerId int) ([]string, map[string]string, error) {
 
 // WhereChannelOwnedBy restricts a channel query to channels created by
 // userID and, when includeSubAccounts is set, to channels created by
-// userID's sub-accounts as well. A top-level supplier may read and
-// enable/disable its sub-accounts' channels but not edit them, so callers
-// pass includeSubAccounts only for those actions.
+// userID's sub-accounts as well. A top-level supplier may read, test, fetch
+// upstream models, enable/disable, and edit the model list of its
+// sub-accounts' channels, so callers pass includeSubAccounts only for those
+// actions.
 func WhereChannelOwnedBy(query *gorm.DB, userID int, includeSubAccounts bool) *gorm.DB {
 	if !includeSubAccounts {
 		return query.Where("creator_id = ?", userID)

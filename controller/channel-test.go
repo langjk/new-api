@@ -961,6 +961,9 @@ func TestChannel(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
+	if !callerSupervisesChannels(c, channelId) {
+		return
+	}
 	channel, err := model.CacheGetChannel(channelId)
 	if err != nil {
 		channel, err = model.GetChannelById(channelId, true)
@@ -969,7 +972,12 @@ func TestChannel(c *gin.Context) {
 			return
 		}
 	}
+	redactErr := isRedactedSubAccountChannelForCaller(c, channel)
 	if err := validateAdminChannelURLs(c, channel, true, true); err != nil {
+		if redactErr {
+			common.ApiError(c, errors.New(redactPreflightError(err.Error(), channel, "")))
+			return
+		}
 		common.ApiError(c, err)
 		return
 	}
@@ -990,6 +998,10 @@ func TestChannel(c *gin.Context) {
 	requestCtx := outboundRequestContext(c)
 	result := testChannel(requestCtx, channel, testUserID, testModel, endpointType, isStream)
 	milliseconds := time.Since(tik).Milliseconds()
+	usingKey := ""
+	if result.context != nil {
+		usingKey = common.GetContextKeyString(result.context, constant.ContextKeyChannelKey)
+	}
 	// Use this test's result for the same live policy as scheduled checks.
 	// Explicit manual checks opt in even when relay auto-disable is off.
 	// A cancelled request or a local failure without a channel context must
@@ -1000,15 +1012,18 @@ func TestChannel(c *gin.Context) {
 			disableThreshold = 10000000 // Same disabled threshold as scheduled checks.
 		}
 		if disable, disableErr := channelTestDisableDecision(result, milliseconds, disableThreshold, true); disable {
-			usingKey := common.GetContextKeyString(result.context, constant.ContextKeyChannelKey)
 			service.DisableChannel(*types.NewChannelError(channel.Id, channel.Type, channel.Name, channel.ChannelInfo.IsMultiKey, usingKey, channel.GetAutoBan()),
 				disableErr.MaskSensitiveErrorWithStatusCode(common.UpstreamAddresses(result.context)...))
 		}
 	}
 	if result.localErr != nil {
+		message := result.localErr.Error()
+		if redactErr {
+			message = redactPreflightError(message, channel, usingKey)
+		}
 		resp := gin.H{
 			"success":         false,
-			"message":         result.localErr.Error(),
+			"message":         message,
 			"upstream_status": result.upstreamStatus,
 			"time":            0.0,
 		}
@@ -1024,9 +1039,13 @@ func TestChannel(c *gin.Context) {
 	go channel.UpdateResponseTime(milliseconds)
 	consumedTime := float64(milliseconds) / 1000.0
 	if result.newAPIError != nil {
+		message := result.newAPIError.Error()
+		if redactErr {
+			message = redactPreflightError(message, channel, usingKey)
+		}
 		resp := gin.H{
 			"success":    false,
-			"message":    result.newAPIError.Error(),
+			"message":    message,
 			"time":       consumedTime,
 			"error_code": result.newAPIError.GetErrorCode(),
 		}

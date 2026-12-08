@@ -2029,3 +2029,137 @@ func TestLogsPrimaryAndSecondaryVendorFiltering(t *testing.T) {
 	assert.True(t, statResp.Success)
 	assert.Equal(t, 350, statResp.Data.Quota)
 }
+
+func TestSupplierSubAccountChannelTestFetchAndModelsEdit(t *testing.T) {
+	setupTaskPluginBindChannelTest(t)
+	require.NoError(t, authz.SetUserPermissions(2, authz.PermissionsMap{
+		authz.ResourceChannel: {
+			authz.ActionRead:    true,
+			authz.ActionWrite:   true,
+			authz.ActionOperate: true,
+		},
+	}))
+	require.NoError(t, model.DB.Create(&model.User{Id: 2, Username: "parent-sup", Role: common.RoleAdminUser, AffCode: "PAR2"}).Error)
+	require.NoError(t, model.DB.Create(&model.User{Id: 3, Username: "other-sup", Role: common.RoleAdminUser, AffCode: "OTH3"}).Error)
+	require.NoError(t, model.DB.Create(&model.User{Id: 4, Username: "sub-sup", Role: common.RoleAdminUser, ParentId: 2, AffCode: "SUB4"}).Error)
+
+	proxySetting := `{"proxy":"http://proxy-user:proxy-secret-val@127.0.0.1:8080"}`
+	headerOverride := `{"Authorization":"Bearer header-secret-val"}`
+	subChannel := model.Channel{
+		Type:           constant.ChannelTypeOpenAI,
+		Name:           "sub-owned-ch",
+		Key:            "sk-sub-secret-key",
+		Models:         "gpt-4o",
+		Group:          "default",
+		CreatorId:      4,
+		Setting:        &proxySetting,
+		HeaderOverride: &headerOverride,
+	}
+	require.NoError(t, subChannel.Insert())
+
+	parentChannel := model.Channel{
+		Type:      constant.ChannelTypeOpenAI,
+		Name:      "parent-owned-ch",
+		Key:       "sk-parent-key",
+		Models:    "gpt-4o",
+		Group:     "default",
+		CreatorId: 2,
+	}
+	require.NoError(t, parentChannel.Insert())
+
+	t.Run("parent edits only models on sub-account channel", func(t *testing.T) {
+		okResp := putUpdateChannel(t, 2, common.RoleAdminUser, fmt.Sprintf(`{"id":%d,"models":" gpt-4o , gpt-4.1 , gpt-4o "}`, subChannel.Id))
+		body := okResp.Body.String()
+		require.Contains(t, body, `"success":true`, body)
+		assert.NotContains(t, body, "sk-sub-secret-key")
+		assert.NotContains(t, body, "proxy-secret-val")
+		assert.NotContains(t, body, "header-secret-val")
+
+		stored, err := model.GetChannelById(subChannel.Id, true)
+		require.NoError(t, err)
+		assert.Equal(t, "gpt-4o,gpt-4.1", stored.Models)
+		assert.Equal(t, "sub-owned-ch", stored.Name)
+		assert.Equal(t, 4, stored.CreatorId)
+		assert.Equal(t, "sk-sub-secret-key", stored.Key)
+		require.NotNil(t, stored.Setting)
+		assert.Contains(t, *stored.Setting, "proxy-secret-val")
+
+		var abilityModels []string
+		require.NoError(t, model.DB.Model(&model.Ability{}).Where("channel_id = ?", subChannel.Id).Pluck("model", &abilityModels).Error)
+		assert.ElementsMatch(t, []string{"gpt-4o", "gpt-4.1"}, abilityModels)
+	})
+
+	t.Run("parent cannot change other fields or clear models on sub-account channel", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			payload string
+			wantMsg string
+		}{
+			{
+				name:    "extra name field",
+				payload: fmt.Sprintf(`{"id":%d,"models":"gpt-4o","name":"renamed"}`, subChannel.Id),
+				wantMsg: "Only channel models can be updated for sub-account channels",
+			},
+			{
+				name:    "uppercase extra field",
+				payload: fmt.Sprintf(`{"id":%d,"models":"gpt-4o","MODEL_MAPPING":"{\"a\":\"b\"}"}`, subChannel.Id),
+				wantMsg: "Only channel models can be updated for sub-account channels",
+			},
+			{
+				name:    "missing models field",
+				payload: fmt.Sprintf(`{"id":%d}`, subChannel.Id),
+				wantMsg: "Only channel models can be updated for sub-account channels",
+			},
+			{
+				name:    "empty models list",
+				payload: fmt.Sprintf(`{"id":%d,"models":" , , "}`, subChannel.Id),
+				wantMsg: "At least one model is required",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				resp := putUpdateChannel(t, 2, common.RoleAdminUser, tc.payload)
+				assert.Contains(t, resp.Body.String(), `"success":false`)
+				assert.Contains(t, resp.Body.String(), tc.wantMsg)
+			})
+		}
+
+		// Unrelated supplier and sub-account on parent's channel stay blocked.
+		foreignResp := putUpdateChannel(t, 3, common.RoleAdminUser, fmt.Sprintf(`{"id":%d,"models":"gpt-4o"}`, subChannel.Id))
+		assert.Contains(t, foreignResp.Body.String(), "Channel does not exist")
+
+		subOnParent := putUpdateChannel(t, 4, common.RoleAdminUser, fmt.Sprintf(`{"id":%d,"models":"gpt-4o"}`, parentChannel.Id))
+		assert.Contains(t, subOnParent.Body.String(), "Channel does not exist")
+	})
+
+	t.Run("parent can test and fetch models on sub-account channel with credential redaction", func(t *testing.T) {
+		callByID := func(userID int, channelID int, path string, handler gin.HandlerFunc) string {
+			rec := httptest.NewRecorder()
+			ctx, _ := gin.CreateTestContext(rec)
+			ctx.Set("id", userID)
+			ctx.Set("role", common.RoleAdminUser)
+			ctx.Params = gin.Params{{Key: "id", Value: fmt.Sprint(channelID)}}
+			ctx.Request = httptest.NewRequest(http.MethodGet, path, nil)
+			handler(ctx)
+			return rec.Body.String()
+		}
+
+		// Parent reaches TestChannel and FetchUpstreamModels (fails on private proxy SSRF, not ownership) without leaking proxy credentials.
+		testBody := callByID(2, subChannel.Id, fmt.Sprintf("/api/channel/test/%d", subChannel.Id), TestChannel)
+		assert.Contains(t, testBody, `"success":false`)
+		assert.NotContains(t, testBody, "Channel does not exist")
+		assert.NotContains(t, testBody, "proxy-secret-val")
+		assert.NotContains(t, testBody, "sk-sub-secret-key")
+
+		fetchBody := callByID(2, subChannel.Id, fmt.Sprintf("/api/channel/fetch_models/%d", subChannel.Id), FetchUpstreamModels)
+		assert.Contains(t, fetchBody, `"success":false`)
+		assert.NotContains(t, fetchBody, "Channel does not exist")
+		assert.NotContains(t, fetchBody, "proxy-secret-val")
+		assert.NotContains(t, fetchBody, "sk-sub-secret-key")
+
+		// Unrelated supplier and sub-account on parent's channel are denied as missing.
+		assert.Contains(t, callByID(3, subChannel.Id, fmt.Sprintf("/api/channel/test/%d", subChannel.Id), TestChannel), "Channel does not exist")
+		assert.Contains(t, callByID(3, subChannel.Id, fmt.Sprintf("/api/channel/fetch_models/%d", subChannel.Id), FetchUpstreamModels), "Channel does not exist")
+		assert.Contains(t, callByID(4, parentChannel.Id, fmt.Sprintf("/api/channel/test/%d", parentChannel.Id), TestChannel), "Channel does not exist")
+		assert.Contains(t, callByID(4, parentChannel.Id, fmt.Sprintf("/api/channel/fetch_models/%d", parentChannel.Id), FetchUpstreamModels), "Channel does not exist")
+	})
+}
