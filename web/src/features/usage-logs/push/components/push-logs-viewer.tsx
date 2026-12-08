@@ -44,6 +44,10 @@ import {
   LogsFilterInput,
   LogsFilterToolbar,
 } from '../../components/logs-filter-toolbar'
+import {
+  buildVendorFilterOptions,
+  shouldClearSecondaryVendor,
+} from '../../lib/vendor-options'
 
 const EMPTY_ITEMS: DispatcherPushLog[] = []
 
@@ -54,6 +58,8 @@ type FilterDraft = {
   event: string
   status: string
   triggerSource: string
+  primaryVendor: string
+  secondaryVendor: string
   channelId: string
   remoteChannelId: string
   keyword: string
@@ -68,6 +74,8 @@ const INITIAL_DRAFT: FilterDraft = {
   event: '',
   status: '',
   triggerSource: '',
+  primaryVendor: '',
+  secondaryVendor: '',
   channelId: '',
   remoteChannelId: '',
   keyword: '',
@@ -191,6 +199,8 @@ export function PushLogsViewer() {
       event: applied.event || undefined,
       status: applied.status || undefined,
       triggerSource: applied.triggerSource || undefined,
+      creatorParentUsername: applied.primaryVendor || undefined,
+      creatorUsername: applied.secondaryVendor || undefined,
       channelId: parsePositiveInt(applied.channelId),
       remoteChannelId: parsePositiveInt(applied.remoteChannelId),
       keyword: applied.keyword.trim() || undefined,
@@ -209,6 +219,25 @@ export function PushLogsViewer() {
   })
 
   const downstreams = query.data?.downstreams ?? []
+  const creatorParents = query.data?.creator_parents
+  const {
+    primaryOptions: primaryVendorOptions,
+    secondaryOptions: secondaryVendorOptions,
+  } = useMemo(
+    () =>
+      buildVendorFilterOptions({
+        creatorUsernames: query.data?.creator_usernames,
+        creatorParents: query.data?.creator_parents,
+        selectedPrimary: draft.primaryVendor,
+        selectedSecondary: draft.secondaryVendor,
+      }),
+    [
+      draft.primaryVendor,
+      draft.secondaryVendor,
+      query.data?.creator_parents,
+      query.data?.creator_usernames,
+    ]
+  )
   const summary = query.data?.summary ?? {
     success_count: 0,
     retry_count: 0,
@@ -457,6 +486,8 @@ export function PushLogsViewer() {
       draft.event === applied.event &&
       draft.status === applied.status &&
       draft.triggerSource === applied.triggerSource &&
+      draft.primaryVendor === applied.primaryVendor &&
+      draft.secondaryVendor === applied.secondaryVendor &&
       draft.channelId === applied.channelId &&
       draft.remoteChannelId === applied.remoteChannelId &&
       draft.keyword === applied.keyword &&
@@ -493,6 +524,8 @@ export function PushLogsViewer() {
     draft.action,
     draft.event,
     draft.status,
+    draft.primaryVendor,
+    draft.secondaryVendor,
   ].filter(Boolean).length
   const hasCustomTimeRange =
     draft.startTimestamp !== defaultTimeRange.startTimestamp ||
@@ -622,6 +655,55 @@ export function PushLogsViewer() {
           <NativeSelectOption value='skipped'>
             {t('Skipped')}
           </NativeSelectOption>
+        </NativeSelect>
+      </LogsFilterField>
+
+      <LogsFilterField>
+        <NativeSelect
+          aria-label={t('Primary vendor')}
+          className='w-full'
+          value={draft.primaryVendor}
+          onChange={(e) => {
+            const nextPrimary = e.target.value
+            const nextSecondary = shouldClearSecondaryVendor(
+              nextPrimary,
+              draft.secondaryVendor,
+              creatorParents
+            )
+              ? ''
+              : draft.secondaryVendor
+            applyImmediate({
+              primaryVendor: nextPrimary,
+              secondaryVendor: nextSecondary,
+            })
+          }}
+        >
+          <NativeSelectOption value=''>
+            {t('All primary vendors')}
+          </NativeSelectOption>
+          {primaryVendorOptions.map((option) => (
+            <NativeSelectOption key={option.value} value={option.value}>
+              {option.label}
+            </NativeSelectOption>
+          ))}
+        </NativeSelect>
+      </LogsFilterField>
+
+      <LogsFilterField>
+        <NativeSelect
+          aria-label={t('Secondary vendor')}
+          className='w-full'
+          value={draft.secondaryVendor}
+          onChange={(e) => applyImmediate({ secondaryVendor: e.target.value })}
+        >
+          <NativeSelectOption value=''>
+            {t('All secondary vendors')}
+          </NativeSelectOption>
+          {secondaryVendorOptions.map((option) => (
+            <NativeSelectOption key={option.value} value={option.value}>
+              {option.label}
+            </NativeSelectOption>
+          ))}
         </NativeSelect>
       </LogsFilterField>
     </>

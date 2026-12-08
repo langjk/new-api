@@ -359,6 +359,15 @@ it('keeps the two-row desktop layout when stats are provided', () => {
   expect(
     container.querySelector('[data-slot="logs-filter-compact-row"]')
   ).toBeNull()
+  const primaryRow = container.querySelector(
+    '[data-slot="logs-filter-primary-row"]'
+  )
+  expect(primaryRow).not.toBeNull()
+  expect(primaryRow).toHaveClass('flex-wrap')
+  expect(primaryRow?.className).toContain(
+    '*:data-[wide=true]:sm:min-w-[23.5rem]'
+  )
+  expect(primaryRow?.className).toContain('*:data-[wide=true]:sm:max-w-96')
   expect(screen.getByText('Usage stats')).toBeVisible()
   expect(screen.getByRole('button', { name: 'Expand' })).toBeVisible()
   expect(screen.getByRole('button', { name: 'Search' })).toBeVisible()

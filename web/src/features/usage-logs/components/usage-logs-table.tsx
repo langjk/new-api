@@ -252,7 +252,11 @@ export function UsageLogsTable({ logCategory }: UsageLogsTableProps) {
       }
       toolbar={
         isCommon ? (
-          <CommonLogsFilterBar table={table} />
+          <CommonLogsFilterBar
+            table={table}
+            creatorUsernames={data?.creator_usernames}
+            creatorParents={data?.creator_parents}
+          />
         ) : (
           <TaskLogsFilterBar table={table} logCategory={logCategory} />
         )

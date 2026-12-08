@@ -55,6 +55,8 @@ const samplePushPage: DispatcherPushLogPage = {
   page_size: 20,
   total: 2,
   downstreams: ['noahgrape', 'man'],
+  creator_usernames: ['alice', 'sub-alice', 'bob'],
+  creator_parents: { 'sub-alice': 'alice' },
   summary: {
     success_count: 1,
     retry_count: 0,
@@ -178,6 +180,34 @@ describe('PushLogsViewer', () => {
           params: expect.objectContaining({
             action: 'repush',
             downstream: 'man',
+          }),
+        })
+      )
+    })
+
+    await user.selectOptions(screen.getByLabelText('Primary vendor'), 'alice')
+    await waitFor(() => {
+      expect(get).toHaveBeenCalledWith(
+        '/api/dispatcher/push-logs',
+        expect.objectContaining({
+          params: expect.objectContaining({
+            creator_parent_username: 'alice',
+          }),
+        })
+      )
+    })
+
+    await user.selectOptions(
+      screen.getByLabelText('Secondary vendor'),
+      'sub-alice'
+    )
+    await waitFor(() => {
+      expect(get).toHaveBeenCalledWith(
+        '/api/dispatcher/push-logs',
+        expect.objectContaining({
+          params: expect.objectContaining({
+            creator_parent_username: 'alice',
+            creator_username: 'sub-alice',
           }),
         })
       )

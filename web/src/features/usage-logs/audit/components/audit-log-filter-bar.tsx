@@ -28,6 +28,10 @@ import {
   LogsFilterInput,
   LogsFilterToolbar,
 } from '../../components/logs-filter-toolbar'
+import {
+  buildVendorFilterOptions,
+  shouldClearSecondaryVendor,
+} from '../../lib/vendor-options'
 import type { AuditFilters, AuditLog } from '../api'
 import { AUDIT_SEVERITY_FILTER_OPTIONS } from '../lib/audit-severity'
 
@@ -57,6 +61,8 @@ export function AuditLogFilterBar(props: {
   filters: AuditFilters
   defaultTimeRange: Pick<AuditFilters, 'start_timestamp' | 'end_timestamp'>
   defaultSeverity?: string
+  creatorUsernames?: string[]
+  creatorParents?: Record<string, string>
   onChange: (patch: Partial<AuditFilters>) => void
   scope: 'all' | 'self'
   accessOnly?: boolean
@@ -72,6 +78,15 @@ export function AuditLogFilterBar(props: {
   onReset: () => void
 }) {
   const { t } = useTranslation()
+  const {
+    primaryOptions: primaryVendorOptions,
+    secondaryOptions: secondaryVendorOptions,
+  } = buildVendorFilterOptions({
+    creatorUsernames: props.creatorUsernames,
+    creatorParents: props.creatorParents,
+    selectedPrimary: props.filters.creator_parent_username,
+    selectedSecondary: props.filters.creator_username,
+  })
   const dateFilter = (
     <LogsFilterField wide>
       <CompactDateTimeRangePicker
@@ -155,6 +170,43 @@ export function AuditLogFilterBar(props: {
           props.onChange({ success: value === 'all' ? undefined : value })
         }
       />
+      {props.scope === 'all' && !props.accessOnly && (
+        <>
+          <AuditFilterSelect
+            label={t('Primary vendor')}
+            value={props.filters.creator_parent_username ?? 'all'}
+            options={[
+              { value: 'all', label: t('All primary vendors') },
+              ...primaryVendorOptions,
+            ]}
+            onChange={(value) => {
+              const nextPrimary = value === 'all' ? undefined : value
+              const clearSecondary = shouldClearSecondaryVendor(
+                nextPrimary ?? '',
+                props.filters.creator_username ?? '',
+                props.creatorParents
+              )
+              props.onChange({
+                creator_parent_username: nextPrimary,
+                ...(clearSecondary ? { creator_username: undefined } : {}),
+              })
+            }}
+          />
+          <AuditFilterSelect
+            label={t('Secondary vendor')}
+            value={props.filters.creator_username ?? 'all'}
+            options={[
+              { value: 'all', label: t('All secondary vendors') },
+              ...secondaryVendorOptions,
+            ]}
+            onChange={(value) =>
+              props.onChange({
+                creator_username: value === 'all' ? undefined : value,
+              })
+            }
+          />
+        </>
+      )}
     </>
   )
   const advancedFilters =
@@ -228,6 +280,8 @@ export function AuditLogFilterBar(props: {
     [
       props.filters.success,
       props.filters.severity !== props.defaultSeverity,
+      props.filters.creator_parent_username,
+      props.filters.creator_username,
       !props.accessOnly && props.categoryMode !== props.defaultCategoryMode,
       props.tokenScope !== props.defaultTokenScope,
     ].filter(Boolean).length

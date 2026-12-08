@@ -54,6 +54,8 @@ type AuditLog struct {
 type AuditLogFilter struct {
 	SelfView        bool // Server-selected metadata projection, independent of the viewer's actual role.
 	UserId          int
+	UserIds         []int
+	ForceEmpty      bool
 	Username        string
 	Category        string
 	ExcludeCategory string
@@ -243,6 +245,9 @@ func writeAuditLogRow(ctx context.Context, entry AuditLog) {
 }
 
 func GetAuditLogs(filter AuditLogFilter, start, limit, viewerRole int) ([]*AuditLog, int64, error) {
+	if filter.ForceEmpty {
+		return []*AuditLog{}, 0, nil
+	}
 	query := LOG_DB.Model(&AuditLog{})
 	if common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
 		// Decode native JSON through database/sql as text for AuditOther.Scan.
@@ -257,6 +262,9 @@ func GetAuditLogs(filter AuditLogFilter, start, limit, viewerRole int) ([]*Audit
 	}
 	if filter.UserId > 0 {
 		query = query.Where("user_id = ?", filter.UserId)
+	}
+	if len(filter.UserIds) > 0 {
+		query = query.Where("user_id IN ?", filter.UserIds)
 	}
 	if filter.Username != "" {
 		query = query.Where("username = ?", filter.Username)

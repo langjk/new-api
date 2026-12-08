@@ -54,7 +54,11 @@ function FilterFixture() {
   })
   return (
     <UsageLogsProvider>
-      <CommonLogsFilterBar table={table} />
+      <CommonLogsFilterBar
+        table={table}
+        creatorUsernames={['alice', 'sub-alice', 'bob']}
+        creatorParents={{ 'sub-alice': 'alice' }}
+      />
     </UsageLogsProvider>
   )
 }
@@ -300,5 +304,34 @@ it('keeps historical auto values editable when auto is the only available group'
   await userEvent.click(screen.getByRole('button', { name: 'Search' }))
   await waitFor(() =>
     expect(router.state.location.search).toMatchObject({ group: 'retired' })
+  )
+})
+
+it('filters by primary and secondary vendor in the administrator view and hides them for regular users', async () => {
+  await renderFilter()
+  expect(
+    screen.queryByRole('combobox', { name: 'Primary vendor' })
+  ).not.toBeInTheDocument()
+  cleanup()
+
+  useAuthStore.getState().auth.setUser({ id: 1, username: 'root', role: 100 })
+  const router = await renderFilter()
+  await userEvent.click(
+    screen.getByRole('combobox', { name: 'Primary vendor' })
+  )
+  await userEvent.click(await screen.findByRole('option', { name: 'alice' }))
+  await userEvent.click(
+    screen.getByRole('combobox', { name: 'Secondary vendor' })
+  )
+  await userEvent.click(
+    await screen.findByRole('option', { name: 'alice / sub-alice' })
+  )
+  await userEvent.click(screen.getByRole('button', { name: 'Search' }))
+  await waitFor(() =>
+    expect(router.state.location.search).toMatchObject({
+      primaryVendor: 'alice',
+      secondaryVendor: 'sub-alice',
+      page: 1,
+    })
   )
 })

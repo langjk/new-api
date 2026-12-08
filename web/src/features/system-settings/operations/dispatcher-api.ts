@@ -208,6 +208,8 @@ export type DispatcherChannelSyncLogPage = {
   items: DispatcherChannelSyncLog[]
   summary: DispatcherChannelSyncLogSummary
   downstreams: string[]
+  creator_usernames?: string[]
+  creator_parents?: Record<string, string>
 }
 
 export type DispatcherChannelSyncLogsParams = {
@@ -224,6 +226,8 @@ export type DispatcherChannelSyncLogsParams = {
   remoteStatus?: number
   channelId?: number
   remoteChannelId?: number
+  creatorParentUsername?: string
+  creatorUsername?: string
   keyword?: string
   onlyDelta?: boolean
   startTimestamp?: number
@@ -283,6 +287,8 @@ export type DispatcherPushLogPage = {
   items: DispatcherPushLog[]
   summary: DispatcherPushLogSummary
   downstreams: string[]
+  creator_usernames?: string[]
+  creator_parents?: Record<string, string>
 }
 
 export type DispatcherPushLogsParams = {
@@ -296,6 +302,8 @@ export type DispatcherPushLogsParams = {
   downstreamGroup?: string
   channelId?: number
   remoteChannelId?: number
+  creatorParentUsername?: string
+  creatorUsername?: string
   keyword?: string
   startTimestamp?: number
   endTimestamp?: number
@@ -388,6 +396,10 @@ export async function getDispatcherPushLogs(
   if (params.downstreamGroup) query.downstream_group = params.downstreamGroup
   if (params.channelId) query.channel_id = params.channelId
   if (params.remoteChannelId) query.remote_channel_id = params.remoteChannelId
+  if (params.creatorParentUsername) {
+    query.creator_parent_username = params.creatorParentUsername
+  }
+  if (params.creatorUsername) query.creator_username = params.creatorUsername
   if (params.keyword) query.keyword = params.keyword
   if (params.startTimestamp) query.start_timestamp = params.startTimestamp
   if (params.endTimestamp) query.end_timestamp = params.endTimestamp
@@ -408,6 +420,10 @@ export async function getDispatcherPushLogs(
       failed_count: 0,
     },
     downstreams: Array.isArray(data?.downstreams) ? data.downstreams : [],
+    creator_usernames: Array.isArray(data?.creator_usernames)
+      ? data.creator_usernames
+      : [],
+    creator_parents: data?.creator_parents ?? {},
   }
 }
 
@@ -433,6 +449,10 @@ export async function getDispatcherChannelSyncLogs(
   if (params.remoteStatus) query.remote_status = params.remoteStatus
   if (params.channelId) query.channel_id = params.channelId
   if (params.remoteChannelId) query.remote_channel_id = params.remoteChannelId
+  if (params.creatorParentUsername) {
+    query.creator_parent_username = params.creatorParentUsername
+  }
+  if (params.creatorUsername) query.creator_username = params.creatorUsername
   if (params.keyword) query.keyword = params.keyword
   if (params.onlyDelta) query.only_delta = true
   if (params.startTimestamp) query.start_timestamp = params.startTimestamp
@@ -456,6 +476,10 @@ export async function getDispatcherChannelSyncLogs(
       dead_count: 0,
     },
     downstreams: Array.isArray(data?.downstreams) ? data.downstreams : [],
+    creator_usernames: Array.isArray(data?.creator_usernames)
+      ? data.creator_usernames
+      : [],
+    creator_parents: data?.creator_parents ?? {},
   }
 }
 

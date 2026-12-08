@@ -2,6 +2,8 @@ package model
 
 import (
 	"errors"
+	"slices"
+	"strings"
 
 	"github.com/QuantumNous/new-api/common"
 	"gorm.io/gorm"
@@ -218,6 +220,115 @@ func ResolveChannelOwners(channelIDs []int) (map[int]UserParentSummary, error) {
 		}
 	}
 	return result, nil
+}
+
+// ResolveVendorFilterUserIDs resolves the user IDs matched by optional primary
+// vendor (top-level account + its sub-accounts) and secondary vendor
+// (sub-account) usernames. active is false when neither filter is set. When
+// active is true and the returned slice is empty, no records can match.
+func ResolveVendorFilterUserIDs(primaryVendor string, secondaryVendor string) ([]int, bool, error) {
+	primaryVendor = strings.TrimSpace(primaryVendor)
+	secondaryVendor = strings.TrimSpace(secondaryVendor)
+	if primaryVendor == "" && secondaryVendor == "" {
+		return nil, false, nil
+	}
+	if DB == nil {
+		return []int{}, true, nil
+	}
+
+	var primaryUser User
+	if primaryVendor != "" {
+		err := DB.Unscoped().Select("id").Where("username = ? AND parent_id = ?", primaryVendor, 0).First(&primaryUser).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return []int{}, true, nil
+		}
+		if err != nil {
+			return nil, true, err
+		}
+	}
+
+	if secondaryVendor != "" {
+		var subUser User
+		err := DB.Unscoped().Select("id", "parent_id").Where("username = ? AND parent_id > ?", secondaryVendor, 0).First(&subUser).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return []int{}, true, nil
+		}
+		if err != nil {
+			return nil, true, err
+		}
+		if primaryUser.Id > 0 && subUser.ParentId != primaryUser.Id {
+			return []int{}, true, nil
+		}
+		return []int{subUser.Id}, true, nil
+	}
+
+	ids, err := SupervisedUserIDs(primaryUser.Id)
+	if err != nil {
+		return nil, true, err
+	}
+	return ids, true, nil
+}
+
+// ResolveVendorFilterChannelIDs resolves channel IDs created by users matched
+// by optional primary/secondary vendor filters.
+func ResolveVendorFilterChannelIDs(primaryVendor string, secondaryVendor string) ([]int, bool, error) {
+	userIDs, active, err := ResolveVendorFilterUserIDs(primaryVendor, secondaryVendor)
+	if err != nil || !active || len(userIDs) == 0 {
+		return []int{}, active, err
+	}
+	channelIDs := make([]int, 0)
+	if err := DB.Model(&Channel{}).Where("creator_id IN ?", userIDs).Pluck("id", &channelIDs).Error; err != nil {
+		return nil, true, err
+	}
+	return channelIDs, true, nil
+}
+
+// ListVendorOptions returns sorted vendor usernames and sub-account-to-parent
+// mappings for filter dropdowns. When ownerId > 0, results stay within that
+// supplier and its sub-accounts; when ownerId == 0, all channel creators and
+// admin/sub-account vendors are included.
+func ListVendorOptions(ownerId int) ([]string, map[string]string, error) {
+	usernames := make([]string, 0)
+	parents := make(map[string]string)
+	if DB == nil {
+		return usernames, parents, nil
+	}
+
+	var userIDs []int
+	if ownerId > 0 {
+		var err error
+		userIDs, err = SupervisedUserIDs(ownerId)
+		if err != nil {
+			return nil, nil, err
+		}
+	} else {
+		var creatorIDs []int
+		if err := DB.Model(&Channel{}).Distinct("creator_id").Where("creator_id > ?", 0).Pluck("creator_id", &creatorIDs).Error; err != nil {
+			return nil, nil, err
+		}
+		var supplierIDs []int
+		if err := DB.Model(&User{}).Where("role = ? OR parent_id > ?", common.RoleAdminUser, 0).Pluck("id", &supplierIDs).Error; err != nil {
+			return nil, nil, err
+		}
+		userIDs = append(creatorIDs, supplierIDs...)
+	}
+
+	resolved, err := ResolveUserParents(userIDs)
+	if err != nil {
+		return nil, nil, err
+	}
+	for _, summary := range resolved {
+		if summary.Username == "" {
+			continue
+		}
+		usernames = append(usernames, summary.Username)
+		if summary.ParentUsername != "" {
+			parents[summary.Username] = summary.ParentUsername
+		}
+	}
+	slices.Sort(usernames)
+	usernames = slices.Compact(usernames)
+	return usernames, parents, nil
 }
 
 // WhereChannelOwnedBy restricts a channel query to channels created by

@@ -463,6 +463,9 @@ type LogFilter struct {
 	Username          string
 	TokenName         string
 	Channel           int
+	CreatorIds        []int
+	ChannelIds        []int
+	ForceEmpty        bool
 	Group             string
 	RequestId         string
 	UpstreamRequestId string
@@ -497,6 +500,11 @@ func (f LogFilter) apply(tx *gorm.DB) (*gorm.DB, error) {
 	if f.Channel != 0 {
 		tx = tx.Where("logs.channel_id = ?", f.Channel)
 	}
+	if len(f.CreatorIds) > 0 && DB != nil && DB == LOG_DB && !common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
+		tx = tx.Where("logs.channel_id IN (?)", DB.Model(&Channel{}).Select("id").Where("creator_id IN ?", f.CreatorIds))
+	} else if len(f.ChannelIds) > 0 {
+		tx = tx.Where("logs.channel_id IN ?", f.ChannelIds)
+	}
 	if f.Group != "" {
 		tx = tx.Where("logs."+logGroupCol+" = ?", f.Group)
 	}
@@ -504,6 +512,9 @@ func (f LogFilter) apply(tx *gorm.DB) (*gorm.DB, error) {
 }
 
 func GetAllLogs(filter LogFilter, startIdx int, num int) (logs []*Log, total int64, err error) {
+	if filter.ForceEmpty {
+		return []*Log{}, 0, nil
+	}
 	tx, err := filter.apply(LOG_DB)
 	if err != nil {
 		return nil, 0, err
@@ -597,6 +608,9 @@ func GetUserLogs(userId int, filter LogFilter, startIdx int, num int) (logs []*L
 // administrator with role sees it. Rows are read one at a time, so an export
 // never holds the whole result in memory.
 func StreamAllLogs(ctx context.Context, filter LogFilter, role int, fn func(*Log) error) error {
+	if filter.ForceEmpty {
+		return nil
+	}
 	tx, err := filter.apply(LOG_DB.WithContext(ctx))
 	if err != nil {
 		return err
@@ -667,7 +681,11 @@ type Stat struct {
 }
 
 func SumUsedQuota(logType int, startTimestamp int64, endTimestamp int64, modelName string, username string, tokenName string, channel int, group string) (stat Stat, err error) {
-	return sumUsedQuota(0, logType, startTimestamp, endTimestamp, modelName, username, tokenName, channel, group)
+	return sumUsedQuota(0, logType, startTimestamp, endTimestamp, modelName, username, tokenName, channel, group, nil, nil, false)
+}
+
+func SumUsedQuotaWithFilter(filter LogFilter) (stat Stat, err error) {
+	return sumUsedQuota(0, filter.Type, filter.StartTimestamp, filter.EndTimestamp, filter.ModelName, filter.Username, filter.TokenName, filter.Channel, filter.Group, filter.CreatorIds, filter.ChannelIds, filter.ForceEmpty)
 }
 
 // SumUserUsedQuota aggregates consumption strictly for userId without
@@ -676,10 +694,13 @@ func SumUserUsedQuota(userId int, logType int, startTimestamp int64, endTimestam
 	if userId <= 0 {
 		return stat, nil
 	}
-	return sumUsedQuota(userId, logType, startTimestamp, endTimestamp, modelName, "", tokenName, 0, group)
+	return sumUsedQuota(userId, logType, startTimestamp, endTimestamp, modelName, "", tokenName, 0, group, nil, nil, false)
 }
 
-func sumUsedQuota(userId int, logType int, startTimestamp int64, endTimestamp int64, modelName string, username string, tokenName string, channel int, group string) (stat Stat, err error) {
+func sumUsedQuota(userId int, logType int, startTimestamp int64, endTimestamp int64, modelName string, username string, tokenName string, channel int, group string, creatorIds []int, channelIds []int, forceEmpty bool) (stat Stat, err error) {
+	if forceEmpty {
+		return stat, nil
+	}
 	tx := LOG_DB.Table("logs").Select("COALESCE(sum(quota), 0) quota")
 
 	// 为rpm和tpm创建单独的查询
@@ -715,6 +736,14 @@ func sumUsedQuota(userId int, logType int, startTimestamp int64, endTimestamp in
 	if channel != 0 {
 		tx = tx.Where("channel_id = ?", channel)
 		rpmTpmQuery = rpmTpmQuery.Where("channel_id = ?", channel)
+	}
+	if len(creatorIds) > 0 && DB != nil && DB == LOG_DB && !common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
+		sub := DB.Model(&Channel{}).Select("id").Where("creator_id IN ?", creatorIds)
+		tx = tx.Where("channel_id IN (?)", sub)
+		rpmTpmQuery = rpmTpmQuery.Where("channel_id IN (?)", DB.Model(&Channel{}).Select("id").Where("creator_id IN ?", creatorIds))
+	} else if len(channelIds) > 0 {
+		tx = tx.Where("channel_id IN ?", channelIds)
+		rpmTpmQuery = rpmTpmQuery.Where("channel_id IN ?", channelIds)
 	}
 	if group != "" {
 		tx = tx.Where(logGroupCol+" = ?", group)

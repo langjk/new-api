@@ -3,6 +3,7 @@ package controller
 import (
 	"net/http"
 	"strconv"
+	"strings"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/i18n"
@@ -15,7 +16,7 @@ import (
 
 // logFilterFromQuery reads the log search shared by the log list and the log
 // export. Username and channel are read only for administrators.
-func logFilterFromQuery(c *gin.Context, admin bool) model.LogFilter {
+func logFilterFromQuery(c *gin.Context, admin bool) (model.LogFilter, error) {
 	logType, _ := strconv.Atoi(c.Query("type"))
 	startTimestamp, _ := strconv.ParseInt(c.Query("start_timestamp"), 10, 64)
 	endTimestamp, _ := strconv.ParseInt(c.Query("end_timestamp"), 10, 64)
@@ -32,8 +33,34 @@ func logFilterFromQuery(c *gin.Context, admin bool) model.LogFilter {
 	if admin {
 		filter.Username = c.Query("username")
 		filter.Channel, _ = strconv.Atoi(c.Query("channel"))
+		primaryVendor := strings.TrimSpace(c.Query("creator_parent_username"))
+		secondaryVendor := strings.TrimSpace(c.Query("creator_username"))
+		if len(primaryVendor) > 64 || len(secondaryVendor) > 64 {
+			return filter, common.NewMessage("Invalid parameters")
+		}
+		if primaryVendor != "" || secondaryVendor != "" {
+			if model.DB != nil && model.DB == model.LOG_DB && !common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
+				creatorIDs, active, err := model.ResolveVendorFilterUserIDs(primaryVendor, secondaryVendor)
+				if err != nil {
+					return filter, err
+				}
+				if active {
+					filter.CreatorIds = creatorIDs
+					filter.ForceEmpty = len(creatorIDs) == 0
+				}
+			} else {
+				channelIDs, active, err := model.ResolveVendorFilterChannelIDs(primaryVendor, secondaryVendor)
+				if err != nil {
+					return filter, err
+				}
+				if active {
+					filter.ChannelIds = channelIDs
+					filter.ForceEmpty = len(channelIDs) == 0
+				}
+			}
+		}
 	}
-	return filter
+	return filter, nil
 }
 
 // limitLogTimeRange returns the start of a log or dashboard search kept within
@@ -60,7 +87,12 @@ func limitLogTimeRange(startTimestamp int64, endTimestamp int64) (int64, error) 
 
 func GetAllLogs(c *gin.Context) {
 	pageInfo := common.GetPageQuery(c)
-	logs, total, err := model.GetAllLogs(logFilterFromQuery(c, true), pageInfo.GetStartIdx(), pageInfo.GetPageSize())
+	filter, err := logFilterFromQuery(c, true)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	logs, total, err := model.GetAllLogs(filter, pageInfo.GetStartIdx(), pageInfo.GetPageSize())
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -70,15 +102,25 @@ func GetAllLogs(c *gin.Context) {
 	} else {
 		model.FormatRootLogs(logs)
 	}
-	pageInfo.SetTotal(int(total))
-	pageInfo.SetItems(logs)
-	common.ApiSuccess(c, pageInfo)
+	creatorUsernames, creatorParents, _ := model.ListVendorOptions(0)
+	common.ApiSuccess(c, gin.H{
+		"page":              pageInfo.Page,
+		"page_size":         pageInfo.GetPageSize(),
+		"total":             int(total),
+		"items":             logs,
+		"creator_usernames": creatorUsernames,
+		"creator_parents":   creatorParents,
+	})
 	return
 }
 
 func GetUserLogs(c *gin.Context) {
 	pageInfo := common.GetPageQuery(c)
-	filter := logFilterFromQuery(c, false)
+	filter, err := logFilterFromQuery(c, false)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
 	if c.GetInt("role") < common.RoleRootUser {
 		startTimestamp, err := limitLogTimeRange(filter.StartTimestamp, filter.EndTimestamp)
 		if err != nil {
@@ -92,9 +134,15 @@ func GetUserLogs(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	pageInfo.SetTotal(int(total))
-	pageInfo.SetItems(logs)
-	common.ApiSuccess(c, pageInfo)
+	creatorUsernames, creatorParents, _ := model.ListVendorOptions(0)
+	common.ApiSuccess(c, gin.H{
+		"page":              pageInfo.Page,
+		"page_size":         pageInfo.GetPageSize(),
+		"total":             int(total),
+		"items":             logs,
+		"creator_usernames": creatorUsernames,
+		"creator_parents":   creatorParents,
+	})
 	return
 }
 
@@ -117,7 +165,11 @@ func ExportUserLogs(c *gin.Context) {
 // one export at a time, and every export stays within the longest log time
 // range.
 func exportLogs(c *gin.Context, all bool) {
-	filter := logFilterFromQuery(c, all)
+	filter, err := logFilterFromQuery(c, all)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
 	startTimestamp, err := limitLogTimeRange(filter.StartTimestamp, filter.EndTimestamp)
 	if err != nil {
 		common.ApiError(c, err)
@@ -213,15 +265,12 @@ func GetLogByKey(c *gin.Context) {
 }
 
 func GetLogsStat(c *gin.Context) {
-	logType, _ := strconv.Atoi(c.Query("type"))
-	startTimestamp, _ := strconv.ParseInt(c.Query("start_timestamp"), 10, 64)
-	endTimestamp, _ := strconv.ParseInt(c.Query("end_timestamp"), 10, 64)
-	tokenName := c.Query("token_name")
-	username := c.Query("username")
-	modelName := c.Query("model_name")
-	channel, _ := strconv.Atoi(c.Query("channel"))
-	group := c.Query("group")
-	stat, err := model.SumUsedQuota(logType, startTimestamp, endTimestamp, modelName, username, tokenName, channel, group)
+	filter, err := logFilterFromQuery(c, true)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	stat, err := model.SumUsedQuotaWithFilter(filter)
 	if err != nil {
 		common.ApiError(c, err)
 		return

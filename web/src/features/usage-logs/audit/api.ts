@@ -59,6 +59,8 @@ export interface AuditFilters {
   token_ref?: string
   exclude_token_ref?: string
   username?: string
+  creator_parent_username?: string
+  creator_username?: string
   request_id?: string
   // The actor's role when the event began: 1 user, 10 admin, 100 root.
   actor_role?: string
@@ -66,9 +68,19 @@ export interface AuditFilters {
 export async function getAuditLogs(
   scope: 'all' | 'self',
   params: AuditFilters
-): Promise<{ items: AuditLog[]; total: number }> {
+): Promise<{
+  items: AuditLog[]
+  total: number
+  creator_usernames?: string[]
+  creator_parents?: Record<string, string>
+}> {
   const response = await api.get<
-    ApiResponse<{ items: AuditLog[]; total: number }>
+    ApiResponse<{
+      items: AuditLog[]
+      total: number
+      creator_usernames?: string[]
+      creator_parents?: Record<string, string>
+    }>
   >(scope === 'all' ? '/api/audit' : '/api/audit/self', { params })
   if (!response.data.success || !response.data.data) {
     throw createServerError(response.data, t('Failed to load audit records'))

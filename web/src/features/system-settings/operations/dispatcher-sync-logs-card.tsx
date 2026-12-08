@@ -372,7 +372,7 @@ export function DispatcherSyncLogsCard() {
           </p>
         </div>
         <div className='flex flex-wrap items-center gap-2'>
-          <div className='w-full sm:w-auto sm:min-w-64'>
+          <div className='w-full sm:w-96 sm:shrink-0'>
             <CompactDateTimeRangePicker
               allowClear
               start={

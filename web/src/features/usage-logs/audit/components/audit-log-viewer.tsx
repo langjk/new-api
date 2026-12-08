@@ -73,6 +73,10 @@ export function AuditLogViewer(props: {
   const [tokenScope, setTokenScope] = useState<string>(defaultTokenScope)
   const params: AuditFilters = { ...filters }
   if (params.severity === undefined) delete params.severity
+  if (params.creator_parent_username === undefined) {
+    delete params.creator_parent_username
+  }
+  if (params.creator_username === undefined) delete params.creator_username
   if (props.accessOnly) {
     params.category = 'access_token'
   } else if (categoryMode === 'core') {
@@ -173,6 +177,8 @@ export function AuditLogViewer(props: {
               filters={filters}
               defaultTimeRange={defaultTimeRange}
               defaultSeverity={defaultSeverity}
+              creatorUsernames={query.data?.creator_usernames}
+              creatorParents={query.data?.creator_parents}
               onChange={update}
               scope={props.scope}
               accessOnly={props.accessOnly}

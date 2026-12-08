@@ -308,6 +308,24 @@ func GetDispatcherChannelSyncLogs(c *gin.Context) {
 		filter.OwnerId = c.GetInt("id")
 	}
 
+	primaryVendor := strings.TrimSpace(c.Query("creator_parent_username"))
+	secondaryVendor := strings.TrimSpace(c.Query("creator_username"))
+	if len(primaryVendor) > 64 || len(secondaryVendor) > 64 {
+		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid parameters"))
+		return
+	}
+	if primaryVendor != "" || secondaryVendor != "" {
+		creatorIDs, active, resolveErr := model.ResolveVendorFilterUserIDs(primaryVendor, secondaryVendor)
+		if resolveErr != nil {
+			common.ApiErrorStatus(c, http.StatusInternalServerError, common.NewMessage("Failed to load sync logs"))
+			return
+		}
+		if active {
+			filter.CreatorIds = creatorIDs
+			filter.ForceEmpty = len(creatorIDs) == 0
+		}
+	}
+
 	pageInfo := common.GetPageQuery(c)
 	pageSize := min(pageInfo.GetPageSize(), 100)
 	pageInfo.PageSize = pageSize
@@ -366,13 +384,16 @@ func GetDispatcherChannelSyncLogs(c *gin.Context) {
 				ErrorMessage:          errorMessage,
 			})
 		}
+		creatorUsernames, creatorParents, _ := model.ListVendorOptions(filter.OwnerId)
 		common.ApiSuccess(c, gin.H{
-			"page":        pageInfo.Page,
-			"page_size":   pageSize,
-			"total":       total,
-			"items":       ownerItems,
-			"summary":     summary,
-			"downstreams": downstreams,
+			"page":              pageInfo.Page,
+			"page_size":         pageSize,
+			"total":             total,
+			"items":             ownerItems,
+			"summary":           summary,
+			"downstreams":       downstreams,
+			"creator_usernames": creatorUsernames,
+			"creator_parents":   creatorParents,
 		})
 		return
 	}
@@ -391,14 +412,17 @@ func GetDispatcherChannelSyncLogs(c *gin.Context) {
 			}
 		}
 	}
+	creatorUsernames, creatorParents, _ := model.ListVendorOptions(0)
 
 	common.ApiSuccess(c, gin.H{
-		"page":        pageInfo.Page,
-		"page_size":   pageSize,
-		"total":       total,
-		"items":       items,
-		"summary":     summary,
-		"downstreams": downstreams,
+		"page":              pageInfo.Page,
+		"page_size":         pageSize,
+		"total":             total,
+		"items":             items,
+		"summary":           summary,
+		"downstreams":       downstreams,
+		"creator_usernames": creatorUsernames,
+		"creator_parents":   creatorParents,
 	})
 }
 
@@ -498,6 +522,23 @@ func GetDispatcherPushLogs(c *gin.Context) {
 		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid parameters"))
 		return
 	}
+	primaryVendor := strings.TrimSpace(c.Query("creator_parent_username"))
+	secondaryVendor := strings.TrimSpace(c.Query("creator_username"))
+	if len(primaryVendor) > 64 || len(secondaryVendor) > 64 {
+		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid parameters"))
+		return
+	}
+	if primaryVendor != "" || secondaryVendor != "" {
+		creatorIDs, active, resolveErr := model.ResolveVendorFilterUserIDs(primaryVendor, secondaryVendor)
+		if resolveErr != nil {
+			common.ApiErrorStatus(c, http.StatusInternalServerError, common.NewMessage("Failed to load push logs"))
+			return
+		}
+		if active {
+			filter.CreatorIds = creatorIDs
+			filter.ForceEmpty = len(creatorIDs) == 0
+		}
+	}
 
 	pageInfo := common.GetPageQuery(c)
 	pageSize := min(pageInfo.GetPageSize(), 100)
@@ -529,14 +570,17 @@ func GetDispatcherPushLogs(c *gin.Context) {
 			}
 		}
 	}
+	creatorUsernames, creatorParents, _ := model.ListVendorOptions(0)
 
 	common.ApiSuccess(c, gin.H{
-		"page":        pageInfo.Page,
-		"page_size":   pageSize,
-		"total":       total,
-		"items":       items,
-		"summary":     summary,
-		"downstreams": downstreams,
+		"page":              pageInfo.Page,
+		"page_size":         pageSize,
+		"total":             total,
+		"items":             items,
+		"summary":           summary,
+		"downstreams":       downstreams,
+		"creator_usernames": creatorUsernames,
+		"creator_parents":   creatorParents,
 	})
 }
 

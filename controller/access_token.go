@@ -411,6 +411,25 @@ func GetAuditLogs(c *gin.Context) {
 		success := raw == "true"
 		filter.Success = &success
 	}
+	if !filter.SelfView {
+		primaryVendor := strings.TrimSpace(c.Query("creator_parent_username"))
+		secondaryVendor := strings.TrimSpace(c.Query("creator_username"))
+		if len(primaryVendor) > 64 || len(secondaryVendor) > 64 {
+			common.ApiErrorMsg(c, "Invalid audit filters")
+			return
+		}
+		if primaryVendor != "" || secondaryVendor != "" {
+			userIDs, active, resolveErr := model.ResolveVendorFilterUserIDs(primaryVendor, secondaryVendor)
+			if resolveErr != nil {
+				common.ApiError(c, resolveErr)
+				return
+			}
+			if active {
+				filter.UserIds = userIDs
+				filter.ForceEmpty = len(userIDs) == 0
+			}
+		}
+	}
 	logs, total, err := model.GetAuditLogs(filter, page.GetStartIdx(), page.GetPageSize(), viewerRole)
 	if err != nil {
 		common.ApiError(c, err)
@@ -430,6 +449,18 @@ func GetAuditLogs(c *gin.Context) {
 				}
 			}
 		}
+	}
+	if !filter.SelfView {
+		creatorUsernames, creatorParents, _ := model.ListVendorOptions(0)
+		common.ApiSuccess(c, gin.H{
+			"page":              page.Page,
+			"page_size":         page.PageSize,
+			"total":             int(total),
+			"items":             logs,
+			"creator_usernames": creatorUsernames,
+			"creator_parents":   creatorParents,
+		})
+		return
 	}
 	page.SetItems(logs)
 	page.SetTotal(int(total))

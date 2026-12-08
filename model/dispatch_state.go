@@ -279,7 +279,9 @@ type DispatchChannelSyncLogFilter struct {
 	// OwnerId > 0 limits rows to channels created by that user or by its
 	// supplier sub-accounts, and limits Keyword to the columns a channel owner
 	// is shown.
-	OwnerId int
+	OwnerId    int
+	CreatorIds []int
+	ForceEmpty bool
 }
 
 // DispatchChannelSyncLogSummary holds aggregate stats for the current filtered query.
@@ -327,6 +329,8 @@ type DispatchPushLogFilter struct {
 	Keyword         string
 	StartTime       int64
 	EndTime         int64
+	CreatorIds      []int
+	ForceEmpty      bool
 }
 
 // DispatchPushLogSummary holds aggregate counts for the current filtered push log query.
@@ -2264,6 +2268,9 @@ func applyDispatchChannelSyncLogFilter(tx *gorm.DB, filter DispatchChannelSyncLo
 	if filter.OwnerId > 0 {
 		tx = tx.Where("channel_id IN (?)", WhereChannelOwnedBy(DB.Model(&Channel{}).Select("id"), filter.OwnerId, true))
 	}
+	if len(filter.CreatorIds) > 0 {
+		tx = tx.Where("channel_id IN (?)", DB.Model(&Channel{}).Select("id").Where("creator_id IN ?", filter.CreatorIds))
+	}
 	if filter.Keyword != "" {
 		like := "%" + filter.Keyword + "%"
 		if filter.OwnerId > 0 {
@@ -2289,7 +2296,7 @@ func applyDispatchChannelSyncLogFilter(tx *gorm.DB, filter DispatchChannelSyncLo
 // GetDispatchChannelSyncLogs returns paginated per-channel sync logs and aggregate summary.
 func GetDispatchChannelSyncLogs(filter DispatchChannelSyncLogFilter, startIdx int, num int) ([]*DispatchChannelSyncLog, int64, DispatchChannelSyncLogSummary, error) {
 	var summary DispatchChannelSyncLogSummary
-	if DB == nil {
+	if DB == nil || filter.ForceEmpty {
 		return []*DispatchChannelSyncLog{}, 0, summary, nil
 	}
 	base := applyDispatchChannelSyncLogFilter(silentDB().Model(&DispatchChannelSyncLog{}), filter)
@@ -2426,6 +2433,9 @@ func applyDispatchPushLogFilter(tx *gorm.DB, filter DispatchPushLogFilter) *gorm
 	if filter.RemoteChannelId > 0 {
 		tx = tx.Where("remote_channel_id = ?", filter.RemoteChannelId)
 	}
+	if len(filter.CreatorIds) > 0 {
+		tx = tx.Where("channel_id IN (?)", DB.Model(&Channel{}).Select("id").Where("creator_id IN ?", filter.CreatorIds))
+	}
 	if filter.Keyword != "" {
 		like := "%" + filter.Keyword + "%"
 		tx = tx.Where("channel_name LIKE ? OR remote_channel_name LIKE ? OR downstream_group LIKE ? OR stage LIKE ? OR error_message LIKE ?",
@@ -2443,7 +2453,7 @@ func applyDispatchPushLogFilter(tx *gorm.DB, filter DispatchPushLogFilter) *gorm
 // GetDispatchPushLogs returns paginated push logs and aggregate counts ordered newest first.
 func GetDispatchPushLogs(filter DispatchPushLogFilter, startIdx int, num int) ([]*DispatchPushLog, int64, DispatchPushLogSummary, error) {
 	var summary DispatchPushLogSummary
-	if DB == nil {
+	if DB == nil || filter.ForceEmpty {
 		return []*DispatchPushLog{}, 0, summary, nil
 	}
 	base := applyDispatchPushLogFilter(silentDB().Model(&DispatchPushLog{}), filter)
@@ -2510,3 +2520,4 @@ func PruneDispatchPushLogs(retentionSeconds int64, maxRows int) error {
 	}
 	return nil
 }
+

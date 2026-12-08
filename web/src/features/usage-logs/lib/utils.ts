@@ -193,6 +193,12 @@ export function buildApiParams(config: {
     ...(isAdmin && searchParams.username
       ? { username: String(searchParams.username) }
       : {}),
+    ...(isAdmin && searchParams.primaryVendor
+      ? { creator_parent_username: String(searchParams.primaryVendor) }
+      : {}),
+    ...(isAdmin && searchParams.secondaryVendor
+      ? { creator_username: String(searchParams.secondaryVendor) }
+      : {}),
     ...(searchParams.requestId
       ? { request_id: String(searchParams.requestId) }
       : {}),

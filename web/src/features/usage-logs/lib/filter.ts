@@ -54,6 +54,12 @@ export function buildSearchParams(
         ...(commonFilters.token && { token: commonFilters.token }),
         ...(commonFilters.group && { group: commonFilters.group }),
         ...(commonFilters.username && { username: commonFilters.username }),
+        ...(commonFilters.primaryVendor && {
+          primaryVendor: commonFilters.primaryVendor,
+        }),
+        ...(commonFilters.secondaryVendor && {
+          secondaryVendor: commonFilters.secondaryVendor,
+        }),
         ...(commonFilters.requestId && { requestId: commonFilters.requestId }),
         ...(commonFilters.upstreamRequestId && {
           upstreamRequestId: commonFilters.upstreamRequestId,

@@ -47,6 +47,10 @@ import {
   LogsFilterInput,
   LogsFilterToolbar,
 } from '../../components/logs-filter-toolbar'
+import {
+  buildVendorFilterOptions,
+  shouldClearSecondaryVendor,
+} from '../../lib/vendor-options'
 import { SyncStatusGuidePopover } from './sync-status-guide-popover'
 
 const EMPTY_ITEMS: DispatcherChannelSyncLog[] = []
@@ -60,6 +64,8 @@ type FilterDraft = {
   status: string
   remoteStatus: string
   sourceTable: string
+  primaryVendor: string
+  secondaryVendor: string
   channelId: string
   remoteChannelId: string
   syncLogId: string
@@ -80,6 +86,8 @@ const INITIAL_DRAFT: FilterDraft = {
   status: '',
   remoteStatus: '',
   sourceTable: '',
+  primaryVendor: '',
+  secondaryVendor: '',
   channelId: '',
   remoteChannelId: '',
   syncLogId: '',
@@ -231,6 +239,10 @@ export function ChannelSyncLogsViewer(props: ChannelSyncLogsViewerProps) {
       status: applied.status || undefined,
       remoteStatus: parsePositiveInt(applied.remoteStatus),
       sourceTable: applied.sourceTable || undefined,
+      creatorParentUsername: ownScope
+        ? undefined
+        : applied.primaryVendor || undefined,
+      creatorUsername: applied.secondaryVendor || undefined,
       channelId: parsePositiveInt(applied.channelId),
       remoteChannelId: parsePositiveInt(applied.remoteChannelId),
       syncLogId: ownScope ? undefined : parsePositiveInt(applied.syncLogId),
@@ -251,6 +263,26 @@ export function ChannelSyncLogsViewer(props: ChannelSyncLogsViewerProps) {
   })
 
   const downstreams = query.data?.downstreams ?? []
+  const creatorParents = query.data?.creator_parents
+  const {
+    primaryOptions: primaryVendorOptions,
+    secondaryOptions: secondaryVendorOptions,
+  } = useMemo(
+    () =>
+      buildVendorFilterOptions({
+        creatorUsernames: query.data?.creator_usernames,
+        creatorParents: query.data?.creator_parents,
+        selectedPrimary: ownScope ? '' : draft.primaryVendor,
+        selectedSecondary: draft.secondaryVendor,
+      }),
+    [
+      draft.primaryVendor,
+      draft.secondaryVendor,
+      ownScope,
+      query.data?.creator_parents,
+      query.data?.creator_usernames,
+    ]
+  )
   const summary = query.data?.summary ?? {
     total_delta_quota: 0,
     failed_count: 0,
@@ -523,6 +555,8 @@ export function ChannelSyncLogsViewer(props: ChannelSyncLogsViewerProps) {
       draft.status === applied.status &&
       draft.remoteStatus === applied.remoteStatus &&
       draft.sourceTable === applied.sourceTable &&
+      draft.primaryVendor === applied.primaryVendor &&
+      draft.secondaryVendor === applied.secondaryVendor &&
       draft.channelId === applied.channelId &&
       draft.remoteChannelId === applied.remoteChannelId &&
       draft.syncLogId === applied.syncLogId &&
@@ -564,6 +598,8 @@ export function ChannelSyncLogsViewer(props: ChannelSyncLogsViewerProps) {
     draft.downstream,
     draft.event,
     draft.remoteStatus,
+    ownScope ? '' : draft.primaryVendor,
+    draft.secondaryVendor,
     draft.onlyDelta !== DEFAULT_ONLY_DELTA,
   ].filter(Boolean).length
   const hasCustomTimeRange =
@@ -675,6 +711,61 @@ export function ChannelSyncLogsViewer(props: ChannelSyncLogsViewerProps) {
           </NativeSelectOption>
         </NativeSelect>
       </LogsFilterField>
+
+      {!ownScope && (
+        <LogsFilterField>
+          <NativeSelect
+            aria-label={t('Primary vendor')}
+            className='w-full'
+            value={draft.primaryVendor}
+            onChange={(e) => {
+              const nextPrimary = e.target.value
+              const nextSecondary = shouldClearSecondaryVendor(
+                nextPrimary,
+                draft.secondaryVendor,
+                creatorParents
+              )
+                ? ''
+                : draft.secondaryVendor
+              applyImmediate({
+                primaryVendor: nextPrimary,
+                secondaryVendor: nextSecondary,
+              })
+            }}
+          >
+            <NativeSelectOption value=''>
+              {t('All primary vendors')}
+            </NativeSelectOption>
+            {primaryVendorOptions.map((option) => (
+              <NativeSelectOption key={option.value} value={option.value}>
+                {option.label}
+              </NativeSelectOption>
+            ))}
+          </NativeSelect>
+        </LogsFilterField>
+      )}
+
+      {(!ownScope || secondaryVendorOptions.length > 0) && (
+        <LogsFilterField>
+          <NativeSelect
+            aria-label={t('Secondary vendor')}
+            className='w-full'
+            value={draft.secondaryVendor}
+            onChange={(e) =>
+              applyImmediate({ secondaryVendor: e.target.value })
+            }
+          >
+            <NativeSelectOption value=''>
+              {t('All secondary vendors')}
+            </NativeSelectOption>
+            {secondaryVendorOptions.map((option) => (
+              <NativeSelectOption key={option.value} value={option.value}>
+                {option.label}
+              </NativeSelectOption>
+            ))}
+          </NativeSelect>
+        </LogsFilterField>
+      )}
 
       <LogsFilterField>
         <div className='border-input flex h-8 items-center gap-2 rounded-lg border px-2.5'>

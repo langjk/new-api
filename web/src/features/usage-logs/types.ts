@@ -54,6 +54,8 @@ export interface CommonLogFilters extends CommonFilters {
   token?: string
   group?: string
   username?: string
+  primaryVendor?: string
+  secondaryVendor?: string
   requestId?: string
   upstreamRequestId?: string
 }
@@ -523,6 +525,8 @@ export interface GetLogsParams {
   start_timestamp?: number
   end_timestamp?: number
   channel?: number
+  creator_parent_username?: string
+  creator_username?: string
   group?: string
   request_id?: string
   upstream_request_id?: string
@@ -536,6 +540,8 @@ export interface GetLogsResponse {
     total: number
     page: number
     page_size: number
+    creator_usernames?: string[]
+    creator_parents?: Record<string, string>
   }
 }
 
@@ -547,6 +553,8 @@ export interface GetLogStatsParams {
   start_timestamp?: number
   end_timestamp?: number
   channel?: number
+  creator_parent_username?: string
+  creator_username?: string
   group?: string
   request_id?: string
   upstream_request_id?: string

@@ -62,6 +62,8 @@ const sampleChannelPage: DispatcherChannelSyncLogPage = {
   page_size: 20,
   total: 1,
   downstreams: ['noahgrape', 'man'],
+  creator_usernames: ['alice', 'sub-alice', 'bob'],
+  creator_parents: { 'sub-alice': 'alice' },
   summary: {
     total_delta_quota: 500000,
     failed_count: 0,
@@ -234,6 +236,34 @@ describe('ChannelSyncLogsViewer', () => {
         expect.objectContaining({
           params: expect.objectContaining({
             remote_status: 3,
+          }),
+        })
+      )
+    })
+
+    await user.selectOptions(screen.getByLabelText('Primary vendor'), 'alice')
+    await waitFor(() => {
+      expect(get).toHaveBeenCalledWith(
+        '/api/dispatcher/channel-sync-logs',
+        expect.objectContaining({
+          params: expect.objectContaining({
+            creator_parent_username: 'alice',
+          }),
+        })
+      )
+    })
+
+    await user.selectOptions(
+      screen.getByLabelText('Secondary vendor'),
+      'sub-alice'
+    )
+    await waitFor(() => {
+      expect(get).toHaveBeenCalledWith(
+        '/api/dispatcher/channel-sync-logs',
+        expect.objectContaining({
+          params: expect.objectContaining({
+            creator_parent_username: 'alice',
+            creator_username: 'sub-alice',
           }),
         })
       )

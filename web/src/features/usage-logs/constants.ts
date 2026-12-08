@@ -42,6 +42,8 @@ export const DEFAULT_LOG_STATS: LogStatistics = {
 export const DEFAULT_LOGS_DATA = {
   items: [],
   total: 0,
+  creator_usernames: [] as string[],
+  creator_parents: {} as Record<string, string>,
 }
 
 // ============================================================================

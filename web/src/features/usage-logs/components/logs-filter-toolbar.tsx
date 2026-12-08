@@ -282,7 +282,7 @@ export function LogsFilterToolbar<TData>(props: LogsFilterToolbarProps<TData>) {
             'flex flex-wrap items-center gap-2',
             '*:data-[slot=logs-filter-field]:max-sm:w-full',
             '*:data-[wide=false]:sm:w-40',
-            '*:data-[wide=true]:sm:max-w-96 *:data-[wide=true]:sm:min-w-56 *:data-[wide=true]:sm:flex-[1_1_18rem]'
+            '*:data-[wide=true]:sm:max-w-96 *:data-[wide=true]:sm:min-w-[23.5rem] *:data-[wide=true]:sm:flex-[1_1_24rem]'
           )}
         >
           {props.primaryFilters}
@@ -316,7 +316,15 @@ export function LogsFilterToolbar<TData>(props: LogsFilterToolbarProps<TData>) {
       )}
     >
       <div className='flex flex-wrap items-center gap-2'>
-        <div className='grid min-w-0 flex-1 grid-cols-1 gap-2 sm:grid-cols-[repeat(auto-fit,minmax(10rem,1fr))]'>
+        <div
+          data-slot='logs-filter-primary-row'
+          className={cn(
+            'flex min-w-0 flex-1 flex-wrap items-center gap-2',
+            '*:data-[slot=logs-filter-field]:max-sm:w-full',
+            '*:data-[wide=false]:sm:min-w-36 *:data-[wide=false]:sm:flex-[1_1_9.5rem]',
+            '*:data-[wide=true]:sm:max-w-96 *:data-[wide=true]:sm:min-w-[23.5rem] *:data-[wide=true]:sm:flex-[1_1_24rem]'
+          )}
+        >
           {props.primaryFilters}
         </div>
         {advancedToggle && (

@@ -1917,3 +1917,115 @@ func TestGetDispatcherPushLogsRootOnlyAndFiltering(t *testing.T) {
 	require.Len(t, resp.Data.Items, 1)
 	assert.Equal(t, "mang-alice-501", resp.Data.Items[0].RemoteChannelName)
 }
+
+func TestLogsPrimaryAndSecondaryVendorFiltering(t *testing.T) {
+	setupChannelCreateTest(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.DispatchChannelSyncLog{}, &model.DispatchPushLog{}))
+	gin.SetMode(gin.TestMode)
+
+	alice := model.User{Username: "vendor-alice", Role: common.RoleAdminUser, Status: common.UserStatusEnabled, AffCode: "valice"}
+	bob := model.User{Username: "vendor-bob", Role: common.RoleAdminUser, Status: common.UserStatusEnabled, AffCode: "vbob"}
+	require.NoError(t, model.DB.Create(&alice).Error)
+	require.NoError(t, model.DB.Create(&bob).Error)
+	subAlice := model.User{Username: "sub-alice", Role: common.RoleAdminUser, Status: common.UserStatusEnabled, ParentId: alice.Id, AffCode: "vsalice"}
+	subBob := model.User{Username: "sub-bob", Role: common.RoleAdminUser, Status: common.UserStatusEnabled, ParentId: bob.Id, AffCode: "vsbob"}
+	require.NoError(t, model.DB.Create(&subAlice).Error)
+	require.NoError(t, model.DB.Create(&subBob).Error)
+
+	chAlice := model.Channel{Name: "ch-alice", Key: "k-a", CreatorId: alice.Id}
+	chSubAlice := model.Channel{Name: "ch-sub-alice", Key: "k-sa", CreatorId: subAlice.Id}
+	chSubBob := model.Channel{Name: "ch-sub-bob", Key: "k-sb", CreatorId: subBob.Id}
+	require.NoError(t, model.DB.Create(&chAlice).Error)
+	require.NoError(t, model.DB.Create(&chSubAlice).Error)
+	require.NoError(t, model.DB.Create(&chSubBob).Error)
+
+	// Seed usage logs, audit logs, sync logs, and push logs across all 3 channels/actors.
+	require.NoError(t, model.LOG_DB.Create(&[]model.Log{
+		{UserId: alice.Id, Username: "u1", ChannelId: chAlice.Id, Type: model.LogTypeConsume, Quota: 100, CreatedAt: 1700001000},
+		{UserId: subAlice.Id, Username: "u2", ChannelId: chSubAlice.Id, Type: model.LogTypeConsume, Quota: 250, CreatedAt: 1700001010},
+		{UserId: subBob.Id, Username: "u3", ChannelId: chSubBob.Id, Type: model.LogTypeConsume, Quota: 400, CreatedAt: 1700001020},
+	}).Error)
+	require.NoError(t, model.LOG_DB.Create(&[]model.AuditLog{
+		{EventId: "ev-a", UserId: alice.Id, Username: alice.Username, ActorRole: common.RoleAdminUser, CreatedAt: 1700001000, Category: model.AuditCategoryOperation, Severity: model.AuditSeverityHigh, Action: "channel.update", Success: true},
+		{EventId: "ev-sa", UserId: subAlice.Id, Username: subAlice.Username, ActorRole: common.RoleAdminUser, CreatedAt: 1700001010, Category: model.AuditCategoryOperation, Severity: model.AuditSeverityHigh, Action: "channel.update", Success: true},
+		{EventId: "ev-sb", UserId: subBob.Id, Username: subBob.Username, ActorRole: common.RoleAdminUser, CreatedAt: 1700001020, Category: model.AuditCategoryOperation, Severity: model.AuditSeverityHigh, Action: "channel.update", Success: true},
+	}).Error)
+	require.NoError(t, model.CreateDispatchChannelSyncLogsBatch([]model.DispatchChannelSyncLog{
+		{SyncLogId: 1, SyncType: model.DispatchSyncTypeUsage, SyncedAt: 1700001000, ChannelId: chAlice.Id, ChannelName: chAlice.Name, Downstream: "ds1", RemoteChannelId: 1, Status: model.DispatchSyncStatusSuccess, Event: model.DispatchChannelEventQuotaChanged, DeltaQuota: 10},
+		{SyncLogId: 2, SyncType: model.DispatchSyncTypeUsage, SyncedAt: 1700001010, ChannelId: chSubAlice.Id, ChannelName: chSubAlice.Name, Downstream: "ds1", RemoteChannelId: 2, Status: model.DispatchSyncStatusSuccess, Event: model.DispatchChannelEventQuotaChanged, DeltaQuota: 20},
+		{SyncLogId: 3, SyncType: model.DispatchSyncTypeUsage, SyncedAt: 1700001020, ChannelId: chSubBob.Id, ChannelName: chSubBob.Name, Downstream: "ds1", RemoteChannelId: 3, Status: model.DispatchSyncStatusSuccess, Event: model.DispatchChannelEventQuotaChanged, DeltaQuota: 30},
+	}))
+	for _, entry := range []model.DispatchPushLog{
+		{PushedAt: 1700001000, Action: model.DispatchPushActionCreate, Event: model.DispatchPushEventCreated, Status: model.DispatchPushStatusSuccess, ChannelId: chAlice.Id, ChannelName: chAlice.Name, Downstream: "ds1"},
+		{PushedAt: 1700001010, Action: model.DispatchPushActionCreate, Event: model.DispatchPushEventCreated, Status: model.DispatchPushStatusSuccess, ChannelId: chSubAlice.Id, ChannelName: chSubAlice.Name, Downstream: "ds1"},
+		{PushedAt: 1700001020, Action: model.DispatchPushActionCreate, Event: model.DispatchPushEventCreated, Status: model.DispatchPushStatusSuccess, ChannelId: chSubBob.Id, ChannelName: chSubBob.Name, Downstream: "ds1"},
+	} {
+		require.NoError(t, model.CreateDispatchPushLog(&entry))
+	}
+
+	callTotal := func(handler gin.HandlerFunc, path string) (int, []string, map[string]string) {
+		rec := httptest.NewRecorder()
+		ctx, _ := gin.CreateTestContext(rec)
+		ctx.Set("role", common.RoleRootUser)
+		ctx.Set("id", 1)
+		ctx.Request = httptest.NewRequest(http.MethodGet, path, nil)
+		handler(ctx)
+		require.Equal(t, http.StatusOK, rec.Code, path)
+		var resp struct {
+			Success bool `json:"success"`
+			Data    struct {
+				Total            int               `json:"total"`
+				CreatorUsernames []string          `json:"creator_usernames"`
+				CreatorParents   map[string]string `json:"creator_parents"`
+			} `json:"data"`
+		}
+		require.NoError(t, common.Unmarshal(rec.Body.Bytes(), &resp))
+		require.True(t, resp.Success, path)
+		return resp.Data.Total, resp.Data.CreatorUsernames, resp.Data.CreatorParents
+	}
+
+	endpoints := []struct {
+		name    string
+		base    string
+		handler gin.HandlerFunc
+	}{
+		{name: "usage-logs", base: "/api/log/", handler: GetAllLogs},
+		{name: "audit-logs", base: "/api/audit", handler: GetAuditLogs},
+		{name: "sync-logs", base: "/api/dispatcher/channel-sync-logs", handler: GetDispatcherChannelSyncLogs},
+		{name: "push-logs", base: "/api/dispatcher/push-logs", handler: GetDispatcherPushLogs},
+	}
+
+	for _, ep := range endpoints {
+		total, names, parents := callTotal(ep.handler, ep.base+"?creator_parent_username=vendor-alice")
+		assert.Equal(t, 2, total, "%s primary vendor includes parent + sub-account", ep.name)
+		assert.Contains(t, names, "vendor-alice")
+		assert.Contains(t, names, "sub-alice")
+		assert.Equal(t, "vendor-alice", parents["sub-alice"])
+
+		total, _, _ = callTotal(ep.handler, ep.base+"?creator_username=sub-alice")
+		assert.Equal(t, 1, total, "%s secondary vendor narrows to sub-account", ep.name)
+
+		total, _, _ = callTotal(ep.handler, ep.base+"?creator_parent_username=vendor-alice&creator_username=sub-bob")
+		assert.Equal(t, 0, total, "%s mismatched primary+secondary returns empty", ep.name)
+
+		total, _, _ = callTotal(ep.handler, ep.base+"?creator_parent_username=no-such-vendor")
+		assert.Equal(t, 0, total, "%s unknown vendor returns empty", ep.name)
+	}
+
+	// Usage log stats honor primary/secondary vendor filtering too.
+	statRec := httptest.NewRecorder()
+	statCtx, _ := gin.CreateTestContext(statRec)
+	statCtx.Set("role", common.RoleRootUser)
+	statCtx.Request = httptest.NewRequest(http.MethodGet, "/api/log/stat?creator_parent_username=vendor-alice", nil)
+	GetLogsStat(statCtx)
+	require.Equal(t, http.StatusOK, statRec.Code)
+	var statResp struct {
+		Success bool `json:"success"`
+		Data    struct {
+			Quota int `json:"quota"`
+		} `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(statRec.Body.Bytes(), &statResp))
+	assert.True(t, statResp.Success)
+	assert.Equal(t, 350, statResp.Data.Quota)
+}

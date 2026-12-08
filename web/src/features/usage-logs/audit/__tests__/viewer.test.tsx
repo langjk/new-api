@@ -720,6 +720,56 @@ it('all audit records filter by operator role and clear it again', async () => {
   )
 })
 
+it('filters all audit records by primary and secondary vendor and clears mismatched secondary', async () => {
+  const get = vi.spyOn(api, 'get').mockResolvedValue({
+    data: {
+      success: true,
+      data: {
+        items: [],
+        total: 0,
+        creator_usernames: ['alice', 'sub-alice', 'bob', 'sub-bob'],
+        creator_parents: { 'sub-alice': 'alice', 'sub-bob': 'bob' },
+      },
+    },
+  })
+  renderViewer('all', false)
+  const user = userEvent.setup()
+
+  await waitFor(() => expect(get).toHaveBeenCalled())
+  await user.click(screen.getByRole('combobox', { name: 'Primary vendor' }))
+  await user.click(await screen.findByRole('option', { name: 'alice' }))
+  await waitFor(() =>
+    expect(get).toHaveBeenLastCalledWith('/api/audit', {
+      params: expect.objectContaining({ creator_parent_username: 'alice' }),
+    })
+  )
+
+  await user.click(screen.getByRole('combobox', { name: 'Secondary vendor' }))
+  expect(
+    await screen.findByRole('option', { name: 'alice / sub-alice' })
+  ).toBeVisible()
+  expect(
+    screen.queryByRole('option', { name: 'bob / sub-bob' })
+  ).not.toBeInTheDocument()
+  await user.click(screen.getByRole('option', { name: 'alice / sub-alice' }))
+  await waitFor(() =>
+    expect(get).toHaveBeenLastCalledWith('/api/audit', {
+      params: expect.objectContaining({
+        creator_parent_username: 'alice',
+        creator_username: 'sub-alice',
+      }),
+    })
+  )
+
+  await user.click(screen.getByRole('combobox', { name: 'Primary vendor' }))
+  await user.click(await screen.findByRole('option', { name: 'bob' }))
+  await waitFor(() => {
+    const lastParams = get.mock.lastCall?.[1]?.params as Record<string, unknown>
+    expect(lastParams.creator_parent_username).toBe('bob')
+    expect(lastParams).not.toHaveProperty('creator_username')
+  })
+})
+
 it('own audit records hide the operator role filter', async () => {
   vi.spyOn(api, 'get').mockResolvedValue({
     data: { success: true, data: { items: [], total: 0 } },

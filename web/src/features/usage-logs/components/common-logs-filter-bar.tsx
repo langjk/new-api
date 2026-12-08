@@ -47,6 +47,10 @@ import { requireServerSuccess } from '@/lib/server-error-message'
 import { LOG_TYPE_ALL_VALUE, LOG_TYPE_FILTERS } from '../constants'
 import { buildSearchParams } from '../lib/filter'
 import { getDefaultTimeRange } from '../lib/utils'
+import {
+  buildVendorFilterOptions,
+  shouldClearSecondaryVendor,
+} from '../lib/vendor-options'
 import type { CommonLogFilters } from '../types'
 import { CommonLogsStats } from './common-logs-stats'
 import { CompactDateTimeRangePicker } from './compact-date-time-range-picker'
@@ -92,6 +96,8 @@ function buildSearchSourceKey(values: {
   token?: unknown
   group?: unknown
   username?: unknown
+  primaryVendor?: unknown
+  secondaryVendor?: unknown
   requestId?: unknown
   upstreamRequestId?: unknown
   type?: unknown
@@ -104,6 +110,8 @@ function buildSearchSourceKey(values: {
     values.token,
     values.group,
     values.username,
+    values.primaryVendor,
+    values.secondaryVendor,
     values.requestId,
     values.upstreamRequestId,
     Array.isArray(values.type) ? values.type.join(',') : values.type,
@@ -114,6 +122,8 @@ function buildSearchSourceKey(values: {
 
 interface CommonLogsFilterBarProps<TData> {
   table: Table<TData>
+  creatorUsernames?: string[]
+  creatorParents?: Record<string, string>
 }
 
 export function CommonLogsFilterBar<TData>(
@@ -156,6 +166,8 @@ export function CommonLogsFilterBar<TData>(
       token: searchParams.token,
       group: searchParams.group,
       username: searchParams.username,
+      primaryVendor: searchParams.primaryVendor,
+      secondaryVendor: searchParams.secondaryVendor,
       requestId: searchParams.requestId,
       upstreamRequestId: searchParams.upstreamRequestId,
       type: searchParams.type,
@@ -170,6 +182,8 @@ export function CommonLogsFilterBar<TData>(
       token: searchParams.token || undefined,
       group: searchParams.group || undefined,
       username: searchParams.username || undefined,
+      primaryVendor: searchParams.primaryVendor || undefined,
+      secondaryVendor: searchParams.secondaryVendor || undefined,
       requestId: searchParams.requestId || undefined,
       upstreamRequestId: searchParams.upstreamRequestId || undefined,
     }
@@ -186,6 +200,8 @@ export function CommonLogsFilterBar<TData>(
     searchParams.token,
     searchParams.group,
     searchParams.username,
+    searchParams.primaryVendor,
+    searchParams.secondaryVendor,
     searchParams.requestId,
     searchParams.upstreamRequestId,
     searchParams.type,
@@ -271,7 +287,32 @@ export function CommonLogsFilterBar<TData>(
 
   const hasTypeFilter = logType !== LOG_TYPE_ALL_VALUE
   const hasAdditionalFilters =
-    !!filters.model || !!filters.group || hasTypeFilter || hasExpandedFilters
+    !!filters.model ||
+    !!filters.group ||
+    (isAdmin && (!!filters.primaryVendor || !!filters.secondaryVendor)) ||
+    hasTypeFilter ||
+    hasExpandedFilters
+
+  const {
+    primaryOptions: primaryVendorOptions,
+    secondaryOptions: secondaryVendorOptions,
+  } = useMemo(
+    () =>
+      buildVendorFilterOptions({
+        creatorUsernames: props.creatorUsernames,
+        creatorParents: props.creatorParents,
+        selectedPrimary: filters.primaryVendor,
+        selectedSecondary: filters.secondaryVendor,
+        mask: !sensitiveVisible,
+      }),
+    [
+      filters.primaryVendor,
+      filters.secondaryVendor,
+      props.creatorParents,
+      props.creatorUsernames,
+      sensitiveVisible,
+    ]
+  )
 
   const expandedFilterCount = [
     filters.token,
@@ -360,6 +401,50 @@ export function CommonLogsFilterBar<TData>(
       />
     </LogsFilterField>
   )
+  const primaryVendorFilter = isAdmin ? (
+    <LogsFilterField className={sensitiveInputClass}>
+      <Combobox
+        options={primaryVendorOptions}
+        allowCustomValue
+        aria-label={t('Primary vendor')}
+        emptyText={t('No vendor found.')}
+        placeholder={t('Primary vendor')}
+        className='h-8 min-w-0 text-sm leading-5'
+        popupClassName={sensitiveInputClass}
+        value={filters.primaryVendor || ''}
+        onValueChange={(value) => {
+          const nextPrimary = value ?? ''
+          handleChange('primaryVendor', nextPrimary)
+          if (
+            shouldClearSecondaryVendor(
+              nextPrimary,
+              filters.secondaryVendor ?? '',
+              props.creatorParents
+            )
+          ) {
+            handleChange('secondaryVendor', '')
+          }
+        }}
+        onKeyDown={handleKeyDown}
+      />
+    </LogsFilterField>
+  ) : null
+  const secondaryVendorFilter = isAdmin ? (
+    <LogsFilterField className={sensitiveInputClass}>
+      <Combobox
+        options={secondaryVendorOptions}
+        allowCustomValue
+        aria-label={t('Secondary vendor')}
+        emptyText={t('No vendor found.')}
+        placeholder={t('Secondary vendor')}
+        className='h-8 min-w-0 text-sm leading-5'
+        popupClassName={sensitiveInputClass}
+        value={filters.secondaryVendor || ''}
+        onValueChange={(value) => handleChange('secondaryVendor', value ?? '')}
+        onKeyDown={handleKeyDown}
+      />
+    </LogsFilterField>
+  ) : null
   const typeFilter = (
     <LogsFilterField>
       <Select
@@ -497,6 +582,8 @@ export function CommonLogsFilterBar<TData>(
           {modelFilter}
           {groupFilter}
           {typeFilter}
+          {primaryVendorFilter}
+          {secondaryVendorFilter}
         </>
       }
       advancedFilters={advancedFilters}
@@ -506,12 +593,19 @@ export function CommonLogsFilterBar<TData>(
           {modelFilter}
           {groupFilter}
           {typeFilter}
+          {primaryVendorFilter}
+          {secondaryVendorFilter}
           {advancedFilters}
         </>
       }
       mobileFilterCount={
-        [filters.model, filters.group, hasTypeFilter].filter(Boolean).length +
-        expandedFilterCount
+        [
+          filters.model,
+          filters.group,
+          hasTypeFilter,
+          isAdmin ? filters.primaryVendor : undefined,
+          isAdmin ? filters.secondaryVendor : undefined,
+        ].filter(Boolean).length + expandedFilterCount
       }
       hasAdvancedActiveFilters={hasExpandedFilters}
       advancedFilterCount={expandedFilterCount}
