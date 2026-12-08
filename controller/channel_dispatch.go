@@ -235,11 +235,15 @@ func GetDispatchRemoteChannel(c *gin.Context) {
 
 	basic, notFound, err := client.GetRemoteChannelBasic(c.Request.Context(), remoteID)
 	if err != nil {
+		if errMsg := strings.TrimSpace(dispatcher.SafeFailure(err)); errMsg != "" {
+			common.ApiError(c, common.NewMessage(errMsg))
+			return
+		}
 		if notFound {
 			common.ApiErrorT(c, "Downstream channel not found")
 			return
 		}
-		common.ApiError(c, common.NewMessage(dispatcher.SafeFailure(err)))
+		common.ApiErrorT(c, "Failed to load downstream channel")
 		return
 	}
 	common.ApiSuccess(c, buildDispatchRemoteChannelResponse(channelID, downstream, basic))
@@ -293,11 +297,15 @@ func UpdateDispatchRemoteChannel(c *gin.Context) {
 	ctx := c.Request.Context()
 	before, notFound, err := client.GetRemoteChannelBasic(ctx, remoteID)
 	if err != nil {
+		if errMsg := strings.TrimSpace(dispatcher.SafeFailure(err)); errMsg != "" {
+			common.ApiError(c, common.NewMessage(errMsg))
+			return
+		}
 		if notFound {
 			common.ApiErrorT(c, "Downstream channel not found")
 			return
 		}
-		common.ApiError(c, common.NewMessage(dispatcher.SafeFailure(err)))
+		common.ApiErrorT(c, "Failed to load downstream channel")
 		return
 	}
 

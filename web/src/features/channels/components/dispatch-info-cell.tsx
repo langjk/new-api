@@ -176,7 +176,7 @@ export function DispatchInfoCell(props: {
                           </div>
                         )}
                         {isRoot && e.err && (
-                          <div>
+                          <div className='break-all'>
                             {t('Error')}: {e.err}
                           </div>
                         )}

@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"math/big"
 	"net/url"
@@ -985,7 +986,6 @@ func (r *Runner) deliverCreate(ctx context.Context, cfg model.DispatchConfig, ds
 	started := time.Now()
 	attempt := item.Attempts + 1
 	stage := "准备派发身份"
-	action := "本轮未提交创建"
 	var identity *model.DispatchIdentity
 	var sanitizedReq any
 	var createRes *CreateResult
@@ -1069,8 +1069,7 @@ func (r *Runner) deliverCreate(ctx context.Context, cfg model.DispatchConfig, ds
 
 	failRetry := func(err error) {
 		due := time.Now().Unix() + int64(cfg.RetryMaxDelaySeconds)
-		retryAt := time.Unix(due, 0).Format("01-02 15:04:05 -0700")
-		msg := fmt.Sprintf("%s：%s；%s；下次重试 %s", stage, SafeFailure(err), action, retryAt)
+		msg := SafeFailure(err)
 		_ = model.MarkDispatchRetry(item.ChannelId, item.Downstream, item.DownstreamGroup, msg, due, true)
 		recordOutcome(model.DispatchPushEventRetry, model.DispatchPushStatusRetry, msg, due)
 	}
@@ -1113,7 +1112,6 @@ func (r *Runner) deliverCreate(ctx context.Context, cfg model.DispatchConfig, ds
 	stage = "创建前查重"
 	if identity.Attempted {
 		stage = "核对创建结果"
-		action = "只查询，不重复创建"
 	}
 	remoteID, err = client.FindDispatchChannel(ctx, identity.Name, item.DownstreamGroup)
 	if err != nil {
@@ -1197,28 +1195,25 @@ func (r *Runner) deliverCreate(ctx context.Context, cfg model.DispatchConfig, ds
 		}
 		if !okBegin {
 			stage = "核对创建结果"
-			action = "只查询，不重复创建"
 			failRetry(newDispatchError("下游仍未查到已尝试创建的渠道"))
 			return
 		}
 
 		stage = "提交创建请求"
-		action = "结果待确认，只查询，不重复创建"
 		res := client.CreateChannel(ctx, payload, false)
 		createRes = &res
 		if !res.OK {
 			if !res.Uncertain {
 				_ = model.ReleaseRejectedDispatchPost(identity.Id)
 				stage = "创建被拒绝"
-				action = "允许重试创建"
 				if !res.Retryable || item.Attempts+1 >= cfg.RetryMaxAttempts {
-					msg := fmt.Sprintf("创建被拒绝：%s；已停止自动重试", truncateString(res.Message, 120))
+					msg := res.Message
 					_ = model.MarkDispatchExhausted(item.ChannelId, item.Downstream, item.DownstreamGroup, msg)
 					recordOutcome(model.DispatchPushEventExhausted, model.DispatchPushStatusFailed, msg, 0)
 					return
 				}
 			}
-			failRetry(newDispatchError(truncateString(res.Message, 100)))
+			failRetry(newDispatchError(res.Message))
 			return
 		}
 
@@ -1238,7 +1233,6 @@ func (r *Runner) deliverCreate(ctx context.Context, cfg model.DispatchConfig, ds
 	}
 
 	stage = "保存下游渠道 ID"
-	action = "下次重新核对渠道 ID"
 	if err := model.MarkDispatchOK(item.ChannelId, item.Downstream, item.DownstreamGroup, remoteID, nil); err != nil {
 		failRetry(err)
 		return
@@ -1442,11 +1436,28 @@ func (r *Runner) ProcessRepush(ctx context.Context, cfg model.DispatchConfig) er
 }
 
 func (r *Runner) repushOne(ctx context.Context, cfg model.DispatchConfig, cid int, ds string, group string, requestID int) error {
-	if rawLast, ok, err := model.GetDispatchMeta(model.DispatchMetaLastRepushRequest); err == nil && ok {
-		if lastID, parseErr := strconv.Atoi(rawLast); parseErr == nil && requestID <= lastID {
-			return nil
-		}
+	started := time.Now()
+	recordSkipped := func(stage string, reason string, chName string, extra map[string]any) {
+		details := map[string]any{"request_id": requestID}
+		maps.Copy(details, extra)
+		r.recordPushLog(&model.DispatchPushLog{
+			PushedAt:        started.Unix(),
+			TriggerSource:   model.DispatchSyncTriggerManual,
+			Action:          model.DispatchPushActionRepush,
+			Event:           model.DispatchPushEventRepushReset,
+			Status:          model.DispatchPushStatusSkipped,
+			Stage:           stage,
+			ChannelId:       cid,
+			ChannelName:     chName,
+			Downstream:      ds,
+			DownstreamGroup: group,
+			Attempt:         1,
+			DurationMs:      max(0, time.Since(started).Milliseconds()),
+			ErrorMessage:    reason,
+			Details:         encodeChannelSyncDetails(details),
+		})
 	}
+
 	registered := registeredGroupsSet()
 	allowedGroups := make([]string, 0, len(registered))
 	for g := range registered {
@@ -1463,6 +1474,7 @@ func (r *Runner) repushOne(ctx context.Context, cfg model.DispatchConfig, cid in
 		}
 	}
 	if !isPermitted {
+		recordSkipped("校验重推路由权限", "目标下游分组未在主站注册或路由未启用", "", nil)
 		return nil
 	}
 
@@ -1476,12 +1488,17 @@ func (r *Runner) repushOne(ctx context.Context, cfg model.DispatchConfig, cid in
 	}
 	offGroup := row == nil && len(histIDs) > 0
 	if !offGroup && (row == nil || (row.Status != "ok" && row.Status != "dead" && row.Status != "failed" && row.Status != "paused")) {
+		curStatus := ""
+		if row != nil {
+			curStatus = row.Status
+		}
+		recordSkipped("校验重推映射状态", "当前派发状态不支持重推", "", map[string]any{"mapping_status": curStatus})
 		return nil
 	}
 
-	started := time.Now()
 	var masterCh model.Channel
 	if err := model.DB.Select("id", "name", "type", "status", "group").First(&masterCh, cid).Error; err != nil {
+		recordSkipped("读取主站渠道", "主站渠道不存在", "", nil)
 		return nil
 	}
 	prevRemoteID := 0
@@ -1646,10 +1663,16 @@ func (r *Runner) ProcessBindings(ctx context.Context, cfg model.DispatchConfig) 
 			} else {
 				client, cErr := r.getClient(cfg, route.Downstream)
 				if cErr != nil {
-					message = "Unable to verify downstream channel ID or access permission"
+					message = SafeFailure(cErr)
 				} else {
-					stats := client.GetChannelStats(ctx, req.RemoteChannelId)
-					if stats == nil || stats.Status == nil || (*stats.Status != 1 && *stats.Status != 2 && *stats.Status != 3) {
+					fetch := client.FetchChannelStats(ctx, req.RemoteChannelId)
+					stats := fetch.Stats
+					if stats == nil {
+						message = strings.TrimSpace(fetch.Error)
+						if message == "" {
+							message = "Unable to verify downstream channel ID or access permission"
+						}
+					} else if stats.Status == nil || (*stats.Status != 1 && *stats.Status != 2 && *stats.Status != 3) {
 						message = "Unable to verify downstream channel ID or access permission"
 					} else {
 						remoteName = stats.Name
@@ -3000,7 +3023,7 @@ func (r *Runner) AzureNewProbe(ctx context.Context, cfg model.DispatchConfig) er
 					entry["status"] = *res.Status
 				}
 				if res.Error != "" {
-					entry["err"] = truncateString(res.Error, 120)
+					entry["err"] = truncateString(res.Error, 2000)
 				}
 				entries[i] = entry
 			})

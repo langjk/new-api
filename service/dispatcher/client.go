@@ -264,29 +264,6 @@ func SafeFailure(err error) string {
 	return "内部异常"
 }
 
-func httpStatusHint(code int) string {
-	switch code {
-	case 401:
-		return "认证失败"
-	case 403:
-		return "权限不足"
-	case 404:
-		return "资源不存在"
-	case 407:
-		return "代理认证失败"
-	case 429:
-		return "请求被限流"
-	case 502:
-		return "网关错误"
-	case 503:
-		return "服务不可用"
-	case 504:
-		return "网关超时"
-	default:
-		return "请求失败"
-	}
-}
-
 func (c *DownstreamClient) doRequest(ctx context.Context, method string, fullURL string, body []byte, timeout time.Duration) (*http.Response, []byte, error) {
 	reqCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -457,15 +434,11 @@ func (c *DownstreamClient) FindDispatchChannel(ctx context.Context, name string,
 	}
 	var body map[string]any
 	if err := common.Unmarshal(data, &body); err != nil || body == nil {
-		return nil, newDispatchError("下游返回的不是有效 JSON")
+		return nil, newDispatchError(formatRawResponseError(resp.StatusCode, data))
 	}
 	success, _ := body["success"].(bool)
 	if !success {
-		reason := strings.ToLower(fmt.Sprint(body["message"]))
-		if strings.Contains(reason, "unauthorized") || strings.Contains(reason, "invalid access token") {
-			return nil, newDispatchError("下游拒绝查询：管理令牌无效或无权访问")
-		}
-		return nil, newDispatchError("下游拒绝查询（未返回成功状态）")
+		return nil, newDispatchError(formatRawResponseError(resp.StatusCode, data))
 	}
 	var items []any
 	total := -1
@@ -479,7 +452,7 @@ func (c *DownstreamClient) FindDispatchChannel(ctx context.Context, name string,
 		items = rawData
 	}
 	if items == nil {
-		return nil, newDispatchError("下游查询缺少渠道列表")
+		return nil, newDispatchError(formatRawResponseError(resp.StatusCode, data))
 	}
 	if len(items) >= 100 || (total >= 0 && total > len(items)) {
 		return nil, newDispatchError("查重结果不完整，无法确认渠道唯一性")
@@ -530,11 +503,14 @@ func (c *DownstreamClient) GetGroups(ctx context.Context) ([]string, error) {
 		return nil, newDispatchError(msg)
 	}
 	var body struct {
-		Success bool     `json:"success"`
+		Success *bool    `json:"success"`
 		Data    []string `json:"data"`
 	}
 	if err := common.Unmarshal(data, &body); err != nil {
-		return nil, newDispatchError("下游返回的不是有效 JSON")
+		return nil, newDispatchError(formatRawResponseError(resp.StatusCode, data))
+	}
+	if body.Success != nil && !*body.Success {
+		return nil, newDispatchError(formatRawResponseError(resp.StatusCode, data))
 	}
 	out := make([]string, 0, len(body.Data))
 	for _, g := range body.Data {
@@ -559,11 +535,11 @@ func (c *DownstreamClient) TestConnection(ctx context.Context) (int, int, string
 		return latencyMs, 0, SafeFailure(fallbackErr)
 	}
 	if resp.StatusCode >= 400 {
-		return latencyMs, 0, fmt.Sprintf("HTTP %d（%s）", resp.StatusCode, httpStatusHint(resp.StatusCode))
+		return latencyMs, 0, formatRawResponseError(resp.StatusCode, data)
 	}
 	var body map[string]any
 	if common.Unmarshal(data, &body) != nil || body["success"] != true {
-		return latencyMs, 0, "下游认证失败或接口返回异常"
+		return latencyMs, 0, formatRawResponseError(resp.StatusCode, data)
 	}
 	return latencyMs, 0, ""
 }
@@ -586,20 +562,40 @@ func sanitizeRemoteMessage(raw string) string {
 }
 
 func formatHTTPError(statusCode int, data []byte) (string, bool) {
-	base := fmt.Sprintf("HTTP %d（%s）", statusCode, httpStatusHint(statusCode))
-	notFound := false
-	var errBody map[string]any
-	if common.Unmarshal(data, &errBody) == nil && errBody != nil {
-		if statusCode == http.StatusNotFound {
-			notFound = true
+	return formatRawResponseError(statusCode, data), statusCode == http.StatusNotFound
+}
+
+func formatRawResponseError(statusCode int, data []byte) string {
+	return formatCreationRawResponseError(statusCode, data, nil)
+}
+
+func formatCreationRawResponseError(statusCode int, data []byte, payload map[string]any) string {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 {
+		if statusCode > 0 {
+			return fmt.Sprintf("HTTP %d", statusCode)
 		}
-		if msg, _ := errBody["message"].(string); msg != "" {
-			if cleaned := sanitizeRemoteMessage(msg); cleaned != "" {
-				return base + ": " + cleaned, notFound
-			}
+		return ""
+	}
+	var parsed any
+	if common.Unmarshal(trimmed, &parsed) == nil && parsed != nil {
+		sanitized := sanitizeDownstreamValue(parsed, "", 0)
+		if payload != nil {
+			sanitized = redactCreationValue(sanitized, payload, 0)
+		}
+		if encoded, err := common.Marshal(sanitized); err == nil {
+			return truncateString(string(encoded), 2000)
 		}
 	}
-	return base, notFound
+	text := sanitizeSyncString(string(trimmed))
+	if payload != nil {
+		text = redactCreationSecrets(text, payload)
+	}
+	text = strings.Join(strings.Fields(text), " ")
+	if text == "" && statusCode > 0 {
+		return fmt.Sprintf("HTTP %d", statusCode)
+	}
+	return truncateString(text, 2000)
 }
 
 func isSensitiveSyncKey(key string) bool {
@@ -747,7 +743,7 @@ func (c *DownstreamClient) FetchChannelStats(ctx context.Context, channelID int)
 	var body map[string]any
 	if err := common.Unmarshal(data, &body); err != nil || body == nil {
 		return ChannelStatsFetch{
-			Error:        "下游返回非 JSON 响应",
+			Error:        formatRawResponseError(httpStatus, data),
 			HTTPStatus:   httpStatus,
 			RetryAfter:   retryAfter,
 			FetchedAtMs:  startedMs,
@@ -757,14 +753,10 @@ func (c *DownstreamClient) FetchChannelStats(ctx context.Context, channelID int)
 	}
 	if ok, _ := body["success"].(bool); !ok {
 		msg, _ := body["message"].(string)
-		cleaned := sanitizeRemoteMessage(msg)
-		notFound := isNotFoundChannelMessage(cleaned)
-		if cleaned == "" {
-			cleaned = "下游返回 success=false"
-		}
+		notFound := isNotFoundChannelMessage(sanitizeRemoteMessage(msg))
 		return ChannelStatsFetch{
 			NotFound:     notFound,
-			Error:        cleaned,
+			Error:        formatRawResponseError(httpStatus, data),
 			HTTPStatus:   httpStatus,
 			RetryAfter:   retryAfter,
 			FetchedAtMs:  startedMs,
@@ -775,7 +767,7 @@ func (c *DownstreamClient) FetchChannelStats(ctx context.Context, channelID int)
 	chData, ok := body["data"].(map[string]any)
 	if !ok {
 		return ChannelStatsFetch{
-			Error:        "下游返回缺少 data 字段",
+			Error:        formatRawResponseError(httpStatus, data),
 			HTTPStatus:   httpStatus,
 			RetryAfter:   retryAfter,
 			FetchedAtMs:  startedMs,
@@ -786,7 +778,7 @@ func (c *DownstreamClient) FetchChannelStats(ctx context.Context, channelID int)
 	gotID, okID := parseJSONInt(chData["id"])
 	if !okID || gotID != channelID {
 		return ChannelStatsFetch{
-			Error:        "下游返回渠道 ID 不匹配",
+			Error:        formatRawResponseError(httpStatus, data),
 			HTTPStatus:   httpStatus,
 			RetryAfter:   retryAfter,
 			FetchedAtMs:  startedMs,
@@ -928,11 +920,7 @@ func (c *DownstreamClient) fetchGatewaySummary(ctx context.Context, channelID in
 	var body map[string]any
 	if err := common.Unmarshal(data, &body); err != nil || body == nil || body["success"] != true {
 		result.Raw = sanitizeRawResponseBody(data)
-		if body != nil {
-			if msg, _ := body["message"].(string); strings.TrimSpace(msg) != "" {
-				result.Error = sanitizeRemoteMessage(msg)
-			}
-		}
+		result.Error = formatRawResponseError(resp.StatusCode, data)
 		return result
 	}
 	dataObj, ok := body["data"].(map[string]any)
@@ -990,14 +978,15 @@ func (c *DownstreamClient) fetchGatewaySummary(ctx context.Context, channelID in
 func (c *DownstreamClient) GetRemoteChannelBasic(ctx context.Context, channelID int) (*RemoteChannelBasic, bool, error) {
 	fetch := c.FetchChannelStats(ctx, channelID)
 	if fetch.Stats == nil {
-		if fetch.NotFound {
-			return nil, true, newDispatchError("下游渠道不存在")
-		}
 		errMsg := strings.TrimSpace(fetch.Error)
 		if errMsg == "" {
-			errMsg = "读取下游渠道详情失败"
+			if fetch.NotFound {
+				errMsg = "下游渠道不存在"
+			} else {
+				errMsg = "读取下游渠道详情失败"
+			}
 		}
-		return nil, false, newDispatchError(errMsg)
+		return nil, fetch.NotFound, newDispatchError(errMsg)
 	}
 	stats := fetch.Stats
 	raw := stats.RawChannel
@@ -1050,13 +1039,13 @@ func (c *DownstreamClient) sendChannelMutation(ctx context.Context, method strin
 	resp, data, err := c.doRequest(ctx, method, endpoint, raw, 30*time.Second)
 	latencyMs := max(0, time.Since(started).Milliseconds())
 	if err != nil {
-		return CreateResult{OK: false, Message: "网络错误：" + SafeFailure(err), Retryable: true, LatencyMs: latencyMs}
+		return CreateResult{OK: false, Message: SafeFailure(err), Retryable: true, LatencyMs: latencyMs}
 	}
 	httpStatus := resp.StatusCode
 	if httpStatus >= 500 || httpStatus == http.StatusTooManyRequests {
 		return CreateResult{
 			OK:           false,
-			Message:      fmt.Sprintf("HTTP %d（%s）", httpStatus, httpStatusHint(httpStatus)),
+			Message:      formatRawResponseError(httpStatus, data),
 			Retryable:    true,
 			HTTPStatus:   httpStatus,
 			LatencyMs:    latencyMs,
@@ -1066,7 +1055,7 @@ func (c *DownstreamClient) sendChannelMutation(ctx context.Context, method strin
 	if httpStatus >= 300 && httpStatus < 400 {
 		return CreateResult{
 			OK:           false,
-			Message:      fmt.Sprintf("意外重定向 HTTP %d", httpStatus),
+			Message:      formatRawResponseError(httpStatus, data),
 			Retryable:    false,
 			HTTPStatus:   httpStatus,
 			LatencyMs:    latencyMs,
@@ -1077,7 +1066,7 @@ func (c *DownstreamClient) sendChannelMutation(ctx context.Context, method strin
 	if err := common.Unmarshal(data, &body); err != nil || body == nil {
 		return CreateResult{
 			OK:           false,
-			Message:      fmt.Sprintf("非 JSON 响应 HTTP %d", httpStatus),
+			Message:      formatRawResponseError(httpStatus, data),
 			Retryable:    false,
 			HTTPStatus:   httpStatus,
 			LatencyMs:    latencyMs,
@@ -1097,11 +1086,10 @@ func (c *DownstreamClient) sendChannelMutation(ctx context.Context, method strin
 			ResponseBody: sanitizedBody,
 		}
 	}
-	msg, _ := body["message"].(string)
 	retryable := httpStatus == http.StatusUnauthorized || httpStatus == http.StatusForbidden
 	return CreateResult{
 		OK:           false,
-		Message:      "下游拒绝：" + truncateString(msg, 300),
+		Message:      formatRawResponseError(httpStatus, data),
 		Retryable:    retryable,
 		HTTPStatus:   httpStatus,
 		LatencyMs:    latencyMs,
@@ -1113,7 +1101,13 @@ func isPutStatusUnsupported(res CreateResult) bool {
 	if res.OK || (res.HTTPStatus != http.StatusOK && res.HTTPStatus != http.StatusBadRequest) {
 		return false
 	}
-	lower := strings.ToLower(res.Message)
+	msg := res.Message
+	if m, ok := res.ResponseBody.(map[string]any); ok {
+		if rawMsg, okMsg := m["message"].(string); okMsg {
+			msg = rawMsg
+		}
+	}
+	lower := strings.ToLower(msg)
 	return strings.Contains(lower, "invalid parameters") || strings.Contains(lower, "status")
 }
 
@@ -1214,12 +1208,12 @@ func (c *DownstreamClient) CreateChannel(ctx context.Context, payload map[string
 	if httpStatus >= 500 {
 		return CreateResult{
 			OK:           false,
-			Message:      fmt.Sprintf("creation HTTP %d; outcome unknown", httpStatus),
+			Message:      formatCreationRawResponseError(httpStatus, data, payload),
 			Retryable:    true,
 			Uncertain:    true,
 			HTTPStatus:   httpStatus,
 			LatencyMs:    latencyMs,
-			ResponseBody: sanitizeRawResponseBody(data),
+			ResponseBody: redactCreationValue(sanitizeRawResponseBody(data), payload, 0),
 		}
 	}
 	switch httpStatus {
@@ -1227,49 +1221,51 @@ func (c *DownstreamClient) CreateChannel(ctx context.Context, payload map[string
 		retryable := httpStatus == 401 || httpStatus == 403 || httpStatus == 429
 		return CreateResult{
 			OK:           false,
-			Message:      fmt.Sprintf("creation rejected: HTTP %d", httpStatus),
+			Message:      formatCreationRawResponseError(httpStatus, data, payload),
 			Retryable:    retryable,
 			Uncertain:    false,
 			HTTPStatus:   httpStatus,
 			LatencyMs:    latencyMs,
-			ResponseBody: sanitizeRawResponseBody(data),
+			ResponseBody: redactCreationValue(sanitizeRawResponseBody(data), payload, 0),
 		}
 	}
 	var body map[string]any
 	if err := common.Unmarshal(data, &body); err != nil || body == nil {
 		return CreateResult{
 			OK:           false,
-			Message:      fmt.Sprintf("invalid creation response: HTTP %d", httpStatus),
+			Message:      formatCreationRawResponseError(httpStatus, data, payload),
 			Retryable:    false,
 			Uncertain:    true,
 			HTTPStatus:   httpStatus,
 			LatencyMs:    latencyMs,
-			ResponseBody: sanitizeRawResponseBody(data),
+			ResponseBody: redactCreationValue(sanitizeRawResponseBody(data), payload, 0),
 		}
 	}
 	sanitizedBody := sanitizeDownstreamValue(body, "", 0)
 	successVal, hasSuccess := body["success"]
 	if !hasSuccess {
+		redacted := redactCreationValue(sanitizedBody, payload, 0)
 		return CreateResult{
 			OK:           false,
-			Message:      "creation response has no success flag",
+			Message:      formatCreationRawResponseError(httpStatus, data, payload),
 			Retryable:    false,
 			Uncertain:    true,
 			HTTPStatus:   httpStatus,
 			LatencyMs:    latencyMs,
-			ResponseBody: sanitizedBody,
+			ResponseBody: redacted,
 		}
 	}
 	successBool, isBool := successVal.(bool)
 	if !isBool {
+		redacted := redactCreationValue(sanitizedBody, payload, 0)
 		return CreateResult{
 			OK:           false,
-			Message:      "creation response has no success flag",
+			Message:      formatCreationRawResponseError(httpStatus, data, payload),
 			Retryable:    false,
 			Uncertain:    true,
 			HTTPStatus:   httpStatus,
 			LatencyMs:    latencyMs,
-			ResponseBody: sanitizedBody,
+			ResponseBody: redacted,
 		}
 	}
 	if successBool {
@@ -1325,22 +1321,22 @@ func (c *DownstreamClient) CreateChannel(ctx context.Context, payload map[string
 		}
 	}
 
-	message = redactCreationError(message, payload)
-	if m, ok := sanitizedBody.(map[string]any); ok {
-		if rawMsg, okMsg := m["message"].(string); okMsg && rawMsg != "" {
-			m["message"] = redactCreationError(rawMsg, payload)
-		}
-	}
-	lowerMsg := strings.ToLower(message)
+	sanitizedBody = redactCreationValue(sanitizedBody, payload, 0)
+	redactedMessage := redactCreationSecrets(message, payload)
+	lowerMsg := strings.ToLower(redactedMessage)
 	retryable := strings.Contains(lowerMsg, "unauthorized") ||
 		strings.Contains(lowerMsg, "invalid access token") ||
 		strings.Contains(lowerMsg, "rate limit") ||
 		strings.Contains(lowerMsg, "too many") ||
-		strings.Contains(message, "频繁") ||
-		strings.Contains(message, "限流")
+		strings.Contains(redactedMessage, "频繁") ||
+		strings.Contains(redactedMessage, "限流")
+	rawErr := formatCreationRawResponseError(httpStatus, data, payload)
+	if encoded, encErr := common.Marshal(sanitizedBody); encErr == nil {
+		rawErr = truncateString(string(encoded), 2000)
+	}
 	return CreateResult{
 		OK:           false,
-		Message:      "downstream rejected creation: " + message,
+		Message:      rawErr,
 		Retryable:    retryable,
 		Uncertain:    false,
 		HTTPStatus:   httpStatus,
@@ -1349,7 +1345,31 @@ func (c *DownstreamClient) CreateChannel(ctx context.Context, payload map[string
 	}
 }
 
-func redactCreationError(message string, payload map[string]any) string {
+func redactCreationValue(v any, payload map[string]any, depth int) any {
+	if v == nil || payload == nil || depth > 12 {
+		return v
+	}
+	switch val := v.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(val))
+		for k, item := range val {
+			out[k] = redactCreationValue(item, payload, depth+1)
+		}
+		return out
+	case []any:
+		out := make([]any, len(val))
+		for i, item := range val {
+			out[i] = redactCreationValue(item, payload, depth+1)
+		}
+		return out
+	case string:
+		return redactCreationSecrets(val, payload)
+	default:
+		return v
+	}
+}
+
+func redactCreationSecrets(message string, payload map[string]any) string {
 	channelObj, _ := payload["channel"].(map[string]any)
 	if channelObj != nil {
 		for _, field := range []string{"key", "openai_organization", "base_url", "setting", "settings"} {
@@ -1417,7 +1437,7 @@ func redactCreationError(message string, payload map[string]any) string {
 	}
 	message = strings.ReplaceAll(message, "\n", " ")
 	message = strings.ReplaceAll(message, "\r", " ")
-	return truncateString(message, 500)
+	return message
 }
 
 func extractRemoteID(data any) *int {
@@ -1461,13 +1481,10 @@ func (c *DownstreamClient) GetHourlyData(ctx context.Context, start int64, end i
 		Data    []DownstreamHourlyRow `json:"data"`
 	}
 	if err := common.Unmarshal(data, &body); err != nil {
-		return nil, newDispatchError("统计接口返回非 JSON 响应")
+		return nil, newDispatchError(formatRawResponseError(resp.StatusCode, data))
 	}
 	if !body.Success {
-		if msg := sanitizeRemoteMessage(body.Message); msg != "" {
-			return nil, newDispatchError(msg)
-		}
-		return nil, newDispatchError("统计接口返回 success=false")
+		return nil, newDispatchError(formatRawResponseError(resp.StatusCode, data))
 	}
 	return body.Data, nil
 }
@@ -1487,21 +1504,18 @@ func (c *DownstreamClient) GetLogStatQuota(ctx context.Context, start int64, end
 	}
 	var body map[string]any
 	if err := common.Unmarshal(data, &body); err != nil || body == nil {
-		return 0, newDispatchError("日志统计接口返回非 JSON 响应")
+		return 0, newDispatchError(formatRawResponseError(resp.StatusCode, data))
 	}
 	if body["success"] != true {
-		if msg, _ := body["message"].(string); sanitizeRemoteMessage(msg) != "" {
-			return 0, newDispatchError(sanitizeRemoteMessage(msg))
-		}
-		return 0, newDispatchError("日志统计接口返回 success=false")
+		return 0, newDispatchError(formatRawResponseError(resp.StatusCode, data))
 	}
 	dataObj, ok := body["data"].(map[string]any)
 	if !ok {
-		return 0, newDispatchError("statistics unavailable")
+		return 0, newDispatchError(formatRawResponseError(resp.StatusCode, data))
 	}
 	quotaVal, okQ := parseJSONInt64(dataObj["quota"])
 	if !okQ {
-		return 0, newDispatchError("statistics unavailable")
+		return 0, newDispatchError(formatRawResponseError(resp.StatusCode, data))
 	}
 	return quotaVal, nil
 }
@@ -1594,10 +1608,8 @@ func ProbeAzure(ctx context.Context, baseURL string, key string, modelName strin
 			}
 		}
 	}
-	if resp.StatusCode == http.StatusUnauthorized {
-		out.Error = "401 鉴权失败（key 失效/无效）"
-	} else if resp.StatusCode >= 400 {
-		out.Error = fmt.Sprintf("HTTP %d（%s）", resp.StatusCode, httpStatusHint(resp.StatusCode))
+	if resp.StatusCode >= 400 {
+		out.Error = formatRawResponseError(resp.StatusCode, body)
 	}
 	return out
 }

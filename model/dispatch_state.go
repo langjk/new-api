@@ -837,6 +837,7 @@ func ArchiveAndResetDispatchMapping(channelID int, downstream string, group stri
 			} else if row.Status == "paused" || row.Status == "failed" {
 				if err := tx.Model(&DispatchMapping{}).Where("id = ?", row.Id).Updates(map[string]any{
 					"status":          "pending",
+					"attempts":        0,
 					"exhausted":       false,
 					"next_attempt_at": 0,
 					"last_error":      nil,
@@ -847,7 +848,7 @@ func ArchiveAndResetDispatchMapping(channelID int, downstream string, group stri
 			}
 		}
 		if requestID != nil {
-			if err := setDispatchMetaTx(tx, DispatchMetaLastRepushRequest, strconv.Itoa(*requestID)); err != nil {
+			if err := tx.Delete(&DispatchRequest{}, *requestID).Error; err != nil {
 				return err
 			}
 		}
@@ -1272,7 +1273,7 @@ func MarkDispatchRetry(channelID int, downstream string, group string, errMsg st
 
 func MarkDispatchExhausted(channelID int, downstream string, group string, errMsg string) error {
 	now := time.Now().Unix()
-	msg := truncateString("[exhausted] "+errMsg, 2000)
+	msg := truncateString(errMsg, 2000)
 	return silentDB().Model(&DispatchMapping{}).
 		Where("channel_id = ? AND downstream = ? AND downstream_group = ?", channelID, downstream, group).
 		Updates(map[string]any{
@@ -2064,7 +2065,7 @@ func CreateDispatchSyncLog(entry *DispatchSyncLog) error {
 	}
 	entry.NodeName = truncateString(entry.NodeName, 64)
 	entry.Summary = truncateString(entry.Summary, 512)
-	entry.ErrorMessage = truncateString(entry.ErrorMessage, 512)
+	entry.ErrorMessage = truncateString(entry.ErrorMessage, 2000)
 	return silentDB().Create(entry).Error
 }
 
@@ -2225,7 +2226,7 @@ func CreateDispatchChannelSyncLogsBatch(entries []DispatchChannelSyncLog) error 
 		entries[i].DownstreamGroup = truncateString(entries[i].DownstreamGroup, 191)
 		entries[i].RemoteChannelName = truncateString(entries[i].RemoteChannelName, 191)
 		entries[i].BanReason = truncateString(entries[i].BanReason, 512)
-		entries[i].ErrorMessage = truncateString(entries[i].ErrorMessage, 512)
+		entries[i].ErrorMessage = truncateString(entries[i].ErrorMessage, 2000)
 	}
 	return silentDB().CreateInBatches(entries, 200).Error
 }
@@ -2403,7 +2404,7 @@ func CreateDispatchPushLog(entry *DispatchPushLog) error {
 	entry.DownstreamGroup = truncateString(entry.DownstreamGroup, 191)
 	entry.RemoteChannelName = truncateString(entry.RemoteChannelName, 191)
 	entry.NodeName = truncateString(entry.NodeName, 64)
-	entry.ErrorMessage = truncateString(entry.ErrorMessage, 512)
+	entry.ErrorMessage = truncateString(entry.ErrorMessage, 2000)
 	return silentDB().Create(entry).Error
 }
 

@@ -458,6 +458,18 @@ func TestDispatchRemoteChannelBasicEdit(t *testing.T) {
 		assert.Equal(t, "dead", mapping.Status)
 	})
 
+	t.Run("downstream error returns raw response JSON without wrapping", func(t *testing.T) {
+		require.NoError(t, db.Model(&master).Update("dispatch_info", `[{"ds":"classic","g":"azure","rid":404404,"st":"ok"}]`).Error)
+		notFoundRec := callHandler(http.MethodGet, "classic", 404404, "", GetDispatchRemoteChannel)
+		require.Contains(t, notFoundRec.Body.String(), `"success":false`)
+		var resp struct {
+			Success bool   `json:"success"`
+			Message string `json:"message"`
+		}
+		require.NoError(t, common.Unmarshal(notFoundRec.Body.Bytes(), &resp))
+		assert.Equal(t, `{"message":"channel not found","success":false}`, resp.Message)
+	})
+
 	t.Run("invalid payloads are rejected", func(t *testing.T) {
 		for _, body := range []string{
 			`{}`,

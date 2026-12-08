@@ -1037,7 +1037,7 @@ func TestDeadSyncBackoffFairQuotaNotFoundFinalizeAndMutex(t *testing.T) {
 	_, err = runner.UsageSync(canceledCtx, savedCfg, false, nil)
 	assert.ErrorIs(t, err, context.Canceled)
 
-	// HTTP 403 JSON error message is preserved cleanly by FetchChannelStats & GetHourlyData.
+	// HTTP 403 JSON error is preserved as raw JSON without wrapping by FetchChannelStats & GetHourlyData.
 	denyClient := makeClient("http://deny.local", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusForbidden)
 		raw, _ := common.Marshal(map[string]any{"success": false, "message": "该访问令牌不允许从当前 IP 使用"})
@@ -1045,13 +1045,12 @@ func TestDeadSyncBackoffFairQuotaNotFoundFinalizeAndMutex(t *testing.T) {
 	})
 	fetchRes := denyClient.FetchChannelStats(context.Background(), 999)
 	assert.Nil(t, fetchRes.Stats)
-	assert.Contains(t, fetchRes.Error, "HTTP 403")
-	assert.Contains(t, fetchRes.Error, "该访问令牌不允许从当前 IP 使用")
+	assert.Equal(t, http.StatusForbidden, fetchRes.HTTPStatus)
+	assert.Equal(t, `{"message":"该访问令牌不允许从当前 IP 使用","success":false}`, fetchRes.Error)
 
 	_, dashErr := denyClient.GetHourlyData(context.Background(), now-3600, now)
 	require.Error(t, dashErr)
-	assert.Contains(t, SafeFailure(dashErr), "HTTP 403")
-	assert.Contains(t, SafeFailure(dashErr), "该访问令牌不允许从当前 IP 使用")
+	assert.Equal(t, `{"message":"该访问令牌不允许从当前 IP 使用","success":false}`, SafeFailure(dashErr))
 
 	// statistics_mode="none" is valid and skipped during dashboard sync.
 	skipCfg := savedCfg
@@ -1839,11 +1838,22 @@ func TestDispatchPushLogPersistenceRedactionAndPruning(t *testing.T) {
 	assert.Equal(t, model.DispatchPushActionCreate, failLog.Action)
 	assert.Equal(t, model.DispatchPushEventExhausted, failLog.Event)
 	assert.Equal(t, model.DispatchPushStatusFailed, failLog.Status)
-	assert.NotContains(t, failLog.ErrorMessage, "sk-fail-secret-key-must-redact")
+	assert.Equal(t, `{"message":"rejected bad key [redacted]","success":false}`, failLog.ErrorMessage)
 	assert.NotContains(t, string(failLog.Details), "sk-fail-secret-key-must-redact")
 
-	// Queue manual repush for channel 101 and verify repush_reset log.
+	failMapping, err := model.GetDispatchMapping(102, "ds", "fail")
+	require.NoError(t, err)
+	require.NotNil(t, failMapping)
+	require.NotNil(t, failMapping.LastError)
+	assert.Equal(t, `{"message":"rejected bad key [redacted]","success":false}`, *failMapping.LastError)
+
+	// Stale high last_repush_request watermark (e.g. after DB sequence reset) must NOT drop repush requests.
+	require.NoError(t, model.SetDispatchMeta(model.DispatchMetaLastRepushRequest, "99999"))
+	require.NoError(t, runner.SyncDispatchInfo(savedCfg))
+
+	// Queue manual repush for channel 101 (ok) and channel 102 (failed/exhausted) and verify repush_reset logs.
 	require.NoError(t, model.CreateDispatchRequest(101, "ds", "gpt", 1))
+	require.NoError(t, model.CreateDispatchRequest(102, "ds", "fail", 1))
 	require.NoError(t, runner.ProcessRepush(context.Background(), savedCfg))
 
 	repushLogs, repushTotal, _, err := model.GetDispatchPushLogs(model.DispatchPushLogFilter{
@@ -1851,10 +1861,43 @@ func TestDispatchPushLogPersistenceRedactionAndPruning(t *testing.T) {
 		Event:  model.DispatchPushEventRepushReset,
 	}, 0, 10)
 	require.NoError(t, err)
-	require.Equal(t, int64(1), repushTotal)
-	require.Len(t, repushLogs, 1)
-	assert.Equal(t, 9001, repushLogs[0].RemoteChannelId)
+	require.Equal(t, int64(2), repushTotal)
+	require.Len(t, repushLogs, 2)
 	assert.Equal(t, model.DispatchSyncTriggerManual, repushLogs[0].TriggerSource)
+	var found101, found102 bool
+	for _, rl := range repushLogs {
+		if rl.ChannelId == 101 {
+			found101 = true
+			assert.Equal(t, 9001, rl.RemoteChannelId)
+		}
+		if rl.ChannelId == 102 {
+			found102 = true
+			assert.Equal(t, model.DispatchPushStatusSuccess, rl.Status)
+		}
+	}
+	assert.True(t, found101)
+	assert.True(t, found102)
+
+	resetMapping, err := model.GetDispatchMapping(102, "ds", "fail")
+	require.NoError(t, err)
+	require.NotNil(t, resetMapping)
+	assert.Equal(t, "pending", resetMapping.Status)
+	assert.False(t, resetMapping.Exhausted)
+	assert.Equal(t, 0, resetMapping.Attempts)
+
+	// Skipped repush (unregistered target) still writes a visible skipped push log.
+	require.NoError(t, model.DB.Create(&model.DispatchRequest{
+		ChannelId: 102, Downstream: "ds", DownstreamGroup: "unregistered-group", UserId: 1, CreatedTime: now,
+	}).Error)
+	require.NoError(t, runner.ProcessRepush(context.Background(), savedCfg))
+	skippedLogs, skippedTotal, _, err := model.GetDispatchPushLogs(model.DispatchPushLogFilter{
+		Action: model.DispatchPushActionRepush,
+		Status: model.DispatchPushStatusSkipped,
+	}, 0, 10)
+	require.NoError(t, err)
+	require.Equal(t, int64(1), skippedTotal)
+	require.Len(t, skippedLogs, 1)
+	assert.Equal(t, "unregistered-group", skippedLogs[0].DownstreamGroup)
 
 	// Verify pruning respects maxRows.
 	require.NoError(t, model.PruneDispatchPushLogs(model.DispatchPushLogRetentionSeconds, 1))
