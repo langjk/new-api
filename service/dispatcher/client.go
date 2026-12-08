@@ -1159,16 +1159,36 @@ func (c *DownstreamClient) UpdateRemoteChannelBasic(ctx context.Context, channel
 		return res
 	}
 
-	// Newer New API downstreams split status changes into POST /api/channel/:id/status.
+	// Newer New API downstreams split status changes out of PUT /api/channel/
+	// into either POST /api/channel/:id/status or POST /api/channel/:id/lifecycle.
 	statusEndpoint := fmt.Sprintf("%s/api/channel/%d/status", c.baseURL, channelID)
 	statusRes := c.sendChannelMutation(ctx, http.MethodPost, statusEndpoint, channelID, map[string]any{
 		"status": *update.Status,
 	}, "序列化状态更新请求失败")
 	if !statusRes.OK {
-		if statusRes.HTTPStatus == http.StatusNotFound || statusRes.HTTPStatus == http.StatusMethodNotAllowed {
+		if statusRes.HTTPStatus != http.StatusNotFound && statusRes.HTTPStatus != http.StatusMethodNotAllowed {
+			return statusRes
+		}
+		var action string
+		switch *update.Status {
+		case common.ChannelStatusEnabled:
+			action = "enable"
+		case common.ChannelStatusManuallyDisabled:
+			action = "disable"
+		default:
 			return res
 		}
-		return statusRes
+		lifecycleEndpoint := fmt.Sprintf("%s/api/channel/%d/lifecycle", c.baseURL, channelID)
+		lifecycleRes := c.sendChannelMutation(ctx, http.MethodPost, lifecycleEndpoint, channelID, map[string]any{
+			"action": action,
+		}, "序列化生命周期更新请求失败")
+		if !lifecycleRes.OK {
+			if lifecycleRes.HTTPStatus == http.StatusNotFound || lifecycleRes.HTTPStatus == http.StatusMethodNotAllowed {
+				return res
+			}
+			return lifecycleRes
+		}
+		statusRes = lifecycleRes
 	}
 	if len(nonStatusPayload) > 1 {
 		fieldsRes := c.sendChannelMutation(ctx, http.MethodPut, c.baseURL+"/api/channel/", channelID, nonStatusPayload, "序列化更新请求失败")

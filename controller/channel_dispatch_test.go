@@ -207,17 +207,21 @@ func TestDispatchRemoteChannelBasicEdit(t *testing.T) {
 	))
 
 	type remoteState struct {
-		name     string
-		status   int
-		priority int64
-		weight   uint
-		autoBan  int
-		splitAPI bool
-		putCalls int
-		stCalls  int
+		name           string
+		status         int
+		priority       int64
+		weight         uint
+		autoBan        int
+		splitAPI       bool
+		lifecycleAPI   bool
+		putCalls       int
+		stCalls        int
+		lifecycleCalls int
+		lastAction     string
 	}
 	classic := &remoteState{name: "mang-classic-1", status: 1, priority: 10, weight: 5, autoBan: 1}
 	split := &remoteState{name: "mang-split-2", status: 3, priority: 0, weight: 1, autoBan: 1, splitAPI: true}
+	lifecycle := &remoteState{name: "mang-lifecycle-3", status: 2, priority: 10, weight: 10, autoBan: 1, splitAPI: true, lifecycleAPI: true}
 
 	makeMockDownstream := func(state *remoteState) *httptest.Server {
 		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -226,7 +230,7 @@ func TestDispatchRemoteChannelBasicEdit(t *testing.T) {
 			case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/channel/"):
 				var id int
 				_, _ = fmt.Sscanf(r.URL.Path, "/api/channel/%d", &id)
-				if id != 777 && id != 888 {
+				if id != 777 && id != 888 && id != 990 {
 					w.WriteHeader(http.StatusNotFound)
 					_, _ = w.Write([]byte(`{"success":false,"message":"channel not found"}`))
 					return
@@ -276,11 +280,36 @@ func TestDispatchRemoteChannelBasicEdit(t *testing.T) {
 				}
 				_, _ = w.Write([]byte(`{"success":true,"message":""}`))
 			case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/status"):
+				if state.lifecycleAPI {
+					w.WriteHeader(http.StatusNotFound)
+					_, _ = w.Write([]byte(`{"error":{"message":"Invalid URL"}}`))
+					return
+				}
 				state.stCalls++
 				var body map[string]any
 				require.NoError(t, common.DecodeJson(r.Body, &body))
 				if v, ok := body["status"].(float64); ok {
 					state.status = int(v)
+				}
+				_, _ = w.Write([]byte(`{"success":true,"message":""}`))
+			case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/lifecycle"):
+				if !state.lifecycleAPI {
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
+				state.lifecycleCalls++
+				var body map[string]any
+				require.NoError(t, common.DecodeJson(r.Body, &body))
+				action, _ := body["action"].(string)
+				state.lastAction = action
+				switch action {
+				case "enable":
+					state.status = common.ChannelStatusEnabled
+				case "disable":
+					state.status = common.ChannelStatusManuallyDisabled
+				default:
+					_, _ = w.Write([]byte(`{"success":false,"message":"Invalid parameters"}`))
+					return
 				}
 				_, _ = w.Write([]byte(`{"success":true,"message":""}`))
 			default:
@@ -293,11 +322,14 @@ func TestDispatchRemoteChannelBasicEdit(t *testing.T) {
 	defer classicSrv.Close()
 	splitSrv := makeMockDownstream(split)
 	defer splitSrv.Close()
+	lifecycleSrv := makeMockDownstream(lifecycle)
+	defer lifecycleSrv.Close()
 
 	cfg := model.DefaultDispatchConfig()
 	cfg.Downstreams = []model.DispatchDownstreamConfig{
 		{Name: "classic", BaseURL: classicSrv.URL, AuthMode: "token", Token: "tok-classic", Enabled: true, StatisticsMode: "none"},
 		{Name: "modern", BaseURL: splitSrv.URL, AuthMode: "token", Token: "tok-modern", Enabled: true, StatisticsMode: "none"},
+		{Name: "lifecycle", BaseURL: lifecycleSrv.URL, AuthMode: "token", Token: "tok-lifecycle", Enabled: true, StatisticsMode: "none"},
 	}
 	_, err = model.SaveDispatchConfig(cfg, false)
 	require.NoError(t, err)
@@ -309,20 +341,24 @@ func TestDispatchRemoteChannelBasicEdit(t *testing.T) {
 		Name:         "master-do-not-mutate",
 		Key:          "master-secret",
 		Status:       common.ChannelStatusEnabled,
-		Group:        "classic-azure,modern-azure",
+		Group:        "classic-azure,modern-azure,lifecycle-azure",
 		Models:       "gpt-4o",
 		Priority:     &masterPriority,
 		Weight:       &masterWeight,
-		DispatchInfo: `[{"ds":"classic","g":"azure","rid":777,"st":"ok","name":"mang-classic-1"},{"ds":"modern","g":"azure","rid":888,"st":"dead","name":"mang-split-2"}]`,
+		DispatchInfo: `[{"ds":"classic","g":"azure","rid":777,"st":"ok","name":"mang-classic-1"},{"ds":"modern","g":"azure","rid":888,"st":"dead","name":"mang-split-2"},{"ds":"lifecycle","g":"azure","rid":990,"st":"dead","name":"mang-lifecycle-3"}]`,
 	}
 	require.NoError(t, db.Create(&master).Error)
 	ridClassic := 777
 	ridSplit := 888
+	ridLifecycle := 990
 	require.NoError(t, db.Create(&model.DispatchMapping{
 		ChannelId: master.Id, Downstream: "classic", DownstreamGroup: "azure", Status: "ok", RemoteChannelId: &ridClassic, CreatedAt: 1, UpdatedAt: 1,
 	}).Error)
 	require.NoError(t, db.Create(&model.DispatchMapping{
 		ChannelId: master.Id, Downstream: "modern", DownstreamGroup: "azure", Status: "dead", RemoteChannelId: &ridSplit, CreatedAt: 1, UpdatedAt: 1,
+	}).Error)
+	require.NoError(t, db.Create(&model.DispatchMapping{
+		ChannelId: master.Id, Downstream: "lifecycle", DownstreamGroup: "azure", Status: "dead", RemoteChannelId: &ridLifecycle, CreatedAt: 1, UpdatedAt: 1,
 	}).Error)
 
 	callHandler := func(method, ds string, remoteID int, body string, handler gin.HandlerFunc) *httptest.ResponseRecorder {
@@ -395,6 +431,31 @@ func TestDispatchRemoteChannelBasicEdit(t *testing.T) {
 		var mapping model.DispatchMapping
 		require.NoError(t, db.Where("downstream = ? AND remote_channel_id = ?", "modern", 888).First(&mapping).Error)
 		assert.Equal(t, "ok", mapping.Status)
+	})
+
+	t.Run("lifecycle downstream falls back to POST lifecycle endpoint when status endpoint returns 404", func(t *testing.T) {
+		rec := callHandler(http.MethodPut, "lifecycle", 990, `{"status":1,"priority":15}`, UpdateDispatchRemoteChannel)
+		require.Contains(t, rec.Body.String(), `"success":true`)
+		assert.Equal(t, 0, lifecycle.stCalls)
+		assert.Equal(t, 1, lifecycle.lifecycleCalls)
+		assert.Equal(t, "enable", lifecycle.lastAction)
+		assert.Equal(t, 2, lifecycle.putCalls)
+		assert.Equal(t, common.ChannelStatusEnabled, lifecycle.status)
+		assert.Equal(t, int64(15), lifecycle.priority)
+
+		var mapping model.DispatchMapping
+		require.NoError(t, db.Where("downstream = ? AND remote_channel_id = ?", "lifecycle", 990).First(&mapping).Error)
+		assert.Equal(t, "ok", mapping.Status)
+
+		recDisable := callHandler(http.MethodPut, "lifecycle", 990, `{"status":2}`, UpdateDispatchRemoteChannel)
+		require.Contains(t, recDisable.Body.String(), `"success":true`)
+		assert.Equal(t, 2, lifecycle.lifecycleCalls)
+		assert.Equal(t, "disable", lifecycle.lastAction)
+		assert.Equal(t, 3, lifecycle.putCalls)
+		assert.Equal(t, common.ChannelStatusManuallyDisabled, lifecycle.status)
+
+		require.NoError(t, db.Where("downstream = ? AND remote_channel_id = ?", "lifecycle", 990).First(&mapping).Error)
+		assert.Equal(t, "dead", mapping.Status)
 	})
 
 	t.Run("invalid payloads are rejected", func(t *testing.T) {
