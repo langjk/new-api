@@ -927,3 +927,62 @@ export async function bindDispatchChannel(
   )
   return requireServerSuccess(response.data).data
 }
+
+export type DispatchRemoteChannelDetail = {
+  channel_id: number
+  downstream: string
+  remote_channel_id: number
+  name: string
+  type: number
+  status: number
+  group: string
+  priority: number
+  weight: number
+  auto_ban: number
+  used_quota?: number
+  ban_reason?: string
+  ban_time?: number
+  activation_pending?: boolean
+}
+
+export type UpdateDispatchRemoteChannelPayload = {
+  name?: string
+  status?: number
+  priority?: number
+  weight?: number
+  auto_ban?: number
+}
+
+export async function getDispatchRemoteChannel(
+  channelId: number,
+  downstream: string,
+  remoteId: number
+): Promise<DispatchRemoteChannelDetail> {
+  const response = await api.get<{
+    success: boolean
+    message?: string
+    data: DispatchRemoteChannelDetail
+  }>(
+    `/api/channel/${channelId}/dispatch-channels/${encodeURIComponent(downstream)}/${remoteId}`,
+    channelActionConfig({ disableDuplicate: true })
+  )
+  return requireServerSuccess(response.data).data
+}
+
+export async function updateDispatchRemoteChannel(
+  channelId: number,
+  downstream: string,
+  remoteId: number,
+  payload: UpdateDispatchRemoteChannelPayload
+): Promise<DispatchRemoteChannelDetail> {
+  const response = await api.put<{
+    success: boolean
+    message?: string
+    data: DispatchRemoteChannelDetail
+  }>(
+    `/api/channel/${channelId}/dispatch-channels/${encodeURIComponent(downstream)}/${remoteId}`,
+    payload,
+    channelActionConfig()
+  )
+  return requireServerSuccess(response.data).data
+}

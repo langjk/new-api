@@ -17,7 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { useMutation, useQueryClient } from '@tanstack/react-query'
-import { RotateCw } from 'lucide-react'
+import { Pencil, RotateCw } from 'lucide-react'
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
@@ -41,14 +41,19 @@ import { repushChannelDispatch } from '../api'
 import { channelsQueryKeys } from '../lib'
 import {
   dispatchBadgeVariant,
+  extractEditableRemoteTargets,
   formatDispatchLabel,
+  isEditableRemoteDispatchEntry,
   isRepushable,
   parseDispatchInfo,
   type DispatchEntry,
+  type EditableRemoteDispatchTarget,
 } from '../lib/dispatch-info'
+import { RemoteChannelEditDialog } from './dialogs/remote-channel-edit-dialog'
 
 export function DispatchInfoCell(props: {
   channelId: number
+  channelName?: string
   raw?: string | null
 }) {
   const { t } = useTranslation()
@@ -57,6 +62,8 @@ export function DispatchInfoCell(props: {
   )
   const queryClient = useQueryClient()
   const [target, setTarget] = useState<DispatchEntry | null>(null)
+  const [editTarget, setEditTarget] =
+    useState<EditableRemoteDispatchTarget | null>(null)
   const mutation = useMutation({
     mutationFn: async (entry: DispatchEntry) => {
       const res = await repushChannelDispatch(
@@ -95,21 +102,50 @@ export function DispatchInfoCell(props: {
     return <span className='text-xs'>{canShowLegacy ? props.raw : '-'}</span>
   }
 
+  const editableTargets = isRoot ? extractEditableRemoteTargets(entries) : []
+
+  const openRemoteEdit = (entry: DispatchEntry) => {
+    if (!isRoot || !isEditableRemoteDispatchEntry(entry)) return
+    setEditTarget({
+      ds: entry.ds,
+      rid: entry.rid,
+      g: entry.g,
+      st: entry.st,
+      name: entry.name,
+      old: entry.old,
+    })
+  }
+
   return (
     <>
       <div className='flex flex-wrap gap-1'>
         {entries.map((e) => {
           const st = String(e.st ?? '')
           const key = `${e.ds ?? ''}/${e.g ?? ''}/${e.rid ?? ''}/${st}`
+          const canEditRemote = isRoot && isEditableRemoteDispatchEntry(e)
           const hasDetail =
             e.rid != null || e.t != null || (isRoot && (!!e.rsn || !!e.err))
+          let badgeClassName: string | undefined
+          if (canEditRemote) {
+            badgeClassName = 'cursor-pointer hover:underline'
+          } else if (hasDetail) {
+            badgeClassName = 'cursor-help'
+          }
           const badge = (
             <StatusBadge
               label={formatDispatchLabel(e, isRoot)}
               variant={dispatchBadgeVariant(st)}
               size='sm'
               copyable={false}
-              className={hasDetail ? 'cursor-help' : undefined}
+              className={badgeClassName}
+              onClick={
+                canEditRemote
+                  ? (event) => {
+                      event.stopPropagation()
+                      openRemoteEdit(e)
+                    }
+                  : undefined
+              }
             />
           )
           return (
@@ -144,12 +180,32 @@ export function DispatchInfoCell(props: {
                             {t('Error')}: {e.err}
                           </div>
                         )}
+                        {canEditRemote && (
+                          <div className='text-muted-foreground pt-0.5'>
+                            {t('Click to edit on customer site')}
+                          </div>
+                        )}
                       </div>
                     </TooltipContent>
                   </Tooltip>
                 </TooltipProvider>
               ) : (
                 badge
+              )}
+              {canEditRemote && (
+                <Button
+                  variant='ghost'
+                  size='icon-xs'
+                  aria-label={t('Edit Customer Site Channel')}
+                  title={t('Edit Customer Site Channel')}
+                  className='shrink-0'
+                  onClick={(event) => {
+                    event.stopPropagation()
+                    openRemoteEdit(e)
+                  }}
+                >
+                  <Pencil aria-hidden='true' />
+                </Button>
               )}
               {isRoot && isRepushable(e) && (
                 <Button
@@ -167,6 +223,19 @@ export function DispatchInfoCell(props: {
           )
         })}
       </div>
+      {isRoot && editTarget != null && (
+        <RemoteChannelEditDialog
+          key={`${props.channelId}:${editTarget.ds}:${editTarget.rid}`}
+          open
+          onOpenChange={(open) => {
+            if (!open) setEditTarget(null)
+          }}
+          channelId={props.channelId}
+          channelName={props.channelName}
+          targets={editableTargets}
+          initialTarget={editTarget}
+        />
+      )}
       <ConfirmDialog
         open={isRoot && target != null}
         onOpenChange={(open) => {

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"net"
 	"net/http"
@@ -83,6 +84,29 @@ type AzureProbeResult struct {
 	Offer   string
 	Version string
 	Error   string
+}
+
+type RemoteChannelBasic struct {
+	ID                int     `json:"id"`
+	Name              string  `json:"name"`
+	Type              int     `json:"type"`
+	Status            int     `json:"status"`
+	Group             string  `json:"group"`
+	Priority          int64   `json:"priority"`
+	Weight            uint    `json:"weight"`
+	AutoBan           int     `json:"auto_ban"`
+	UsedQuota         *int64  `json:"used_quota,omitempty"`
+	BanReason         *string `json:"ban_reason,omitempty"`
+	BanTime           *int64  `json:"ban_time,omitempty"`
+	ActivationPending bool    `json:"activation_pending,omitempty"`
+}
+
+type RemoteChannelBasicUpdate struct {
+	Name     *string `json:"name,omitempty"`
+	Status   *int    `json:"status,omitempty"`
+	Priority *int64  `json:"priority,omitempty"`
+	Weight   *uint   `json:"weight,omitempty"`
+	AutoBan  *int    `json:"auto_ban,omitempty"`
 }
 
 type DownstreamHourlyRow struct {
@@ -963,18 +987,67 @@ func (c *DownstreamClient) fetchGatewaySummary(ctx context.Context, channelID in
 	}
 }
 
-func (c *DownstreamClient) UpdateChannelGroup(ctx context.Context, channelID int, downstreamGroup string) CreateResult {
-	started := time.Now()
-	payload := map[string]any{
-		"id":     channelID,
-		"group":  downstreamGroup,
-		"groups": []string{downstreamGroup},
+func (c *DownstreamClient) GetRemoteChannelBasic(ctx context.Context, channelID int) (*RemoteChannelBasic, bool, error) {
+	fetch := c.FetchChannelStats(ctx, channelID)
+	if fetch.Stats == nil {
+		if fetch.NotFound {
+			return nil, true, newDispatchError("下游渠道不存在")
+		}
+		errMsg := strings.TrimSpace(fetch.Error)
+		if errMsg == "" {
+			errMsg = "读取下游渠道详情失败"
+		}
+		return nil, false, newDispatchError(errMsg)
 	}
+	stats := fetch.Stats
+	raw := stats.RawChannel
+	status := 0
+	if stats.RawStatus != nil {
+		status = *stats.RawStatus
+	} else if stats.Status != nil {
+		status = *stats.Status
+	}
+	var chType int
+	var priority int64
+	var weight uint
+	autoBan := 1
+	if raw != nil {
+		if v, ok := parseJSONInt(raw["type"]); ok {
+			chType = v
+		}
+		if v, ok := parseJSONInt64(raw["priority"]); ok {
+			priority = v
+		}
+		if v, ok := parseJSONInt64(raw["weight"]); ok && v >= 0 {
+			weight = uint(v)
+		}
+		if v, ok := parseJSONInt(raw["auto_ban"]); ok {
+			autoBan = v
+		}
+	}
+	return &RemoteChannelBasic{
+		ID:                channelID,
+		Name:              stats.Name,
+		Type:              chType,
+		Status:            status,
+		Group:             stats.Group,
+		Priority:          priority,
+		Weight:            weight,
+		AutoBan:           autoBan,
+		UsedQuota:         stats.UsedQuota,
+		BanReason:         stats.BanReason,
+		BanTime:           stats.BanTime,
+		ActivationPending: stats.ActivationPending,
+	}, false, nil
+}
+
+func (c *DownstreamClient) sendChannelMutation(ctx context.Context, method string, endpoint string, channelID int, payload map[string]any, marshalErrMsg string) CreateResult {
+	started := time.Now()
 	raw, err := common.Marshal(payload)
 	if err != nil {
-		return CreateResult{OK: false, Message: "序列化改组请求失败", Retryable: false}
+		return CreateResult{OK: false, Message: marshalErrMsg, Retryable: false}
 	}
-	resp, data, err := c.doRequest(ctx, http.MethodPut, c.baseURL+"/api/channel/", raw, 30*time.Second)
+	resp, data, err := c.doRequest(ctx, method, endpoint, raw, 30*time.Second)
 	latencyMs := max(0, time.Since(started).Milliseconds())
 	if err != nil {
 		return CreateResult{OK: false, Message: "网络错误：" + SafeFailure(err), Retryable: true, LatencyMs: latencyMs}
@@ -1034,6 +1107,76 @@ func (c *DownstreamClient) UpdateChannelGroup(ctx context.Context, channelID int
 		LatencyMs:    latencyMs,
 		ResponseBody: sanitizedBody,
 	}
+}
+
+func isPutStatusUnsupported(res CreateResult) bool {
+	if res.OK || (res.HTTPStatus != http.StatusOK && res.HTTPStatus != http.StatusBadRequest) {
+		return false
+	}
+	lower := strings.ToLower(res.Message)
+	return strings.Contains(lower, "invalid parameters") || strings.Contains(lower, "status")
+}
+
+func (c *DownstreamClient) UpdateChannelGroup(ctx context.Context, channelID int, downstreamGroup string) CreateResult {
+	payload := map[string]any{
+		"id":     channelID,
+		"group":  downstreamGroup,
+		"groups": []string{downstreamGroup},
+	}
+	return c.sendChannelMutation(ctx, http.MethodPut, c.baseURL+"/api/channel/", channelID, payload, "序列化改组请求失败")
+}
+
+func (c *DownstreamClient) UpdateRemoteChannelBasic(ctx context.Context, channelID int, update RemoteChannelBasicUpdate) CreateResult {
+	nonStatusPayload := map[string]any{
+		"id": channelID,
+	}
+	if update.Name != nil {
+		nonStatusPayload["name"] = *update.Name
+	}
+	if update.Priority != nil {
+		nonStatusPayload["priority"] = *update.Priority
+	}
+	if update.Weight != nil {
+		nonStatusPayload["weight"] = *update.Weight
+	}
+	if update.AutoBan != nil {
+		nonStatusPayload["auto_ban"] = *update.AutoBan
+	}
+	if update.Status == nil {
+		if len(nonStatusPayload) == 1 {
+			rid := channelID
+			return CreateResult{OK: true, RemoteID: &rid}
+		}
+		return c.sendChannelMutation(ctx, http.MethodPut, c.baseURL+"/api/channel/", channelID, nonStatusPayload, "序列化更新请求失败")
+	}
+
+	fullPayload := make(map[string]any, len(nonStatusPayload)+1)
+	maps.Copy(fullPayload, nonStatusPayload)
+	fullPayload["status"] = *update.Status
+
+	res := c.sendChannelMutation(ctx, http.MethodPut, c.baseURL+"/api/channel/", channelID, fullPayload, "序列化更新请求失败")
+	if res.OK || !isPutStatusUnsupported(res) {
+		return res
+	}
+
+	// Newer New API downstreams split status changes into POST /api/channel/:id/status.
+	statusEndpoint := fmt.Sprintf("%s/api/channel/%d/status", c.baseURL, channelID)
+	statusRes := c.sendChannelMutation(ctx, http.MethodPost, statusEndpoint, channelID, map[string]any{
+		"status": *update.Status,
+	}, "序列化状态更新请求失败")
+	if !statusRes.OK {
+		if statusRes.HTTPStatus == http.StatusNotFound || statusRes.HTTPStatus == http.StatusMethodNotAllowed {
+			return res
+		}
+		return statusRes
+	}
+	if len(nonStatusPayload) > 1 {
+		fieldsRes := c.sendChannelMutation(ctx, http.MethodPut, c.baseURL+"/api/channel/", channelID, nonStatusPayload, "序列化更新请求失败")
+		if !fieldsRes.OK {
+			return fieldsRes
+		}
+	}
+	return statusRes
 }
 
 func (c *DownstreamClient) CreateChannel(ctx context.Context, payload map[string]any, gatewayFallback bool) CreateResult {

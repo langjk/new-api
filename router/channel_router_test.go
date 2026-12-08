@@ -150,12 +150,22 @@ func TestManualDispatchBindingRoutes(t *testing.T) {
 	for _, method := range []string{http.MethodGet, http.MethodPost} {
 		assert.Contains(t, rootOnlyChannelRoutes, method+" /:id/dispatch-bindings")
 	}
+	assertChannelRoutePermission(t, http.MethodGet, "/:id/dispatch-channels/:downstream/:remote_id", authz.ChannelRead, controller.GetDispatchRemoteChannel)
+	assertChannelRoutePermission(t, http.MethodPut, "/:id/dispatch-channels/:downstream/:remote_id", authz.ChannelWrite, controller.UpdateDispatchRemoteChannel)
+	for _, method := range []string{http.MethodGet, http.MethodPut} {
+		assert.Contains(t, rootOnlyChannelRoutes, method+" /:id/dispatch-channels/:downstream/:remote_id")
+	}
 	gin.SetMode(gin.TestMode)
 	engine := gin.New()
 	registerChannelRoutes(engine.Group("/api"))
-	for _, method := range []string{http.MethodGet, http.MethodPost} {
+	for _, route := range []struct{ method, path string }{
+		{http.MethodGet, "/api/channel/42/dispatch-bindings"},
+		{http.MethodPost, "/api/channel/42/dispatch-bindings"},
+		{http.MethodGet, "/api/channel/42/dispatch-channels/noahgrape/777"},
+		{http.MethodPut, "/api/channel/42/dispatch-channels/noahgrape/777"},
+	} {
 		recorder := httptest.NewRecorder()
-		engine.ServeHTTP(recorder, httptest.NewRequest(method, "/api/channel/42/dispatch-bindings", nil))
-		assert.Equal(t, http.StatusUnauthorized, recorder.Code)
+		engine.ServeHTTP(recorder, httptest.NewRequest(route.method, route.path, nil))
+		assert.Equal(t, http.StatusUnauthorized, recorder.Code, route.path)
 	}
 }

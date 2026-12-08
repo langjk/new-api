@@ -74,6 +74,8 @@ func registerChannelRoutes(apiRouter *gin.RouterGroup) {
 // by tag), so they cannot be scoped to the caller's own channels and are kept
 // for root. Admins only see and manage channels they created.
 var rootOnlyChannelRoutes = []string{
+	http.MethodGet + " /:id/dispatch-channels/:downstream/:remote_id",
+	http.MethodPut + " /:id/dispatch-channels/:downstream/:remote_id",
 	http.MethodPost + " /:id/dispatch-bindings",
 	http.MethodGet + " /:id/dispatch-bindings",
 	http.MethodPost + " /:id/repush",
@@ -115,6 +117,8 @@ var channelRateLimitedRoutes = map[string]string{
 }
 
 var channelPermissionRoutes = []permissionRoute{
+	{method: http.MethodGet, path: "/:id/dispatch-channels/:downstream/:remote_id", permission: authz.ChannelRead, handler: controller.GetDispatchRemoteChannel},
+	{method: http.MethodPut, path: "/:id/dispatch-channels/:downstream/:remote_id", permission: authz.ChannelWrite, handler: controller.UpdateDispatchRemoteChannel},
 	{method: http.MethodPost, path: "/:id/dispatch-bindings", permission: authz.ChannelSensitiveWrite, handler: controller.BindChannelDispatch},
 	{method: http.MethodGet, path: "/:id/dispatch-bindings", permission: authz.ChannelRead, handler: controller.GetChannelDispatchBindings},
 	{method: http.MethodPost, path: "/:id/preflight", permission: authz.ChannelOperate, handler: controller.PreflightChannel},

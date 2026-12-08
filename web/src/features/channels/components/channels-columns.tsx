@@ -976,6 +976,7 @@ export function useChannelsColumns(
           return (
             <DispatchInfoCell
               channelId={row.original.id}
+              channelName={row.original.name}
               raw={row.original.dispatch_info}
             />
           )

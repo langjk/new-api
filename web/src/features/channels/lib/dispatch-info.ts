@@ -35,7 +35,50 @@ export type DispatchEntry = {
   old?: number
 }
 
+export type EditableRemoteDispatchTarget = {
+  ds: string
+  rid: number
+  g?: string
+  st?: string
+  name?: string
+  old?: number
+}
+
 const REPUSHABLE_STATUSES = new Set(['ok', 'dead', 'failed', 'paused'])
+
+export function isEditableRemoteDispatchEntry(
+  entry: DispatchEntry
+): entry is DispatchEntry & { ds: string; rid: number } {
+  return (
+    typeof entry.ds === 'string' &&
+    entry.ds.trim().length > 0 &&
+    typeof entry.rid === 'number' &&
+    Number.isInteger(entry.rid) &&
+    entry.rid > 0
+  )
+}
+
+export function extractEditableRemoteTargets(
+  entries: DispatchEntry[]
+): EditableRemoteDispatchTarget[] {
+  const seen = new Set<string>()
+  const targets: EditableRemoteDispatchTarget[] = []
+  for (const entry of entries) {
+    if (!isEditableRemoteDispatchEntry(entry)) continue
+    const key = `${entry.ds}:${entry.rid}`
+    if (seen.has(key)) continue
+    seen.add(key)
+    targets.push({
+      ds: entry.ds,
+      rid: entry.rid,
+      g: entry.g,
+      st: entry.st,
+      name: entry.name,
+      old: entry.old,
+    })
+  }
+  return targets
+}
 
 export function parseDispatchInfo(raw: string): DispatchEntry[] | null {
   try {

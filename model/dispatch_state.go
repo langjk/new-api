@@ -2521,3 +2521,158 @@ func PruneDispatchPushLogs(retentionSeconds int64, maxRows int) error {
 	return nil
 }
 
+// HasDispatchRemoteTarget reports whether (downstream, remoteID) is linked to
+// channelID in active mappings or dispatch history.
+func HasDispatchRemoteTarget(channelID int, downstream string, remoteID int) (bool, error) {
+	if DB == nil || channelID <= 0 || downstream == "" || remoteID <= 0 {
+		return false, nil
+	}
+	var count int64
+	if err := silentDB().Model(&DispatchMapping{}).
+		Where("channel_id = ? AND downstream = ? AND remote_channel_id = ?", channelID, downstream, remoteID).
+		Count(&count).Error; err != nil {
+		return false, err
+	}
+	if count > 0 {
+		return true, nil
+	}
+	if err := silentDB().Model(&DispatchHistory{}).
+		Where("channel_id = ? AND downstream = ? AND remote_channel_id = ?", channelID, downstream, remoteID).
+		Count(&count).Error; err != nil {
+		return false, err
+	}
+	return count > 0, nil
+}
+
+// SyncDispatchRemoteChannelLocalState refreshes cached remote display state
+// (remote name, mapping/history status, downstream health, and the master
+// channel's dispatch_info badge cache) after a direct customer-site edit.
+func SyncDispatchRemoteChannelLocalState(
+	channelID int,
+	downstream string,
+	remoteID int,
+	name string,
+	status *int,
+	banReason *string,
+	banTime *int64,
+) error {
+	if DB == nil || downstream == "" || remoteID <= 0 {
+		return nil
+	}
+	trimmedName := strings.TrimSpace(name)
+	now := time.Now().Unix()
+
+	err := silentDB().Transaction(func(tx *gorm.DB) error {
+		if trimmedName != "" {
+			rn := DispatchRemoteName{
+				Downstream:      downstream,
+				RemoteChannelId: remoteID,
+				Name:            truncateString(trimmedName, 191),
+			}
+			if err := tx.Clauses(clause.OnConflict{
+				Columns:   []clause.Column{{Name: "downstream"}, {Name: "remote_channel_id"}},
+				DoUpdates: clause.AssignmentColumns([]string{"name"}),
+			}).Create(&rn).Error; err != nil {
+				return err
+			}
+		}
+
+		if status != nil {
+			switch *status {
+			case 1:
+				if err := tx.Model(&DispatchMapping{}).
+					Where("downstream = ? AND remote_channel_id = ? AND status = ?", downstream, remoteID, "dead").
+					Updates(map[string]any{"status": "ok", "ban_reason": nil, "ban_time": nil, "updated_at": now}).Error; err != nil {
+					return err
+				}
+				if err := tx.Model(&DispatchHistory{}).
+					Where("downstream = ? AND remote_channel_id = ? AND status = ?", downstream, remoteID, "dead").
+					Updates(map[string]any{"status": "ok", "ban_reason": nil, "ban_time": nil}).Error; err != nil {
+					return err
+				}
+				if err := tx.Where("downstream = ? AND remote_channel_id = ?", downstream, remoteID).
+					Delete(&DispatchUsageSettlement{}).Error; err != nil {
+					return err
+				}
+			case 2, 3:
+				reason := banReason
+				if reason == nil && *status == 2 {
+					defaultReason := "[手动禁用]"
+					reason = &defaultReason
+				}
+				if err := tx.Model(&DispatchMapping{}).
+					Where("downstream = ? AND remote_channel_id = ? AND status IN ?", downstream, remoteID, []string{"ok", "dead"}).
+					Updates(map[string]any{"status": "dead", "ban_reason": reason, "ban_time": banTime, "updated_at": now}).Error; err != nil {
+					return err
+				}
+				if err := tx.Model(&DispatchHistory{}).
+					Where("downstream = ? AND remote_channel_id = ? AND status IN ?", downstream, remoteID, []string{"ok", "dead"}).
+					Updates(map[string]any{"status": "dead", "ban_reason": reason, "ban_time": banTime}).Error; err != nil {
+					return err
+				}
+			}
+		}
+
+		if channelID > 0 {
+			var ch Channel
+			if err := tx.Select("id", "dispatch_info").First(&ch, channelID).Error; err == nil && strings.TrimSpace(ch.DispatchInfo) != "" {
+				var entries []map[string]any
+				if common.UnmarshalJsonStr(ch.DispatchInfo, &entries) == nil && len(entries) > 0 {
+					changed := false
+					for _, entry := range entries {
+						dsVal, _ := entry["ds"].(string)
+						ridVal, okRid := parseIntField(entry["rid"])
+						if dsVal != downstream || !okRid || ridVal != remoteID {
+							continue
+						}
+						if trimmedName != "" {
+							entry["name"] = trimmedName
+							changed = true
+						}
+						if status != nil {
+							switch *status {
+							case 1:
+								entry["st"] = "ok"
+								delete(entry, "rsn")
+								delete(entry, "t")
+								changed = true
+							case 2, 3:
+								entry["st"] = "dead"
+								if banReason != nil && *banReason != "" {
+									entry["rsn"] = *banReason
+								} else if *status == 2 {
+									entry["rsn"] = "[手动禁用]"
+								}
+								if banTime != nil && *banTime > 0 {
+									entry["t"] = *banTime
+								}
+								changed = true
+							}
+						}
+					}
+					if changed {
+						if encoded, marshalErr := common.Marshal(entries); marshalErr == nil {
+							if err := tx.Model(&Channel{}).Where("id = ?", channelID).
+								Update("dispatch_info", string(encoded)).Error; err != nil {
+								return err
+							}
+						}
+					}
+				}
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if status != nil && (*status == 1 || *status == 2 || *status == 3) {
+		_ = RecordDispatchDownstreamHealth([]DispatchHealthObservation{{
+			Downstream:      downstream,
+			RemoteChannelId: remoteID,
+			Status:          status,
+			CheckedAtMs:     time.Now().UnixMilli(),
+		}})
+	}
+	return nil
+}

@@ -2,6 +2,7 @@ package controller
 
 import (
 	"fmt"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -13,12 +14,19 @@ import (
 	"github.com/QuantumNous/new-api/service/authz"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/gin-gonic/gin"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
 func TestManualDispatchBindingRequiresRoot(t *testing.T) {
 	for _, role := range []int{0, common.RoleCommonUser, common.RoleAdminUser} {
-		for _, handler := range []gin.HandlerFunc{BindChannelDispatch, GetChannelDispatchBindings, RepushChannelDispatch} {
+		for _, handler := range []gin.HandlerFunc{
+			BindChannelDispatch,
+			GetChannelDispatchBindings,
+			RepushChannelDispatch,
+			GetDispatchRemoteChannel,
+			UpdateDispatchRemoteChannel,
+		} {
 			recorder := httptest.NewRecorder()
 			ctx, _ := gin.CreateTestContext(recorder)
 			ctx.Set("role", role)
@@ -165,4 +173,240 @@ func TestManualDispatchDatabase(t *testing.T) {
 	_, err = model.RequestDispatchBinding(clone.Id, "noahgrape-azure", 99, 1)
 	require.NoError(t, err)
 	require.Error(t, db.Create(&model.DispatchBindingRequest{ChannelId: clone.Id, MasterGroup: "noahgrape-azure", RemoteChannelId: 100}).Error)
+}
+
+func TestDispatchRemoteChannelBasicEdit(t *testing.T) {
+	oldDB, oldLogDB := model.DB, model.LOG_DB
+	oldMain, oldLog := common.MainDatabaseType(), common.LogDatabaseType()
+	oldMaster, oldPath, oldRedis := common.IsMasterNode, common.SQLitePath, common.RedisEnabled
+	t.Cleanup(func() {
+		model.DB, model.LOG_DB = oldDB, oldLogDB
+		common.SetDatabaseTypes(oldMain, oldLog)
+		common.IsMasterNode, common.SQLitePath, common.RedisEnabled = oldMaster, oldPath, oldRedis
+	})
+	t.Setenv("SQL_DSN", "")
+	t.Setenv("LOG_SQL_DSN", "")
+	common.IsMasterNode = false
+	common.RedisEnabled = false
+	common.SQLitePath = filepath.Join(t.TempDir(), "remote-edit.db")
+	require.NoError(t, model.InitDB())
+	db := model.DB
+	model.LOG_DB = db
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, sqlDB.Close()) })
+	require.NoError(t, db.AutoMigrate(
+		&model.Channel{},
+		&model.Option{},
+		&model.AuditLog{},
+		&model.DispatchMapping{},
+		&model.DispatchHistory{},
+		&model.DispatchRemoteName{},
+		&model.DispatchUsageSettlement{},
+		&model.DispatchDownstreamHealth{},
+	))
+
+	type remoteState struct {
+		name     string
+		status   int
+		priority int64
+		weight   uint
+		autoBan  int
+		splitAPI bool
+		putCalls int
+		stCalls  int
+	}
+	classic := &remoteState{name: "mang-classic-1", status: 1, priority: 10, weight: 5, autoBan: 1}
+	split := &remoteState{name: "mang-split-2", status: 3, priority: 0, weight: 1, autoBan: 1, splitAPI: true}
+
+	makeMockDownstream := func(state *remoteState) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/channel/"):
+				var id int
+				_, _ = fmt.Sscanf(r.URL.Path, "/api/channel/%d", &id)
+				if id != 777 && id != 888 {
+					w.WriteHeader(http.StatusNotFound)
+					_, _ = w.Write([]byte(`{"success":false,"message":"channel not found"}`))
+					return
+				}
+				resp := map[string]any{
+					"success": true,
+					"data": map[string]any{
+						"id":         id,
+						"name":       state.name,
+						"type":       3,
+						"status":     state.status,
+						"group":      "azure",
+						"priority":   state.priority,
+						"weight":     state.weight,
+						"auto_ban":   state.autoBan,
+						"used_quota": 500000,
+						"key":        "super-secret-remote-key",
+						"setting":    `{"proxy":"socks5://u:pass@1.2.3.4:1080"}`,
+					},
+				}
+				raw, _ := common.Marshal(resp)
+				_, _ = w.Write(raw)
+			case r.Method == http.MethodPut && r.URL.Path == "/api/channel/":
+				state.putCalls++
+				var body map[string]any
+				require.NoError(t, common.DecodeJson(r.Body, &body))
+				if state.splitAPI {
+					if _, hasStatus := body["status"]; hasStatus {
+						_, _ = w.Write([]byte(`{"success":false,"message":"Invalid parameters"}`))
+						return
+					}
+				}
+				if v, ok := body["name"].(string); ok {
+					state.name = v
+				}
+				if v, ok := body["status"].(float64); ok {
+					state.status = int(v)
+				}
+				if v, ok := body["priority"].(float64); ok {
+					state.priority = int64(v)
+				}
+				if v, ok := body["weight"].(float64); ok {
+					state.weight = uint(v)
+				}
+				if v, ok := body["auto_ban"].(float64); ok {
+					state.autoBan = int(v)
+				}
+				_, _ = w.Write([]byte(`{"success":true,"message":""}`))
+			case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/status"):
+				state.stCalls++
+				var body map[string]any
+				require.NoError(t, common.DecodeJson(r.Body, &body))
+				if v, ok := body["status"].(float64); ok {
+					state.status = int(v)
+				}
+				_, _ = w.Write([]byte(`{"success":true,"message":""}`))
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+	}
+
+	classicSrv := makeMockDownstream(classic)
+	defer classicSrv.Close()
+	splitSrv := makeMockDownstream(split)
+	defer splitSrv.Close()
+
+	cfg := model.DefaultDispatchConfig()
+	cfg.Downstreams = []model.DispatchDownstreamConfig{
+		{Name: "classic", BaseURL: classicSrv.URL, AuthMode: "token", Token: "tok-classic", Enabled: true, StatisticsMode: "none"},
+		{Name: "modern", BaseURL: splitSrv.URL, AuthMode: "token", Token: "tok-modern", Enabled: true, StatisticsMode: "none"},
+	}
+	_, err = model.SaveDispatchConfig(cfg, false)
+	require.NoError(t, err)
+
+	masterPriority := int64(50)
+	masterWeight := uint(20)
+	master := model.Channel{
+		Type:         3,
+		Name:         "master-do-not-mutate",
+		Key:          "master-secret",
+		Status:       common.ChannelStatusEnabled,
+		Group:        "classic-azure,modern-azure",
+		Models:       "gpt-4o",
+		Priority:     &masterPriority,
+		Weight:       &masterWeight,
+		DispatchInfo: `[{"ds":"classic","g":"azure","rid":777,"st":"ok","name":"mang-classic-1"},{"ds":"modern","g":"azure","rid":888,"st":"dead","name":"mang-split-2"}]`,
+	}
+	require.NoError(t, db.Create(&master).Error)
+	ridClassic := 777
+	ridSplit := 888
+	require.NoError(t, db.Create(&model.DispatchMapping{
+		ChannelId: master.Id, Downstream: "classic", DownstreamGroup: "azure", Status: "ok", RemoteChannelId: &ridClassic, CreatedAt: 1, UpdatedAt: 1,
+	}).Error)
+	require.NoError(t, db.Create(&model.DispatchMapping{
+		ChannelId: master.Id, Downstream: "modern", DownstreamGroup: "azure", Status: "dead", RemoteChannelId: &ridSplit, CreatedAt: 1, UpdatedAt: 1,
+	}).Error)
+
+	callHandler := func(method, ds string, remoteID int, body string, handler gin.HandlerFunc) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		ctx, _ := gin.CreateTestContext(rec)
+		ctx.Set("role", common.RoleRootUser)
+		ctx.Set("id", 1)
+		ctx.Params = gin.Params{
+			{Key: "id", Value: fmt.Sprint(master.Id)},
+			{Key: "downstream", Value: ds},
+			{Key: "remote_id", Value: fmt.Sprint(remoteID)},
+		}
+		ctx.Request = httptest.NewRequest(method, fmt.Sprintf("/api/channel/%d/dispatch-channels/%s/%d", master.Id, ds, remoteID), strings.NewReader(body))
+		ctx.Request.Header.Set("Content-Type", "application/json")
+		handler(ctx)
+		return rec
+	}
+
+	t.Run("unlinked remote channel target is rejected", func(t *testing.T) {
+		rec := callHandler(http.MethodGet, "classic", 999, "", GetDispatchRemoteChannel)
+		require.Contains(t, rec.Body.String(), `"success":false`)
+		require.Contains(t, rec.Body.String(), "Downstream channel target not found")
+	})
+
+	t.Run("read returns basic fields without leaking secrets", func(t *testing.T) {
+		rec := callHandler(http.MethodGet, "classic", 777, "", GetDispatchRemoteChannel)
+		require.Contains(t, rec.Body.String(), `"success":true`)
+		assert.Contains(t, rec.Body.String(), `"name":"mang-classic-1"`)
+		assert.Contains(t, rec.Body.String(), `"priority":10`)
+		assert.Contains(t, rec.Body.String(), `"weight":5`)
+		assert.Contains(t, rec.Body.String(), `"auto_ban":1`)
+		assert.NotContains(t, rec.Body.String(), "super-secret-remote-key")
+		assert.NotContains(t, rec.Body.String(), "1.2.3.4")
+	})
+
+	t.Run("classic downstream updates all basic fields in one PUT and syncs local cache without touching master", func(t *testing.T) {
+		rec := callHandler(http.MethodPut, "classic", 777, `{"name":"mang-classic-renamed","status":2,"priority":25,"weight":8,"auto_ban":0}`, UpdateDispatchRemoteChannel)
+		require.Contains(t, rec.Body.String(), `"success":true`)
+		assert.Equal(t, 1, classic.putCalls)
+		assert.Equal(t, 0, classic.stCalls)
+		assert.Equal(t, "mang-classic-renamed", classic.name)
+		assert.Equal(t, 2, classic.status)
+		assert.Equal(t, int64(25), classic.priority)
+		assert.Equal(t, uint(8), classic.weight)
+		assert.Equal(t, 0, classic.autoBan)
+
+		var reloadedMaster model.Channel
+		require.NoError(t, db.First(&reloadedMaster, master.Id).Error)
+		assert.Equal(t, "master-do-not-mutate", reloadedMaster.Name)
+		assert.Equal(t, common.ChannelStatusEnabled, reloadedMaster.Status)
+		assert.Equal(t, int64(50), *reloadedMaster.Priority)
+		assert.Equal(t, uint(20), *reloadedMaster.Weight)
+		assert.Contains(t, reloadedMaster.DispatchInfo, `"name":"mang-classic-renamed"`)
+		assert.Contains(t, reloadedMaster.DispatchInfo, `"st":"dead"`)
+
+		var mapping model.DispatchMapping
+		require.NoError(t, db.Where("downstream = ? AND remote_channel_id = ?", "classic", 777).First(&mapping).Error)
+		assert.Equal(t, "dead", mapping.Status)
+	})
+
+	t.Run("modern downstream falls back to POST status endpoint and restores active mapping", func(t *testing.T) {
+		rec := callHandler(http.MethodPut, "modern", 888, `{"name":"mang-split-active","status":1,"priority":5}`, UpdateDispatchRemoteChannel)
+		require.Contains(t, rec.Body.String(), `"success":true`)
+		assert.Equal(t, 1, split.stCalls)
+		assert.Equal(t, 2, split.putCalls)
+		assert.Equal(t, "mang-split-active", split.name)
+		assert.Equal(t, 1, split.status)
+		assert.Equal(t, int64(5), split.priority)
+
+		var mapping model.DispatchMapping
+		require.NoError(t, db.Where("downstream = ? AND remote_channel_id = ?", "modern", 888).First(&mapping).Error)
+		assert.Equal(t, "ok", mapping.Status)
+	})
+
+	t.Run("invalid payloads are rejected", func(t *testing.T) {
+		for _, body := range []string{
+			`{}`,
+			`{"name":"   "}`,
+			`{"status":3}`,
+			`{"auto_ban":2}`,
+			`{"priority":9999999}`,
+		} {
+			rec := callHandler(http.MethodPut, "classic", 777, body, UpdateDispatchRemoteChannel)
+			assert.Contains(t, rec.Body.String(), `"success":false`, body)
+		}
+	})
 }

@@ -1105,4 +1105,12 @@ export const STATIC_I18N_KEYS = [
   'Only channels owned by your account are included.',
   'Administrators see all channel owners; users see only their own channels.',
   'Channels owned by your account and your sub-accounts are included.',
+  // Customer site channel basic editing (form validation and server messages).
+  'Channel name must be at most 191 characters',
+  'Enter an integer between -999999 and 999999',
+  'Enter an integer between 0 and 1000000',
+  'Downstream channel target not found',
+  'Downstream site is not configured',
+  'Downstream channel not found',
+  'Failed to update downstream channel',
 ] as const
