@@ -38,6 +38,7 @@ import dayjs from '@/lib/dayjs'
 import type { AuditLog } from '../api'
 import { AuditLogDetailsDialog } from '../components/audit-log-details-dialog'
 import { buildAuditDetails } from '../lib/audit-details'
+import { getAuditSeverityReasonLabelKey } from '../lib/audit-severity'
 
 const userAgent =
   'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/152.0.0.0 Safari/537.36'
@@ -1141,6 +1142,42 @@ it('shows channel field changes, status transitions and re-enabled IDs', async (
     { label: 'Status', value: 'Enabled' },
     { label: 'Re-enabled auto-disabled channels', value: 1 },
   ])
+})
+
+it('labels the sub-account owner when a primary supplier edits its channel models', async () => {
+  const i18n = createInstance()
+  await i18n.init({ lng: 'en', resources: {} })
+  const detail = buildAuditDetails(
+    {
+      ...entry,
+      actor_role: 10,
+      severity: 'medium',
+      severity_reason: 'supplier_sub_account_channel_models_change',
+      other: {
+        op: {
+          action: 'channel.update',
+          params: {
+            id: 42,
+            name: 'sub-owned',
+            changed_fields: ['models'],
+            changes: { models: { from: 'gpt-4o', to: 'gpt-4o,gpt-4.1' } },
+            sub_account_id: 4,
+            sub_account_username: 'sub-sup',
+          },
+        },
+      },
+    },
+    i18n.t
+  )
+  expect(detail.fields).toEqual([
+    { label: 'Changed Fields', value: 'Models' },
+    { label: 'Field changes', value: { models: 'gpt-4o → gpt-4o,gpt-4.1' } },
+    { label: 'Sub-account ID', value: 4 },
+    { label: 'Sub-account username', value: 'sub-sup' },
+  ])
+  expect(
+    getAuditSeverityReasonLabelKey('supplier_sub_account_channel_models_change')
+  ).toBe('Supplier changed sub-account channel models')
 })
 
 it('labels channel ownership denials with channel IDs', async () => {

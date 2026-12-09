@@ -95,6 +95,8 @@ const AUDIT_SEVERITY_REASON_LABEL_KEYS: Record<string, string> = {
   supplier_channel_key_change: 'Supplier replaced channel key',
   supplier_channel_reenable: 'Supplier re-enabled auto-disabled channel',
   supplier_sub_account_change: 'Supplier changed a sub-account',
+  supplier_sub_account_channel_models_change:
+    'Supplier changed sub-account channel models',
   security_auto_disable:
     'Account auto-disabled for repeated high-risk operations',
   security_root_cooldown: 'Super administrator entered security cooldown',

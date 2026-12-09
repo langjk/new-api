@@ -134,16 +134,11 @@ func GetUserLogs(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	creatorUsernames, creatorParents, _ := model.ListVendorOptions(0)
-	common.ApiSuccess(c, gin.H{
-		"page":              pageInfo.Page,
-		"page_size":         pageInfo.GetPageSize(),
-		"total":             int(total),
-		"items":             logs,
-		"creator_usernames": creatorUsernames,
-		"creator_parents":   creatorParents,
-	})
-	return
+	// Every signed-in user reaches this list and vendor filters are never
+	// applied to it, so it carries no supplier usernames or hierarchy.
+	pageInfo.SetTotal(int(total))
+	pageInfo.SetItems(logs)
+	common.ApiSuccess(c, pageInfo)
 }
 
 // ExportAllLogs streams every user's logs matching the search.

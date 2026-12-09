@@ -224,6 +224,10 @@ func ClassifyAuditOperation(entry AuditLog, action string, params map[string]any
 		if slices.Contains(changed, "model_mapping") && auditModelMappingChangeIsEffective(params) {
 			return AuditSeverityMedium, "supplier_model_mapping_change", true
 		}
+		// A top-level supplier changing the model list of a sub-account's channel.
+		if subAccountID, _ := auditParamInt64(params["sub_account_id"]); subAccountID > 0 && slices.Contains(changed, "models") {
+			return AuditSeverityMedium, "supplier_sub_account_channel_models_change", true
+		}
 		return "", "", false
 	case "channel.status_update":
 		from, _ := auditParamInt64(params["from_status"])

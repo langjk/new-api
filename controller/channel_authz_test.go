@@ -2028,6 +2028,35 @@ func TestLogsPrimaryAndSecondaryVendorFiltering(t *testing.T) {
 	require.NoError(t, common.Unmarshal(statRec.Body.Bytes(), &statResp))
 	assert.True(t, statResp.Success)
 	assert.Equal(t, 350, statResp.Data.Quota)
+
+	// The personal log list is open to every signed-in user and never applies
+	// vendor filters, so it must not list other suppliers or their hierarchy.
+	for _, caller := range []struct {
+		name string
+		id   int
+		role int
+	}{
+		{name: "sub-account supplier", id: subAlice.Id, role: common.RoleAdminUser},
+		{name: "common user", id: 999, role: common.RoleCommonUser},
+	} {
+		selfRec := httptest.NewRecorder()
+		selfCtx, _ := gin.CreateTestContext(selfRec)
+		selfCtx.Set("role", caller.role)
+		selfCtx.Set("id", caller.id)
+		selfCtx.Request = httptest.NewRequest(http.MethodGet, "/api/log/self", nil)
+		GetUserLogs(selfCtx)
+		require.Equal(t, http.StatusOK, selfRec.Code, caller.name)
+		var selfResp struct {
+			Success bool           `json:"success"`
+			Data    map[string]any `json:"data"`
+		}
+		require.NoError(t, common.Unmarshal(selfRec.Body.Bytes(), &selfResp))
+		require.True(t, selfResp.Success, caller.name)
+		assert.NotContains(t, selfResp.Data, "creator_usernames", caller.name)
+		assert.NotContains(t, selfResp.Data, "creator_parents", caller.name)
+		assert.NotContains(t, selfRec.Body.String(), "vendor-bob", caller.name)
+		assert.NotContains(t, selfRec.Body.String(), "sub-bob", caller.name)
+	}
 }
 
 func TestSupplierSubAccountChannelTestFetchAndModelsEdit(t *testing.T) {
@@ -2087,6 +2116,31 @@ func TestSupplierSubAccountChannelTestFetchAndModelsEdit(t *testing.T) {
 		var abilityModels []string
 		require.NoError(t, model.DB.Model(&model.Ability{}).Where("channel_id = ?", subChannel.Id).Pluck("model", &abilityModels).Error)
 		assert.ElementsMatch(t, []string{"gpt-4o", "gpt-4.1"}, abilityModels)
+
+		// The parent's edit is audited as a medium event naming the sub-account.
+		latestChannelUpdate := func() model.AuditLog {
+			var audit model.AuditLog
+			require.NoError(t, model.LOG_DB.Where("action = ?", "channel.update").Order("id desc").First(&audit).Error)
+			require.NotNil(t, audit.Other.Op)
+			return audit
+		}
+		parentAudit := latestChannelUpdate()
+		assert.Equal(t, 2, parentAudit.UserId)
+		assert.Equal(t, model.AuditSeverityMedium, parentAudit.Severity)
+		_, reason := model.ClassifyAuditSeverityWithReason(parentAudit)
+		assert.Equal(t, "supplier_sub_account_channel_models_change", reason)
+		params, err := common.Marshal(parentAudit.Other.Op.Params)
+		require.NoError(t, err)
+		assert.JSONEq(t, fmt.Sprintf(`{"id":%d,"name":"sub-owned-ch","changed_fields":["models"],`+
+			`"changes":{"models":{"from":"gpt-4o","to":"gpt-4o,gpt-4.1"}},"sub_account_id":4,"sub_account_username":"sub-sup"}`, subChannel.Id), string(params))
+
+		// The sub-account editing its own channel stays a routine update.
+		ownResp := putUpdateChannel(t, 4, common.RoleAdminUser, fmt.Sprintf(`{"id":%d,"models":"gpt-4o"}`, subChannel.Id))
+		require.Contains(t, ownResp.Body.String(), `"success":true`, ownResp.Body.String())
+		ownAudit := latestChannelUpdate()
+		assert.Equal(t, 4, ownAudit.UserId)
+		assert.Equal(t, model.AuditSeverityInfo, ownAudit.Severity)
+		assert.NotContains(t, ownAudit.Other.Op.Params, "sub_account_id")
 	})
 
 	t.Run("parent cannot change other fields or clear models on sub-account channel", func(t *testing.T) {

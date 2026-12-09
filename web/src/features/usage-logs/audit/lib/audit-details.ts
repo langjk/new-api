@@ -242,6 +242,10 @@ export function auditFieldLabel(key: string, t: TFunction): string {
       return t('Re-enabled auto-disabled channels')
     case 'reenabled_auto_disabled_ids':
       return t('Re-enabled auto-disabled channel IDs')
+    case 'sub_account_id':
+      return t('Sub-account ID')
+    case 'sub_account_username':
+      return t('Sub-account username')
     default:
       return key
   }

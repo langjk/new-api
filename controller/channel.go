@@ -1575,7 +1575,8 @@ func UpdateChannel(c *gin.Context) {
 	}
 	// A top-level supplier may edit only the model list of a live sub-account's
 	// channel; all other fields stay owned by the sub-account.
-	if c.GetInt("role") < common.RoleRootUser && originChannel.CreatorId != c.GetInt("id") {
+	editsSubAccountChannel := c.GetInt("role") < common.RoleRootUser && originChannel.CreatorId != c.GetInt("id")
+	if editsSubAccountChannel {
 		modelsProvided := false
 		for field := range requestData {
 			if strings.EqualFold(field, "id") {
@@ -1904,6 +1905,14 @@ func UpdateChannel(c *gin.Context) {
 	}
 	if len(changes) > 0 {
 		updateAudit["changes"] = changes
+	}
+	// Name the sub-account whose channel its top-level supplier edited, so the
+	// audit classifies it apart from the sub-account's own edits.
+	if editsSubAccountChannel {
+		updateAudit["sub_account_id"] = originChannel.CreatorId
+		if owners, err := model.ResolveUserParents([]int{originChannel.CreatorId}); err == nil {
+			updateAudit["sub_account_username"] = owners[originChannel.CreatorId].Username
+		}
 	}
 	recordManageAudit(c, "channel.update", updateAudit)
 	if err := model.AnnotateChannelCreators([]*model.Channel{&channel.Channel}); err != nil {

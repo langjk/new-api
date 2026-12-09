@@ -1097,6 +1097,7 @@ export const STATIC_I18N_KEYS = [
   'Failed to save sub-account',
   'Failed to update sub-account',
   'Supplier changed a sub-account',
+  'Supplier changed sub-account channel models',
   'Only top-level supplier administrators can manage sub-accounts',
   'Sub-account limit reached',
   'Sub-account does not exist',
