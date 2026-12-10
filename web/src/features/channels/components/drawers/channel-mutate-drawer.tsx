@@ -104,6 +104,7 @@ import {
 import { Skeleton } from '@/components/ui/skeleton'
 import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
+import { SecureVerificationDialog } from '@/features/auth/secure-verification'
 import { PluginIcon } from '@/features/task-plugins/components/plugin-icon'
 import type { PluginIconInput } from '@/features/task-plugins/lib/plugin-icon'
 import { fromRequestPluginConfigDraft } from '@/features/task-plugins/lib/request-plugins'
@@ -646,7 +647,7 @@ export function ChannelMutateDrawer({
 
   const { copyToClipboard } = useCopyToClipboard()
 
-  const { channelKey, isChannelKeyLoading, handleRevealKey } =
+  const { channelKey, isChannelKeyLoading, handleRevealKey, verification } =
     useChannelKeyDisclosure(open, channelId)
 
   // Check if this is a multi-key channel
@@ -4977,7 +4978,9 @@ export function ChannelMutateDrawer({
                                   {t('Current key')}
                                 </p>
                                 <p className='text-muted-foreground text-xs'>
-                                  {t('Only root can reveal the saved key.')}
+                                  {t(
+                                    'Verification required to reveal the saved key.'
+                                  )}
                                 </p>
                               </div>
                               <div className='flex items-center gap-2'>
@@ -4986,9 +4989,12 @@ export function ChannelMutateDrawer({
                                   variant='outline'
                                   size='sm'
                                   onClick={handleRevealKey}
-                                  disabled={isChannelKeyLoading}
+                                  disabled={
+                                    isChannelKeyLoading || verification.isActive
+                                  }
                                 >
-                                  {isChannelKeyLoading ? (
+                                  {isChannelKeyLoading ||
+                                  verification.isActive ? (
                                     <Loader2 className='mr-2 h-4 w-4 animate-spin' />
                                   ) : (
                                     <Eye className='mr-2 h-4 w-4' />
@@ -5709,6 +5715,8 @@ export function ChannelMutateDrawer({
           }}
         />
       )}
+
+      <SecureVerificationDialog {...verification.dialogProps} />
 
       {/* Missing Models Confirmation Dialog */}
       <MissingModelsConfirmationDialog

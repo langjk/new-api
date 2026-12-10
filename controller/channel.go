@@ -748,7 +748,7 @@ func GetChannel(c *gin.Context) {
 	return
 }
 
-// GetChannelKey reveals credentials to root only; the route also enforces rate limits and no-store.
+// GetChannelKey reveals credentials to root only after step-up verification; the route also enforces rate limits and no-store.
 func GetChannelKey(c *gin.Context) {
 	if c.GetInt("role") != common.RoleRootUser {
 		common.ApiErrorT(c, "Unauthorized, insufficient privileges")

@@ -399,16 +399,65 @@ test.each([ROLE.USER, ROLE.ADMIN])(
   }
 )
 
-test('root reveals a saved key directly after the provider login UI merge', async () => {
-  const post = vi.spyOn(api, 'post').mockResolvedValue({
-    data: { success: true, data: { key: 'test-root-only-key' } },
+test('root reveals a saved key only after step-up verification', async () => {
+  const originalGet = vi.mocked(api.get).getMockImplementation()
+  vi.mocked(api.get).mockImplementation(async (url, config) => {
+    if (url === '/api/verify/methods') {
+      return {
+        data: {
+          success: true,
+          data: {
+            scope: 'channel.key.read',
+            methods: [{ method: '2fa', available: true }],
+            oauth_providers: [],
+          },
+        },
+      }
+    }
+    return originalGet?.(url, config)
+  })
+  const post = vi.spyOn(api, 'post').mockImplementation(async (url) => {
+    if (url === '/api/verify') {
+      return {
+        data: {
+          success: true,
+          data: {
+            proof_token: 'proof-for-42',
+            scope: 'channel.key.read',
+            method: '2fa',
+            expires_at: Math.floor(Date.now() / 1000) + 60,
+          },
+        },
+      }
+    }
+    if (url === '/api/channel/42/key') {
+      return {
+        data: { success: true, data: { key: 'test-root-only-key' } },
+      }
+    }
+    throw new Error(`Unexpected POST ${url}`)
   })
   const user = userEvent.setup()
   render(<ConfigurationHarness currentRow={editingChannel} />)
   await screen.findByDisplayValue('Existing channel')
   await user.click(screen.getByRole('button', { name: 'Reveal key' }))
+  await user.type(
+    await screen.findByLabelText('Authenticator code or backup code'),
+    '123456'
+  )
+  await user.click(screen.getByRole('button', { name: 'Verify' }))
   expect(await screen.findByDisplayValue('test-root-only-key')).toBeVisible()
-  expect(post.mock.calls.map(([url]) => url)).toEqual(['/api/channel/42/key'])
+  expect(post.mock.calls.map(([url]) => url)).toEqual([
+    '/api/verify',
+    '/api/channel/42/key',
+  ])
+  expect(post).toHaveBeenCalledWith(
+    '/api/channel/42/key',
+    undefined,
+    expect.objectContaining({
+      headers: { 'X-Security-Proof': 'proof-for-42' },
+    })
+  )
 })
 
 test('an unavailable default URL endpoint leaves the saved address locked and allows other edits', async () => {

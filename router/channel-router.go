@@ -49,6 +49,7 @@ func registerChannelRoutes(apiRouter *gin.RouterGroup) {
 	rootChannelRoute.POST("/:id/key",
 		middleware.CriticalRateLimit(),
 		middleware.DisableCache(),
+		middleware.SecureVerificationRequired(),
 		controller.GetChannelKey,
 	)
 
