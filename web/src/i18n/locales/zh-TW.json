@@ -7563,6 +7563,7 @@
     "This channel is not in multi-key mode": "該渠道不是多金鑰模式",
     "This channel serves the models of every selected plugin. The upstream New API gateway must have the same plugins installed.": "此渠道將提供所選每個插件的模型。上游 New API 閘道必須安裝相同的插件。",
     "This channel shares a key with another channel in the database.": "此渠道的金鑰與資料庫中其他渠道的金鑰重複。",
+    "This channel shares a key with another channel of the same type in the database.": "此渠道的金鑰與資料庫中其他同類型渠道的金鑰重複。",
     "This channel signs in with a provider account. Save the channel, then log in.": "此渠道使用供應商帳號登入。儲存渠道後即可登入。",
     "This channel type does not support fetching models": "此渠道類型不支援獲取模型",
     "This channel type requires additional configuration": "此渠道類型需要填寫額外設定",

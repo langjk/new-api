@@ -202,7 +202,7 @@ test('a duplicate key shows a warning next to the channel and explains the match
   await user.tab()
   expect(
     await screen.findByText(
-      'This channel shares a key with another channel in the database.'
+      'This channel shares a key with another channel of the same type in the database.'
     )
   ).toBeVisible()
 })

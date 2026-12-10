@@ -874,7 +874,7 @@ export function useChannelsColumns(
                         />
                         <TooltipContent side='top'>
                           {t(
-                            'This channel shares a key with another channel in the database.'
+                            'This channel shares a key with another channel of the same type in the database.'
                           )}
                         </TooltipContent>
                       </Tooltip>

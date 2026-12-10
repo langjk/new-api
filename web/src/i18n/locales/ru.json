@@ -7563,6 +7563,7 @@
     "This channel is not in multi-key mode": "Этот канал не в режиме нескольких ключей",
     "This channel serves the models of every selected plugin. The upstream New API gateway must have the same plugins installed.": "Этот канал обслуживает модели каждого выбранного плагина. На вышестоящем шлюзе New API должны быть установлены те же плагины.",
     "This channel shares a key with another channel in the database.": "Ключ этого канала совпадает с ключом другого канала в базе данных.",
+    "This channel shares a key with another channel of the same type in the database.": "Ключ этого канала совпадает с ключом другого канала того же типа в базе данных.",
     "This channel signs in with a provider account. Save the channel, then log in.": "Этот канал входит через аккаунт провайдера. Сохраните канал, затем войдите.",
     "This channel type does not support fetching models": "Этот тип канала не поддерживает получение моделей",
     "This channel type requires additional configuration": "Для этого типа канала требуется дополнительная конфигурация",

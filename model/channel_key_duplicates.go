@@ -10,8 +10,9 @@ import (
 )
 
 // AnnotateChannelKeyDuplicates marks channels that share any key with another
-// saved channel (including other owners and disabled channels) and lists the
-// matching channel IDs together with each matching channel's creator username.
+// saved channel of the same type (including other owners and disabled channels)
+// and lists the matching channel IDs together with each matching channel's
+// creator username.
 // Duplicate annotations are restricted to root callers; non-root callers always
 // receive cleared values without scanning the table.
 // Key fingerprints never leave this function.
@@ -28,17 +29,21 @@ func AnnotateChannelKeyDuplicates(channels []*Channel, isRoot bool) error {
 	if !isRoot || len(channels) == 0 {
 		return nil
 	}
-	rows, err := DB.Model(&Channel{}).Select([]string{"id", "key", "channel_info", "creator_id"}).Rows()
+	rows, err := DB.Model(&Channel{}).Select([]string{"id", "type", "key", "channel_info", "creator_id"}).Rows()
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
+	type keyFingerprint struct {
+		channelType int
+		sum         [sha256.Size]byte
+	}
 	type match struct {
 		id, owner int
 	}
-	matches := make(map[[sha256.Size]byte][]match)
+	matches := make(map[keyFingerprint][]match)
 	wanted := make(map[int]bool, len(channels))
-	fingerprints := make(map[int][][sha256.Size]byte, len(channels))
+	fingerprints := make(map[int][]keyFingerprint, len(channels))
 	for _, channel := range channels {
 		if channel != nil {
 			wanted[channel.Id] = true
@@ -46,10 +51,11 @@ func AnnotateChannelKeyDuplicates(channels []*Channel, isRoot bool) error {
 	}
 	for rows.Next() {
 		var id int
+		var channelType sql.NullInt64
 		var key string
 		var info sql.NullString
 		var owner sql.NullInt64
-		if err := rows.Scan(&id, &key, &info, &owner); err != nil {
+		if err := rows.Scan(&id, &channelType, &key, &info, &owner); err != nil {
 			return err
 		}
 		var keyInfo struct {
@@ -65,13 +71,16 @@ func AnnotateChannelKeyDuplicates(channels []*Channel, isRoot bool) error {
 			channel := Channel{Key: key}
 			keys = channel.GetKeys()
 		}
-		seen := make(map[[sha256.Size]byte]bool, len(keys))
+		seen := make(map[keyFingerprint]bool, len(keys))
 		for _, candidate := range keys {
 			candidate = strings.TrimSpace(candidate)
 			if candidate == "" {
 				continue
 			}
-			fingerprint := sha256.Sum256([]byte(candidate))
+			fingerprint := keyFingerprint{
+				channelType: int(channelType.Int64),
+				sum:         sha256.Sum256([]byte(candidate)),
+			}
 			if seen[fingerprint] {
 				continue
 			}

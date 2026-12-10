@@ -7563,6 +7563,7 @@
     "This channel is not in multi-key mode": "このチャネルはマルチキーモードではありません",
     "This channel serves the models of every selected plugin. The upstream New API gateway must have the same plugins installed.": "このチャネルは選択した各プラグインのモデルを提供します。上流の New API ゲートウェイに同じプラグインがインストールされている必要があります。",
     "This channel shares a key with another channel in the database.": "このチャネルのキーは、データベース内の別のチャネルのキーと重複しています。",
+    "This channel shares a key with another channel of the same type in the database.": "このチャネルのキーは、データベース内の同じタイプの別のチャネルのキーと重複しています。",
     "This channel signs in with a provider account. Save the channel, then log in.": "このチャネルはプロバイダーのアカウントでログインします。チャネルを保存してからログインしてください。",
     "This channel type does not support fetching models": "このチャネルタイプはモデルの取得をサポートしていません",
     "This channel type requires additional configuration": "このチャネルタイプには追加設定が必要です",

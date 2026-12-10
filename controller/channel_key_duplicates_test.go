@@ -51,8 +51,8 @@ func TestChannelKeyDuplicatesDatabase(t *testing.T) {
 	tag, otherURL := "duplicate-test", "https://different.example"
 	channels := []model.Channel{
 		{Name: "own-shared", Key: "duplicate-secret", CreatorId: 2, Type: 1, Tag: &tag},
-		{Name: "foreign-private-name", Key: "duplicate-secret", CreatorId: 3, Type: 14, BaseURL: &otherURL, Status: 2},
-		{Name: "own-case-sensitive", Key: "Duplicate-secret", CreatorId: 2, Tag: &tag},
+		{Name: "foreign-private-name", Key: "duplicate-secret", CreatorId: 3, Type: 1, BaseURL: &otherURL, Status: 2},
+		{Name: "own-case-sensitive", Key: "Duplicate-secret", CreatorId: 2, Type: 1, Tag: &tag},
 		{Name: "empty-one", Key: "", CreatorId: 2},
 		{Name: "empty-two", Key: " \r\n ", CreatorId: 2},
 		{Name: "own-multi", Key: "legacy-key\nlegacy-key\nlegacy-shared", CreatorId: 2, ChannelInfo: model.ChannelInfo{IsMultiKey: true}},
@@ -60,6 +60,7 @@ func TestChannelKeyDuplicatesDatabase(t *testing.T) {
 		{Name: "self-repeat-only", Key: "only-here\nonly-here", CreatorId: 2, ChannelInfo: model.ChannelInfo{IsMultiKey: true}},
 		{Name: "json-single", Key: "{\n  \"private_key\": \"json-secret\"\n}", CreatorId: 2},
 		{Name: "json-line-not-key", Key: `"private_key": "json-secret"`, CreatorId: 3},
+		{Name: "different-type-same-key", Key: "duplicate-secret", CreatorId: 3, Type: 14},
 	}
 	require.NoError(t, db.Create(&channels).Error)
 	t.Cleanup(func() { require.NoError(t, db.Delete(&channels).Error) })
@@ -72,7 +73,7 @@ func TestChannelKeyDuplicatesDatabase(t *testing.T) {
 	}{
 		{"common user receives no duplicate markers", "?page_size=100", GetAllChannels, common.RoleCommonUser, 7},
 		{"admin receives no duplicate markers", "?page_size=100", GetAllChannels, common.RoleAdminUser, 7},
-		{"root sees all matching channels", "?page_size=100", GetAllChannels, common.RoleRootUser, 10},
+		{"root sees all matching channels", "?page_size=100", GetAllChannels, common.RoleRootUser, 11},
 		{"root search checks beyond filtered results", "?keyword=own-shared", SearchChannels, common.RoleRootUser, 1},
 		{"admin search receives no duplicate markers", "?keyword=own-shared", SearchChannels, common.RoleAdminUser, 1},
 		{"root tag list checks untagged foreign channel", "?tag_mode=true", GetAllChannels, common.RoleRootUser, 2},
@@ -104,7 +105,7 @@ func TestChannelKeyDuplicatesDatabase(t *testing.T) {
 			require.Len(t, response.Data.Items, tc.count)
 			for _, item := range response.Data.Items {
 				wantUsername := "uploader-alice"
-				if item.ID == channels[1].Id || item.ID == channels[6].Id || item.ID == channels[9].Id {
+				if item.ID == channels[1].Id || item.ID == channels[6].Id || item.ID == channels[9].Id || item.ID == channels[10].Id {
 					wantUsername = "uploader-bob"
 				}
 				require.Equal(t, wantUsername, item.CreatorUsername)
@@ -121,6 +122,9 @@ func TestChannelKeyDuplicatesDatabase(t *testing.T) {
 				} else if item.ID == channels[1].Id {
 					require.Equal(t, []int{channels[0].Id}, item.DuplicateIDs)
 					require.Equal(t, []model.ChannelKeyDuplicateRef{{Id: channels[0].Id, CreatorUsername: "uploader-alice"}}, item.Duplicates)
+				} else if item.ID == channels[10].Id {
+					require.Empty(t, item.DuplicateIDs, "different channel type with same key must not be marked duplicate")
+					require.Empty(t, item.Duplicates)
 				}
 			}
 			require.NotContains(t, recorder.Body.String(), "private-alice@example.test")
@@ -328,7 +332,7 @@ func TestChannelKeyDuplicatesDatabase(t *testing.T) {
 				query:        "?p=1&page_size=1",
 				handler:      GetAllChannels,
 				role:         common.RoleRootUser,
-				wantTotal:    10,
+				wantTotal:    11,
 				wantItems:    1,
 				wantCreators: []string{"uploader-alice", "uploader-bob"},
 			},
@@ -346,18 +350,18 @@ func TestChannelKeyDuplicatesDatabase(t *testing.T) {
 				query:        "?creator_username=uploader-bob&page_size=2&p=1",
 				handler:      GetAllChannels,
 				role:         common.RoleRootUser,
-				wantTotal:    3,
+				wantTotal:    4,
 				wantItems:    2,
 				wantCreators: []string{"uploader-alice", "uploader-bob"},
-				wantTypes:    map[int]int{0: 2, 14: 1},
+				wantTypes:    map[int]int{0: 2, 1: 1, 14: 1},
 			},
 			{
 				name:         "search supports comma separated and repeated creator filters",
 				query:        "?creator_username=%20uploader-bob%20,uploader-alice&creator_username=uploader-bob&page_size=100",
 				handler:      SearchChannels,
 				role:         common.RoleRootUser,
-				wantTotal:    10,
-				wantItems:    10,
+				wantTotal:    11,
+				wantItems:    11,
 				wantCreators: []string{"uploader-alice", "uploader-bob"},
 			},
 			{
@@ -365,8 +369,8 @@ func TestChannelKeyDuplicatesDatabase(t *testing.T) {
 				query:        "?creator_username=,,&page_size=100",
 				handler:      SearchChannels,
 				role:         common.RoleRootUser,
-				wantTotal:    10,
-				wantItems:    10,
+				wantTotal:    11,
+				wantItems:    11,
 				wantCreators: []string{"uploader-alice", "uploader-bob"},
 			},
 			{
@@ -434,8 +438,9 @@ func TestChannelKeyDuplicatesDatabase(t *testing.T) {
 
 	t.Run("duplicate annotations are root only unique ordered and cannot be forged", func(t *testing.T) {
 		own := []model.Channel{
-			{Name: "own-match-one", Key: "duplicate-secret", CreatorId: 2},
-			{Name: "own-match-two", Key: "duplicate-secret\nduplicate-secret", CreatorId: 2, ChannelInfo: model.ChannelInfo{IsMultiKey: true}},
+			{Name: "own-match-one", Key: "duplicate-secret", CreatorId: 2, Type: 1},
+			{Name: "own-match-two", Key: "duplicate-secret\nduplicate-secret", CreatorId: 2, Type: 1, ChannelInfo: model.ChannelInfo{IsMultiKey: true}},
+			{Name: "own-diff-type", Key: "duplicate-secret", CreatorId: 2, Type: 24},
 		}
 		require.NoError(t, db.Create(&own).Error)
 		defer func() { require.NoError(t, db.Delete(&own).Error) }()
@@ -501,15 +506,18 @@ func TestChannelKeyDuplicatesDatabase(t *testing.T) {
 			{Id: channels[1].Id, CreatorUsername: "uploader-bob"},
 			{Id: own[1].Id, CreatorUsername: "uploader-alice"},
 		}, channels[0].KeyDuplicates)
-		orphan := model.Channel{Name: "orphan-match", Key: "duplicate-secret", CreatorId: 0}
+		orphan := model.Channel{Name: "orphan-match", Key: "duplicate-secret", CreatorId: 0, Type: 1}
 		require.NoError(t, db.Create(&orphan).Error)
 		defer func() { require.NoError(t, db.Delete(&orphan).Error) }()
-		require.NoError(t, model.AnnotateChannelKeyDuplicates([]*model.Channel{&channels[0]}, true))
+		require.NoError(t, model.AnnotateChannelKeyDuplicates([]*model.Channel{&channels[0], &own[2]}, true))
 		require.Equal(t, []model.ChannelKeyDuplicateRef{
 			{Id: channels[1].Id, CreatorUsername: "uploader-bob"},
 			{Id: own[1].Id, CreatorUsername: "uploader-alice"},
 			{Id: orphan.Id, CreatorUsername: ""},
 		}, channels[0].KeyDuplicates)
+		require.False(t, own[2].KeyDuplicate)
+		require.Empty(t, own[2].KeyDuplicateIDs)
+		require.Empty(t, own[2].KeyDuplicates)
 		require.NoError(t, model.AnnotateChannelKeyDuplicates([]*model.Channel{&channels[0]}, false))
 		require.False(t, channels[0].KeyDuplicate)
 		require.Empty(t, channels[0].KeyDuplicateIDs)
@@ -546,12 +554,34 @@ func TestChannelKeyDuplicatesDatabase(t *testing.T) {
 	})
 	t.Run("edits and deletes remove obsolete duplicate markers", func(t *testing.T) {
 		require.True(t, readDuplicate(t, channels[0].Id))
+		require.False(t, readDuplicate(t, channels[10].Id))
+		require.NoError(t, db.Model(&channels[1]).Update("type", 14).Error)
+		require.False(t, readDuplicate(t, channels[0].Id))
+		require.True(t, readDuplicate(t, channels[1].Id))
+		require.True(t, readDuplicate(t, channels[10].Id))
+		require.NoError(t, db.Model(&channels[1]).Update("type", 1).Error)
+		require.True(t, readDuplicate(t, channels[0].Id))
+		require.False(t, readDuplicate(t, channels[10].Id))
 		require.NoError(t, db.Model(&channels[1]).Update("key", "different-key").Error)
 		require.False(t, readDuplicate(t, channels[0].Id))
 		require.NoError(t, db.Model(&channels[1]).Update("key", "duplicate-secret").Error)
 		require.True(t, readDuplicate(t, channels[0].Id))
 		require.NoError(t, db.Delete(&channels[1]).Error)
 		require.False(t, readDuplicate(t, channels[0].Id))
+	})
+	t.Run("multi-key channels ignore matching keys on different channel types", func(t *testing.T) {
+		diffTypeMulti := model.Channel{
+			Name:        "diff-type-multi",
+			Key:         "legacy-shared\nother-key",
+			CreatorId:   2,
+			Type:        14,
+			ChannelInfo: model.ChannelInfo{IsMultiKey: true},
+		}
+		require.NoError(t, db.Create(&diffTypeMulti).Error)
+		t.Cleanup(func() { require.NoError(t, db.Delete(&diffTypeMulti).Error) })
+		require.False(t, readDuplicate(t, diffTypeMulti.Id))
+		require.NoError(t, model.AnnotateChannelKeyDuplicates([]*model.Channel{&channels[5]}, true))
+		require.Equal(t, []int{channels[6].Id}, channels[5].KeyDuplicateIDs)
 	})
 	t.Run("batch inserts mark both newly saved duplicates", func(t *testing.T) {
 		batch := []model.Channel{

@@ -7563,6 +7563,7 @@
     "This channel is not in multi-key mode": "Kênh này không ở chế độ đa khóa",
     "This channel serves the models of every selected plugin. The upstream New API gateway must have the same plugins installed.": "Kênh này phục vụ các mô hình của mọi plugin đã chọn. Gateway New API thượng nguồn phải cài đặt cùng các plugin đó.",
     "This channel shares a key with another channel in the database.": "Kênh này dùng chung khóa với một kênh khác trong cơ sở dữ liệu.",
+    "This channel shares a key with another channel of the same type in the database.": "Kênh này dùng chung khóa với một kênh khác cùng loại trong cơ sở dữ liệu.",
     "This channel signs in with a provider account. Save the channel, then log in.": "Kênh này đăng nhập bằng tài khoản nhà cung cấp. Hãy lưu kênh rồi đăng nhập.",
     "This channel type does not support fetching models": "Loại kênh này không hỗ trợ lấy mô hình",
     "This channel type requires additional configuration": "Loại kênh này yêu cầu cấu hình bổ sung",

@@ -7563,6 +7563,7 @@
     "This channel is not in multi-key mode": "Ce canal n'est pas en mode multi-clés",
     "This channel serves the models of every selected plugin. The upstream New API gateway must have the same plugins installed.": "Ce canal sert les modèles de chaque plugin sélectionné. La passerelle New API en amont doit avoir les mêmes plugins installés.",
     "This channel shares a key with another channel in the database.": "Ce canal partage une clé avec un autre canal de la base de données.",
+    "This channel shares a key with another channel of the same type in the database.": "Ce canal partage une clé avec un autre canal du même type dans la base de données.",
     "This channel signs in with a provider account. Save the channel, then log in.": "Ce canal se connecte avec un compte du fournisseur. Enregistrez le canal, puis connectez-vous.",
     "This channel type does not support fetching models": "Ce type de canal ne prend pas en charge la récupération de modèles",
     "This channel type requires additional configuration": "Ce type de canal nécessite une configuration supplémentaire",
