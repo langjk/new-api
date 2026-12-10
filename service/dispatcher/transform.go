@@ -41,6 +41,7 @@ type BuildPayloadOptions struct {
 	OverrideName            string
 	SecurityGatewayProxy    bool
 	ManagedSocks5Proxy      bool
+	ClearProxy              bool
 	SupplierSecurityGateway bool
 }
 
@@ -218,6 +219,23 @@ func BuildPayload(row *model.Channel, downstreamGroup string, opts BuildPayloadO
 			return nil, newDispatchError("无法序列化 Noah 代理设置")
 		}
 		channelMap["setting"] = string(encoded)
+	} else if opts.ClearProxy {
+		var setting map[string]any
+		if err := common.UnmarshalJsonStr(mergedSetting, &setting); err == nil && setting != nil {
+			cleaned := make(map[string]any, len(setting))
+			for k, v := range setting {
+				if strings.HasPrefix(k, "security_gateway_") || strings.HasPrefix(k, "socks5_") ||
+					k == "mode" || k == "proxy" || k == "proxy_configured" {
+					continue
+				}
+				cleaned[k] = v
+			}
+			encoded, err := common.Marshal(cleaned)
+			if err != nil {
+				return nil, newDispatchError("无法序列化渠道 setting")
+			}
+			channelMap["setting"] = string(encoded)
+		}
 	} else if opts.SecurityGatewayProxy {
 		var setting map[string]any
 		if err := common.UnmarshalJsonStr(mergedSetting, &setting); err == nil && setting != nil {

@@ -80,7 +80,7 @@ type proxyPoolCache struct {
 	errMsg  string
 }
 
-func (p *proxyPoolCache) selectProxy(previous *model.DispatchIdentity) (model.DispatchProxy, error) {
+func (p *proxyPoolCache) selectProxy(previous *model.DispatchIdentity) (model.DispatchProxy, bool, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
@@ -118,23 +118,23 @@ func (p *proxyPoolCache) selectProxy(previous *model.DispatchIdentity) (model.Di
 		p.expires = time.Now().Add(30 * time.Second)
 	}
 	if p.errMsg != "" {
-		return model.DispatchProxy{}, newDispatchError(p.errMsg)
+		return model.DispatchProxy{}, false, newDispatchError(p.errMsg)
 	}
 	if len(p.enabled) == 0 {
-		return model.DispatchProxy{}, newDispatchError("Noahgrape 代理池为空或没有启用代理，暂停新建；请在系统设置的渠道代理池中添加并启用代理")
+		return model.DispatchProxy{}, false, nil
 	}
 	if previous != nil && previous.ProxyPoolId != "" && previous.ProxyURL != "" {
 		for _, entry := range p.enabled {
 			if entry.ID == previous.ProxyPoolId && entry.Proxy == previous.ProxyURL {
-				return entry, nil
+				return entry, true, nil
 			}
 		}
 	}
 	idxBig, err := rand.Int(rand.Reader, big.NewInt(int64(len(p.enabled))))
 	if err != nil {
-		return p.enabled[0], nil
+		return p.enabled[0], true, nil
 	}
-	return p.enabled[idxBig.Int64()], nil
+	return p.enabled[idxBig.Int64()], true, nil
 }
 
 type Runner struct {
@@ -1132,10 +1132,12 @@ func (r *Runner) deliverCreate(ctx context.Context, cfg model.DispatchConfig, ds
 			}
 		}
 		useNoahProxyPool := item.Downstream == "noahgrape" && row.Type != constant.ChannelTypeOpenAI
+		managedSocks5Proxy := false
+		clearProxy := false
 		var expectedProxy *string
 		if useNoahProxyPool {
 			stage = "选择派发代理"
-			selected, pErr := r.proxyPool.selectProxy(identity)
+			selected, hasProxy, pErr := r.proxyPool.selectProxy(identity)
 			if pErr != nil {
 				errMsg := SafeFailure(pErr)
 				nextAt := time.Now().Unix() + 30
@@ -1143,20 +1145,41 @@ func (r *Runner) deliverCreate(ctx context.Context, cfg model.DispatchConfig, ds
 				recordOutcome(model.DispatchPushEventRetry, model.DispatchPushStatusRetry, errMsg, nextAt)
 				return
 			}
-			assigned, aErr := model.AssignDispatchIdentityProxy(identity.Id, selected.ID, selected.Proxy)
-			if aErr != nil {
-				failRetry(aErr)
-				return
+			if hasProxy {
+				assigned, aErr := model.AssignDispatchIdentityProxy(identity.Id, selected.ID, selected.Proxy)
+				if aErr != nil {
+					failRetry(aErr)
+					return
+				}
+				if !assigned {
+					failRetry(newDispatchError("创建结果待核对，未更换代理"))
+					return
+				}
+				identity.ProxyPoolId = selected.ID
+				identity.ProxyURL = selected.Proxy
+				settingOverrides["proxy"] = selected.Proxy
+				pCopy := selected.Proxy
+				expectedProxy = &pCopy
+				managedSocks5Proxy = true
+			} else {
+				if identity.ProxyPoolId != "" || identity.ProxyURL != "" {
+					assigned, aErr := model.AssignDispatchIdentityProxy(identity.Id, "", "")
+					if aErr != nil {
+						failRetry(aErr)
+						return
+					}
+					if !assigned {
+						failRetry(newDispatchError("创建结果待核对，未更换代理"))
+						return
+					}
+					identity.ProxyPoolId = ""
+					identity.ProxyURL = ""
+				}
+				delete(settingOverrides, "proxy")
+				emptyProxy := ""
+				expectedProxy = &emptyProxy
+				clearProxy = true
 			}
-			if !assigned {
-				failRetry(newDispatchError("创建结果待核对，未更换代理"))
-				return
-			}
-			identity.ProxyPoolId = selected.ID
-			identity.ProxyURL = selected.Proxy
-			settingOverrides["proxy"] = selected.Proxy
-			pCopy := selected.Proxy
-			expectedProxy = &pCopy
 		} else {
 			delete(settingOverrides, "proxy")
 		}
@@ -1164,7 +1187,8 @@ func (r *Runner) deliverCreate(ctx context.Context, cfg model.DispatchConfig, ds
 		payload, pErr := BuildPayload(row, item.DownstreamGroup, BuildPayloadOptions{
 			SettingOverrides:        settingOverrides,
 			OverrideName:            identity.Name,
-			ManagedSocks5Proxy:      useNoahProxyPool,
+			ManagedSocks5Proxy:      managedSocks5Proxy,
+			ClearProxy:              clearProxy,
 			SupplierSecurityGateway: item.Downstream == "man",
 		})
 		if pErr != nil {

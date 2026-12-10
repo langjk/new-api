@@ -138,7 +138,7 @@ function ProxyPoolForm(props: { pool: ProxyPoolValues }) {
       </p>
       <p className='text-muted-foreground text-sm'>
         {t(
-          'An empty or unavailable pool pauses new Noahgrape deliveries. Retries reuse the selected proxy while it remains enabled. Pool changes take effect within 30 seconds.'
+          'When the pool is empty or has no enabled proxies, Noahgrape deliveries proceed without a proxy. Retries reuse the selected proxy while it remains enabled. Pool changes take effect within 30 seconds.'
         )}
       </p>
       <Form {...form}>
@@ -181,9 +181,7 @@ function ProxyPoolForm(props: { pool: ProxyPoolValues }) {
           </p>
           {rows.fields.length === 0 && (
             <p className='text-muted-foreground py-6 text-sm'>
-              {t(
-                'No proxies. Add and enable a proxy to resume Noahgrape deliveries.'
-              )}
+              {t('No proxies configured. Deliveries will proceed without a proxy.')}
             </p>
           )}
           {rows.fields.map((row, index) => (

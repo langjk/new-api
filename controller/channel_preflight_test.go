@@ -407,13 +407,68 @@ func TestPreflightSelectsTextModel(t *testing.T) {
 	}
 }
 
+func TestPreflightDirectWhenProxyPoolEmptyOrDisabled(t *testing.T) {
+	require.NoError(t, i18n.Init())
+	service.InitHttpClient()
+	for _, scenario := range []string{"empty", "disabled"} {
+		t.Run(scenario, func(t *testing.T) {
+			db := setupModelListControllerTestDB(t)
+			require.NoError(t, db.AutoMigrate(&model.AuditLog{}, &model.Option{}))
+			user := model.User{Id: 987654, Username: "preflight-direct-test", Status: common.UserStatusEnabled, Group: "default", Setting: `{"accept_unset_model_ratio_model":true}`}
+			require.NoError(t, db.Create(&user).Error)
+			var directRequests atomic.Int32
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				directRequests.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"id":"chatcmpl-1","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}`))
+			}))
+			defer upstream.Close()
+
+			originalSetting := `{"proxy":"http://unreachable.invalid:8080","force_format":true}`
+			channel := model.Channel{
+				Type:    constant.ChannelTypeOpenAI,
+				Key:     "fake-preflight-key",
+				Models:  "gpt-4o-mini",
+				BaseURL: &upstream.URL,
+				Setting: &originalSetting,
+				Status:  common.ChannelStatusEnabled,
+				AutoBan: common.GetPointer(1),
+			}
+			pool := model.DispatchProxyPool{Proxies: []model.DispatchProxy{}}
+			if scenario == "disabled" {
+				pool.Proxies = append(pool.Proxies, model.DispatchProxy{ID: "disabled-proxy", Name: "disabled", Proxy: "http://disabled.invalid:8080", Enabled: false})
+			}
+			encoded, err := common.Marshal(pool)
+			require.NoError(t, err)
+			require.NoError(t, db.Create(&model.Option{Key: model.DispatchProxyPoolOption, Value: string(encoded)}).Error)
+			require.NoError(t, db.Create(&channel).Error)
+
+			rec := httptest.NewRecorder()
+			ctx, _ := gin.CreateTestContext(rec)
+			ctx.Set("id", user.Id)
+			ctx.Set("role", common.RoleRootUser)
+			ctx.Params = gin.Params{{Key: "id", Value: fmt.Sprint(channel.Id)}}
+			ctx.Request = httptest.NewRequest(http.MethodPost, fmt.Sprintf("/api/channel/%d/preflight", channel.Id), nil)
+			PreflightChannel(ctx)
+
+			assert.Equal(t, int32(1), directRequests.Load(), rec.Body.String())
+			assert.Contains(t, rec.Body.String(), `"outcome":"ok"`)
+			current, err := model.GetChannelById(channel.Id, true)
+			require.NoError(t, err)
+			assert.Equal(t, common.ChannelStatusEnabled, current.Status)
+			assert.JSONEq(t, originalSetting, *current.Setting, "direct preflight must not overwrite stored channel settings")
+		})
+	}
+}
+
 func TestPreflightPoolFailureNeverDialsOrDisables(t *testing.T) {
 	require.NoError(t, i18n.Init())
 	service.InitHttpClient()
 	oldKeywords := operation_setting.AutomaticDisableKeywords
 	operation_setting.AutomaticDisableKeywords = []string{"proxy", "connection"}
 	t.Cleanup(func() { operation_setting.AutomaticDisableKeywords = oldKeywords })
-	for _, scenario := range []string{"empty", "disabled", "invalid proxy", "unreachable proxy", "malformed channel settings", "pool read failure", "only image models"} {
+	for _, scenario := range []string{"invalid proxy", "unreachable proxy", "malformed channel settings", "pool read failure", "only image models"} {
 		t.Run(scenario, func(t *testing.T) {
 			db := setupModelListControllerTestDB(t)
 			require.NoError(t, db.AutoMigrate(&model.AuditLog{}, &model.Option{}))
@@ -432,8 +487,6 @@ func TestPreflightPoolFailureNeverDialsOrDisables(t *testing.T) {
 			switch scenario {
 			case "only image models":
 				channel.Models = "gpt-image-2"
-			case "disabled":
-				proxy.Enabled = false
 			case "invalid proxy":
 				proxy.Proxy = "invalid"
 			case "unreachable proxy":
@@ -443,9 +496,7 @@ func TestPreflightPoolFailureNeverDialsOrDisables(t *testing.T) {
 			case "malformed channel settings":
 				setting = `{"http_protocol":123}`
 			}
-			if scenario != "empty" {
-				pool.Proxies = append(pool.Proxies, proxy)
-			}
+			pool.Proxies = append(pool.Proxies, proxy)
 			encoded, err := common.Marshal(pool)
 			require.NoError(t, err)
 			require.NoError(t, db.Create(&model.Option{Key: model.DispatchProxyPoolOption, Value: string(encoded)}).Error)

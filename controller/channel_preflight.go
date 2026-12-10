@@ -137,20 +137,21 @@ func channelForPreflight(channel *model.Channel) (*model.Channel, string, error)
 	if err != nil {
 		return nil, "", errors.New("Preflight proxy pool could not be loaded; waiting without a direct connection")
 	}
+	hasEnabled := false
 	available := make([]model.DispatchProxy, 0, len(pool.Proxies))
 	for _, proxy := range pool.Proxies {
 		if !proxy.Enabled {
 			continue
 		}
+		hasEnabled = true
 		parsed, err := common.ParseProxyURLStrict(proxy.Proxy)
 		if err == nil && parsed != nil {
 			available = append(available, proxy)
 		}
 	}
-	if len(available) == 0 {
+	if hasEnabled && len(available) == 0 {
 		return nil, "", errors.New("Preflight requires an enabled proxy in the proxy pool; waiting without a direct connection")
 	}
-	selected := available[rand.IntN(len(available))]
 	setting := map[string]any{}
 	if channel.Setting != nil && strings.TrimSpace(*channel.Setting) != "" {
 		if err := common.UnmarshalJsonStr(*channel.Setting, &setting); err != nil {
@@ -160,7 +161,14 @@ func channelForPreflight(channel *model.Channel) (*model.Channel, string, error)
 	if setting == nil {
 		setting = map[string]any{}
 	}
-	setting["proxy"] = selected.Proxy
+	proxyID := ""
+	if len(available) > 0 {
+		selected := available[rand.IntN(len(available))]
+		setting["proxy"] = selected.Proxy
+		proxyID = selected.ID
+	} else {
+		delete(setting, "proxy")
+	}
 	encoded, err := common.Marshal(setting)
 	if err != nil {
 		return nil, "", errors.New("Invalid channel settings; preflight was not sent")
@@ -173,7 +181,7 @@ func channelForPreflight(channel *model.Channel) (*model.Channel, string, error)
 	}
 	probe := *channel
 	probe.Setting = common.GetPointer(string(encoded))
-	return &probe, selected.ID, nil
+	return &probe, proxyID, nil
 }
 
 // Select a text probe without changing the channel's advertised models.

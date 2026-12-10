@@ -1905,3 +1905,125 @@ func TestDispatchPushLogPersistenceRedactionAndPruning(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, int64(1), remTotal)
 }
+
+func TestNoahgrapeDeliverySkipsProxyWhenPoolEmptyOrDisabled(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		proxies []model.DispatchProxy
+	}{
+		{name: "empty pool", proxies: []model.DispatchProxy{}},
+		{name: "all disabled", proxies: []model.DispatchProxy{
+			{Name: "disabled", Proxy: "socks5h://u:p@1.2.3.4:1080", Enabled: false},
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			setupDispatcherTestDB(t)
+			ratio_setting.UpdateGroupRatioByJSONString(`{"default":1,"noahgrape-azure_eastus2":1}`)
+
+			_, err := model.SaveDispatchProxyPool(model.DispatchProxyPool{Proxies: tc.proxies})
+			require.NoError(t, err)
+
+			settingJSON := `{"proxy":"socks5h://u1:p1@1.2.3.4:1080","socks5_proxy_level":"high","force_format":true}`
+			ch := &model.Channel{
+				Id:          201,
+				Type:        constant.ChannelTypeAzure,
+				Name:        "azure-src",
+				Key:         "sk-azure-key",
+				Models:      "gpt-4o",
+				Status:      common.ChannelStatusEnabled,
+				Group:       "noahgrape-azure_eastus2",
+				Setting:     &settingJSON,
+				CreatedTime: time.Now().Unix() - 60,
+			}
+			require.NoError(t, model.DB.Create(ch).Error)
+
+			cfg := model.DefaultDispatchConfig()
+			cfg.Enabled = true
+			cfg.AzureGuardEnabled = false
+			cfg.Downstreams = []model.DispatchDownstreamConfig{
+				{
+					Name:           "noahgrape",
+					BaseURL:        "http://mock-noah.local",
+					AuthMode:       "token",
+					Token:          "tok",
+					UserID:         "1",
+					SendUserHeader: true,
+					Enabled:        true,
+					StatisticsMode: "data",
+					Overrides: map[string]any{
+						"setting": map[string]any{
+							"mode":  "managed_socks5",
+							"proxy": "socks5h://override:pass@9.9.9.9:1080",
+						},
+					},
+				},
+			}
+			cfg.RoutePrefixes = map[string]string{"noahgrape": "noahgrape"}
+			savedCfg, err := model.SaveDispatchConfig(cfg, false)
+			require.NoError(t, err)
+
+			var receivedSetting map[string]any
+			postCount := 0
+			handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				switch {
+				case r.Method == http.MethodGet && r.URL.Path == "/api/channel/search":
+					_, _ = w.Write([]byte(`{"success":true,"data":{"items":[],"total":0}}`))
+				case r.Method == http.MethodPost && r.URL.Path == "/api/channel/":
+					postCount++
+					var payload map[string]any
+					require.NoError(t, common.DecodeJson(r.Body, &payload))
+					chObj := payload["channel"].(map[string]any)
+					require.NoError(t, common.UnmarshalJsonStr(chObj["setting"].(string), &receivedSetting))
+					_, _ = w.Write([]byte(`{"success":true,"data":{"id":777}}`))
+				default:
+					w.WriteHeader(http.StatusNotFound)
+				}
+			})
+
+			runner := NewRunner()
+			runner.clients["noahgrape"] = &DownstreamClient{
+				baseURL:        "http://mock-noah.local",
+				authMode:       "token",
+				token:          "tok",
+				userID:         "1",
+				sendUserHeader: true,
+				httpClient: &http.Client{
+					Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+						rec := httptest.NewRecorder()
+						handler.ServeHTTP(rec, req)
+						return rec.Result(), nil
+					}),
+				},
+			}
+
+			// Create the pending mapping via Rescan, then seed a stale proxy assignment on the identity to verify it is cleared.
+			require.NoError(t, runner.Rescan(savedCfg))
+			identity, err := model.ReserveDispatchIdentity(ch.Id, "noahgrape", "azure_eastus2", "mang-")
+			require.NoError(t, err)
+			assigned, err := model.AssignDispatchIdentityProxy(identity.Id, "old-id", "socks5h://old:pass@5.6.7.8:1080")
+			require.NoError(t, err)
+			require.True(t, assigned)
+
+			require.NoError(t, runner.tick(context.Background(), savedCfg, model.DispatchSyncTriggerManual))
+			assert.Equal(t, 1, postCount)
+			assert.Equal(t, true, receivedSetting["force_format"])
+			assert.NotContains(t, receivedSetting, "proxy")
+			assert.NotContains(t, receivedSetting, "mode")
+			assert.NotContains(t, receivedSetting, "socks5_proxy_level")
+
+			mapping, err := model.GetDispatchMapping(ch.Id, "noahgrape", "azure_eastus2")
+			require.NoError(t, err)
+			require.NotNil(t, mapping)
+			assert.Equal(t, "ok", mapping.Status)
+			require.NotNil(t, mapping.RemoteChannelId)
+			assert.Equal(t, 777, *mapping.RemoteChannelId)
+
+			updatedID, err := model.GetDispatchIdentity(identity.Id)
+			require.NoError(t, err)
+			require.NotNil(t, updatedID)
+			assert.Empty(t, updatedID.ProxyPoolId)
+			assert.Empty(t, updatedID.ProxyURL)
+		})
+	}
+}
