@@ -12,11 +12,13 @@ import (
 type channelAzureQuota struct {
 	Regions []string
 	Tier    int
+	Tiers   []int
 	PTU     bool
 }
 
-// Read stored probe results only. A mixed channel uses its lowest non-PTU
-// tier, matching AzureQuotaBadge; PTU remains independently selectable.
+// Read stored probe results only. Tier holds the lowest non-PTU tier (matching
+// AzureQuotaBadge and supply analytics), Tiers holds all distinct valid non-PTU
+// tiers for channel filtering, and PTU remains independently selectable.
 func readChannelAzureQuota(meta *string) channelAzureQuota {
 	var quota channelAzureQuota
 	if meta == nil || strings.TrimSpace(*meta) == "" {
@@ -46,8 +48,14 @@ func readChannelAzureQuota(meta *string) channelAzureQuota {
 			continue
 		}
 		tier, _ := entry["tier"].(float64)
-		if tier >= 1 && tier <= 6 && tier == float64(int(tier)) && (quota.Tier == 0 || int(tier) < quota.Tier) {
-			quota.Tier = int(tier)
+		if tier >= 1 && tier <= 6 && tier == float64(int(tier)) {
+			t := int(tier)
+			if !slices.Contains(quota.Tiers, t) {
+				quota.Tiers = append(quota.Tiers, t)
+			}
+			if quota.Tier == 0 || t < quota.Tier {
+				quota.Tier = t
+			}
 		}
 	}
 	return quota
@@ -86,5 +94,7 @@ func channelMatchesAzureQuota(channel *model.Channel, regions, tiers []string) b
 	}
 	return len(tiers) == 0 ||
 		(quota.PTU && slices.Contains(tiers, "ptu")) ||
-		(quota.Tier > 0 && slices.Contains(tiers, strconv.Itoa(quota.Tier)))
+		slices.ContainsFunc(quota.Tiers, func(tier int) bool {
+			return slices.Contains(tiers, strconv.Itoa(tier))
+		})
 }
