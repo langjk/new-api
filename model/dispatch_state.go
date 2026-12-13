@@ -32,7 +32,6 @@ const (
 	DeadUsageFinalizeSeconds             int64 = 7 * 86400
 	DeadUsageFailBackoffSeconds          int64 = 6 * 3600
 	DeadUsageUnsettledFailBackoffSeconds int64 = 1800
-	DownstreamHealthMaxAgeMs             int64 = (DeadUsageRecheckSeconds + 3600) * 1000
 
 	DispatchSyncTypeUsage     = "usage_sync"
 	DispatchSyncTypeManUsage  = "man_usage_sync"
@@ -161,8 +160,7 @@ type DispatchUsageSettlement struct {
 	LastAttemptAt   *int64 `json:"last_attempt_at" gorm:"type:bigint"`
 }
 
-// DispatchDownstreamHealth persists the latest verified numeric status (1/2/3 or nil on failure)
-// independently of ban_reason text so master auto-disable only triggers when every leg is status=3.
+// DispatchDownstreamHealth persists the latest verified numeric status (1/2/3 or nil on failure).
 type DispatchDownstreamHealth struct {
 	Downstream      string `json:"downstream" gorm:"type:varchar(64);primaryKey"`
 	RemoteChannelId int    `json:"remote_channel_id" gorm:"primaryKey"`
@@ -1683,83 +1681,6 @@ func RecordDispatchDownstreamHealth(observations []DispatchHealthObservation) er
 	})
 }
 
-func DispatchAutoDisableCandidates(observed map[[2]string]bool, enabled map[string]bool, nowMs int64) ([]int, error) {
-	if len(observed) == 0 {
-		return nil, nil
-	}
-	var mappings []DispatchMapping
-	if err := silentDB().Select("channel_id", "downstream", "remote_channel_id").
-		Where("downstream <> ?", "-").Find(&mappings).Error; err != nil {
-		return nil, err
-	}
-	var histories []DispatchHistory
-	if err := silentDB().Select("channel_id", "downstream", "remote_channel_id").
-		Find(&histories).Error; err != nil {
-		return nil, err
-	}
-	var healthRows []DispatchDownstreamHealth
-	if err := silentDB().Find(&healthRows).Error; err != nil {
-		return nil, err
-	}
-	var settlements []DispatchUsageSettlement
-	if err := silentDB().Select("downstream", "remote_channel_id", "finalized_at").
-		Where("finalized_at IS NOT NULL").Find(&settlements).Error; err != nil {
-		return nil, err
-	}
-	type remoteKey struct {
-		ds  string
-		rid int
-	}
-	healthMap := make(map[remoteKey]DispatchDownstreamHealth, len(healthRows))
-	for _, h := range healthRows {
-		healthMap[remoteKey{ds: h.Downstream, rid: h.RemoteChannelId}] = h
-	}
-	finalizedMap := make(map[remoteKey]bool, len(settlements))
-	for _, s := range settlements {
-		if s.FinalizedAt != nil {
-			finalizedMap[remoteKey{ds: s.Downstream, rid: s.RemoteChannelId}] = true
-		}
-	}
-
-	candidates := make(map[int]bool)
-	blocked := make(map[int]bool)
-	checkLeg := func(cid int, ds string, rid *int) {
-		if rid != nil && observed[[2]string{ds, strconv.Itoa(*rid)}] {
-			candidates[cid] = true
-		}
-		if !enabled[ds] || rid == nil {
-			blocked[cid] = true
-			return
-		}
-		rk := remoteKey{ds: ds, rid: *rid}
-		h, ok := healthMap[rk]
-		if !ok || h.Status == nil || *h.Status != 3 {
-			blocked[cid] = true
-			return
-		}
-		// Finalized dead legs are no longer polled; preserve their verified status=3 observation.
-		if !finalizedMap[rk] && (h.CheckedAtMs < nowMs-DownstreamHealthMaxAgeMs || h.CheckedAtMs > nowMs) {
-			blocked[cid] = true
-		}
-	}
-	for _, m := range mappings {
-		checkLeg(m.ChannelId, m.Downstream, m.RemoteChannelId)
-	}
-	for _, h := range histories {
-		rid := h.RemoteChannelId
-		checkLeg(h.ChannelId, h.Downstream, &rid)
-	}
-
-	out := make([]int, 0, len(candidates))
-	for cid := range candidates {
-		if !blocked[cid] {
-			out = append(out, cid)
-		}
-	}
-	slices.Sort(out)
-	return out, nil
-}
-
 func DispatchSettlementDue(downstream string, remoteID int, banTime *int64, now int64) (int64, error) {
 	banned := now
 	if banTime != nil && *banTime > 0 && *banTime <= now {
@@ -2021,11 +1942,29 @@ func UpdateChannelDispatchInfoBatch(updates map[int]string) (int64, error) {
 }
 
 // AutoDisableMasterChannel transitions an enabled channel (status=1) to auto-disabled (status=3).
-func AutoDisableMasterChannel(channelID int) (bool, error) {
-	res := silentDB().Model(&Channel{}).
-		Where("id = ? AND status = ?", channelID, common.ChannelStatusEnabled).
-		Update("status", common.ChannelStatusAutoDisabled)
-	return res.RowsAffected > 0, res.Error
+// When reason is non-empty, it also records status_reason and status_time in other_info.
+func AutoDisableMasterChannel(channelID int, reason string) (bool, error) {
+	reason = strings.TrimSpace(reason)
+	if reason == "" {
+		res := silentDB().Model(&Channel{}).
+			Where("id = ? AND status = ?", channelID, common.ChannelStatusEnabled).
+			Update("status", common.ChannelStatusAutoDisabled)
+		return res.RowsAffected > 0, res.Error
+	}
+	written, err := UpdateChannelOtherInfo(channelID, func(channel *Channel) (map[string]any, error) {
+		if channel.Status != common.ChannelStatusEnabled {
+			return nil, nil
+		}
+		info := channel.GetOtherInfo()
+		info["status_reason"] = reason
+		info["status_time"] = common.GetTimestamp()
+		channel.SetOtherInfo(info)
+		return map[string]any{"status": common.ChannelStatusAutoDisabled}, nil
+	})
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return false, nil
+	}
+	return written, err
 }
 
 // RemoveInvalidChannelGroups updates a channel's group column only if it still equals oldGroup.

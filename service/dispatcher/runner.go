@@ -18,6 +18,8 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 )
 
@@ -2434,6 +2436,37 @@ func (r *Runner) UsageSync(ctx context.Context, cfg model.DispatchConfig, force 
 	}
 
 	recomputeCIDs := make(map[int]bool)
+	type keywordAutoDisableCandidate struct {
+		downstream string
+		remoteID   int
+		reason     string
+	}
+	keywordAutoDisable := make(map[int]keywordAutoDisableCandidate)
+	recordKeywordAutoDisable := func(masterID int, downstream string, remoteID int, stats *ChannelStats) {
+		if !cfg.UsageDeadHandling || stats == nil || stats.ActivationPending ||
+			stats.Status == nil || *stats.Status != common.ChannelStatusAutoDisabled ||
+			stats.RawBanReason == nil {
+			return
+		}
+		rawReason := strings.TrimSpace(*stats.RawBanReason)
+		if rawReason == "" {
+			return
+		}
+		matched, _ := service.AcSearch(strings.ToLower(rawReason), operation_setting.AutomaticDisableKeywords, true)
+		if !matched {
+			return
+		}
+		cand := keywordAutoDisableCandidate{
+			downstream: downstream,
+			remoteID:   remoteID,
+			reason:     fmt.Sprintf("[下游自动禁用] %s #%d: %s", downstream, remoteID, truncateString(rawReason, 1000)),
+		}
+		if prev, exists := keywordAutoDisable[masterID]; !exists ||
+			cand.downstream < prev.downstream ||
+			(cand.downstream == prev.downstream && cand.remoteID < prev.remoteID) {
+			keywordAutoDisable[masterID] = cand
+		}
+	}
 	for masterID, legs := range byChannel {
 		for _, h := range liveHistByChannel[masterID] {
 			ds, ok := dsMap[h.Downstream]
@@ -2578,6 +2611,7 @@ func (r *Runner) UsageSync(ctx context.Context, cfg model.DispatchConfig, force 
 			if statsChanged {
 				_ = model.SetDispatchStats(masterID, leg.Downstream, leg.DownstreamGroup, stats.UsedQuota, stats.BanReason, stats.BanTime)
 			}
+			recordKeywordAutoDisable(masterID, leg.Downstream, *rid, stats)
 			eventOverride := ""
 			markedDead := stats.Status != nil && (*stats.Status == 2 || *stats.Status == 3) && !stats.ActivationPending
 			localLeg.NextStatus = "ok"
@@ -2702,6 +2736,9 @@ func (r *Runner) UsageSync(ctx context.Context, cfg model.DispatchConfig, force 
 				_ = model.SetDispatchStats(h.ChannelId, h.Downstream, h.DownstreamGroup, stats.UsedQuota, stats.BanReason, stats.BanTime)
 			}
 		}
+		if h.SourceTable == "dispatch" {
+			recordKeywordAutoDisable(h.ChannelId, h.Downstream, h.RemoteChannelId, stats)
+		}
 		eventOverride := ""
 		if remoteActive {
 			if n, rErr := model.RestoreActiveDispatchMapping(h.Downstream, h.RemoteChannelId); rErr == nil {
@@ -2760,7 +2797,6 @@ func (r *Runner) UsageSync(ctx context.Context, cfg model.DispatchConfig, force 
 
 	nowMs := time.Now().UnixMilli()
 	healthObs := make([]model.DispatchHealthObservation, 0, len(observations))
-	observedKeys := make(map[[2]string]bool, len(observations))
 	if len(observations) > 0 {
 		report.Downstreams = make(map[string]DownstreamUsageSyncStat)
 	}
@@ -2768,7 +2804,6 @@ func (r *Runner) UsageSync(ctx context.Context, cfg model.DispatchConfig, force 
 		report.TargetCount++
 		dsStat := report.Downstreams[key.downstream]
 		dsStat.Total++
-		observedKeys[[2]string{key.downstream, strconv.Itoa(key.remoteID)}] = true
 		var st *int
 		checkedMs := nowMs
 		if stats != nil {
@@ -2797,13 +2832,15 @@ func (r *Runner) UsageSync(ctx context.Context, cfg model.DispatchConfig, force 
 		return report, err
 	}
 
-	if cfg.UsageDeadHandling {
-		candidates, err := model.DispatchAutoDisableCandidates(observedKeys, enabledDS, time.Now().UnixMilli())
-		if err == nil {
-			for _, masterID := range candidates {
-				if disabled, dErr := model.AutoDisableMasterChannel(masterID); dErr == nil && disabled {
-					report.AutoDisabled++
-				}
+	if cfg.UsageDeadHandling && len(keywordAutoDisable) > 0 {
+		masterIDs := make([]int, 0, len(keywordAutoDisable))
+		for masterID := range keywordAutoDisable {
+			masterIDs = append(masterIDs, masterID)
+		}
+		slices.Sort(masterIDs)
+		for _, masterID := range masterIDs {
+			if disabled, dErr := model.AutoDisableMasterChannel(masterID, keywordAutoDisable[masterID].reason); dErr == nil && disabled {
+				report.AutoDisabled++
 			}
 		}
 	}

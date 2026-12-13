@@ -17,6 +17,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/glebarez/sqlite"
 	"github.com/stretchr/testify/assert"
@@ -177,6 +178,9 @@ func TestBuildPayloadNoahAndManContracts(t *testing.T) {
 
 func TestRunnerEndToEndDeliveryRepushBindingAndHealthLinkage(t *testing.T) {
 	setupDispatcherTestDB(t)
+	oldKeywords := operation_setting.AutomaticDisableKeywords
+	t.Cleanup(func() { operation_setting.AutomaticDisableKeywords = oldKeywords })
+	operation_setting.AutomaticDisableKeywords = []string{"your credit balance is too low"}
 
 	ratio_setting.UpdateGroupRatioByJSONString(`{"default":1,"ds-gpt":1,"ds-gpt2":1}`)
 
@@ -338,7 +342,8 @@ func TestRunnerEndToEndDeliveryRepushBindingAndHealthLinkage(t *testing.T) {
 	assert.Equal(t, int64(250000), updatedCh.UsedQuota)
 	assert.Equal(t, common.ChannelStatusEnabled, updatedCh.Status, "manual disable on downstream must not auto-disable master")
 
-	// 5. Transitioning remote to explicit auto-disable (status=3) auto-disables master (1 -> 3).
+	// 5. Transitioning remote to explicit auto-disable (status=3) without a matching keyword
+	// does NOT auto-disable master; once status_reason matches our keywords, master becomes status=3.
 	mu.Lock()
 	remotes[firstRemoteID].Status = 3
 	remotes[firstRemoteID].UsedQuota = 300000
@@ -347,7 +352,16 @@ func TestRunnerEndToEndDeliveryRepushBindingAndHealthLinkage(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, model.DB.First(&updatedCh, 1).Error)
 	assert.Equal(t, int64(300000), updatedCh.UsedQuota)
+	assert.Equal(t, common.ChannelStatusEnabled, updatedCh.Status, "auto-disable without matching keyword must not auto-disable master")
+
+	mu.Lock()
+	remotes[firstRemoteID].OtherInfo = `{"status_reason":"Your credit balance is too low","status_time":1700000100}`
+	mu.Unlock()
+	_, err = runner.UsageSync(ctx, savedCfg, true, nil)
+	require.NoError(t, err)
+	require.NoError(t, model.DB.First(&updatedCh, 1).Error)
 	assert.Equal(t, common.ChannelStatusAutoDisabled, updatedCh.Status)
+	assert.Contains(t, updatedCh.GetOtherInfo()["status_reason"], fmt.Sprintf("[下游自动禁用] ds #%d: Your credit balance is too low", firstRemoteID))
 
 	// 6. Repush archives old remote, re-enables master, creates second remote channel.
 	require.NoError(t, runner.SyncDispatchInfo(savedCfg))
@@ -845,18 +859,6 @@ func TestDeadChannelSevenDaySettlementLifecycle(t *testing.T) {
 	require.Len(t, recheckLogs, 1)
 	assert.Equal(t, 205, recheckLogs[0].RemoteChannelId)
 	assert.Equal(t, int64(0), recheckLogs[0].DeltaQuota)
-
-	// Verify DispatchAutoDisableCandidates still accepts finalized leg with old CheckedAtMs as status=3.
-	require.NoError(t, model.DB.Model(&model.DispatchDownstreamHealth{}).
-		Where("downstream = ? AND remote_channel_id = ?", "ds-life", 201).
-		Update("checked_at_ms", (now-10*86400)*1000).Error)
-	candidates, err := model.DispatchAutoDisableCandidates(
-		map[[2]string]bool{{"ds-life", "201"}: true},
-		map[string]bool{"ds-life": true},
-		now*1000,
-	)
-	require.NoError(t, err)
-	assert.Contains(t, candidates, 21)
 }
 
 func TestDeadSyncBackoffFairQuotaNotFoundFinalizeAndMutex(t *testing.T) {
@@ -2024,6 +2026,219 @@ func TestNoahgrapeDeliverySkipsProxyWhenPoolEmptyOrDisabled(t *testing.T) {
 			require.NotNil(t, updatedID)
 			assert.Empty(t, updatedID.ProxyPoolId)
 			assert.Empty(t, updatedID.ProxyURL)
+		})
+	}
+}
+
+func TestUsageSyncKeywordAutoDisablePolicy(t *testing.T) {
+	setupDispatcherTestDB(t)
+	oldKeywords := operation_setting.AutomaticDisableKeywords
+	t.Cleanup(func() { operation_setting.AutomaticDisableKeywords = oldKeywords })
+
+	now := time.Now().Unix()
+	nowMs := now * 1000
+	st1 := common.ChannelStatusEnabled
+	st2 := common.ChannelStatusManuallyDisabled
+	st3 := common.ChannelStatusAutoDisabled
+
+	strPtr := func(s string) *string { return &s }
+	intPtr := func(v int) *int { return &v }
+	int64Ptr := func(v int64) *int64 { return &v }
+
+	type legSeed struct {
+		downstream string
+		group      string
+		status     string
+		remoteID   *int
+		history    bool
+	}
+	type testCase struct {
+		name              string
+		usageDeadHandling bool
+		keywords          []string
+		legs              []legSeed
+		snapshot          map[usageTarget]ChannelStatsFetch
+		wantStatus        int
+		wantAutoDisabled  int
+		wantReasonSubstr  string
+	}
+
+	cases := []testCase{
+		{
+			name:              "status 3 with keyword match disables master despite failed and ok sibling legs",
+			usageDeadHandling: true,
+			keywords:          []string{"your credit balance is too low"},
+			legs: []legSeed{
+				{downstream: "ds-a", group: "g1", status: "ok", remoteID: intPtr(101)},
+				{downstream: "ds-b", group: "g2", status: "ok", remoteID: intPtr(102)},
+				{downstream: "ds-c", group: "g3", status: "failed", remoteID: nil},
+			},
+			snapshot: map[usageTarget]ChannelStatsFetch{
+				{downstream: "ds-a", remoteID: 101}: {Stats: &ChannelStats{Status: &st3, RawBanReason: strPtr("YOUR CREDIT BALANCE IS TOO LOW"), BanTime: int64Ptr(now - 60), UsageFinal: true, FetchedAtMs: nowMs}},
+				{downstream: "ds-b", remoteID: 102}: {Stats: &ChannelStats{Status: &st1, UsageFinal: true, FetchedAtMs: nowMs}},
+			},
+			wantStatus:       common.ChannelStatusAutoDisabled,
+			wantAutoDisabled: 1,
+			wantReasonSubstr: "[下游自动禁用] ds-a #101: YOUR CREDIT BALANCE IS TOO LOW",
+		},
+		{
+			name:              "all downstream legs status 3 without keyword match do not disable master",
+			usageDeadHandling: true,
+			keywords:          []string{"your credit balance is too low"},
+			legs: []legSeed{
+				{downstream: "ds-a", group: "g1", status: "ok", remoteID: intPtr(201)},
+				{downstream: "ds-b", group: "g2", status: "ok", remoteID: intPtr(202)},
+			},
+			snapshot: map[usageTarget]ChannelStatsFetch{
+				{downstream: "ds-a", remoteID: 201}: {Stats: &ChannelStats{Status: &st3, RawBanReason: strPtr("downstream specific quota rule"), BanTime: int64Ptr(now - 60), UsageFinal: true, FetchedAtMs: nowMs}},
+				{downstream: "ds-b", remoteID: 202}: {Stats: &ChannelStats{Status: &st3, RawBanReason: strPtr(""), BanTime: int64Ptr(now - 60), UsageFinal: true, FetchedAtMs: nowMs}},
+			},
+			wantStatus:       common.ChannelStatusEnabled,
+			wantAutoDisabled: 0,
+		},
+		{
+			name:              "manual disable status 2 with matching keyword does not disable master",
+			usageDeadHandling: true,
+			keywords:          []string{"your credit balance is too low"},
+			legs: []legSeed{
+				{downstream: "ds-a", group: "g1", status: "ok", remoteID: intPtr(301)},
+			},
+			snapshot: map[usageTarget]ChannelStatsFetch{
+				{downstream: "ds-a", remoteID: 301}: {Stats: &ChannelStats{Status: &st2, RawBanReason: strPtr("Your credit balance is too low"), BanTime: int64Ptr(now - 60), UsageFinal: true, FetchedAtMs: nowMs}},
+			},
+			wantStatus:       common.ChannelStatusEnabled,
+			wantAutoDisabled: 0,
+		},
+		{
+			name:              "activation pending status 3 with matching keyword does not disable master",
+			usageDeadHandling: true,
+			keywords:          []string{"your credit balance is too low"},
+			legs: []legSeed{
+				{downstream: "ds-a", group: "g1", status: "ok", remoteID: intPtr(401)},
+			},
+			snapshot: map[usageTarget]ChannelStatsFetch{
+				{downstream: "ds-a", remoteID: 401}: {Stats: &ChannelStats{Status: &st3, ActivationPending: true, RawBanReason: strPtr("Your credit balance is too low"), BanTime: int64Ptr(now - 60), UsageFinal: true, FetchedAtMs: nowMs}},
+			},
+			wantStatus:       common.ChannelStatusEnabled,
+			wantAutoDisabled: 0,
+		},
+		{
+			name:              "dead mapping rechecked in dead_settlement with keyword match disables master",
+			usageDeadHandling: true,
+			keywords:          []string{"permission denied"},
+			legs: []legSeed{
+				{downstream: "ds-a", group: "g1", status: "dead", remoteID: intPtr(501)},
+			},
+			snapshot: map[usageTarget]ChannelStatsFetch{
+				{downstream: "ds-a", remoteID: 501}: {Stats: &ChannelStats{Status: &st3, RawBanReason: strPtr("upstream error: permission denied"), BanTime: int64Ptr(now - 60), UsageFinal: true, FetchedAtMs: nowMs}},
+			},
+			wantStatus:       common.ChannelStatusAutoDisabled,
+			wantAutoDisabled: 1,
+			wantReasonSubstr: "[下游自动禁用] ds-a #501: upstream error: permission denied",
+		},
+		{
+			name:              "archived dispatch_history dead leg with keyword match does not disable master",
+			usageDeadHandling: true,
+			keywords:          []string{"permission denied"},
+			legs: []legSeed{
+				{downstream: "ds-a", group: "g1", status: "dead", remoteID: intPtr(601), history: true},
+			},
+			snapshot: map[usageTarget]ChannelStatsFetch{
+				{downstream: "ds-a", remoteID: 601}: {Stats: &ChannelStats{Status: &st3, RawBanReason: strPtr("upstream error: permission denied"), BanTime: int64Ptr(now - 60), UsageFinal: true, FetchedAtMs: nowMs}},
+			},
+			wantStatus:       common.ChannelStatusEnabled,
+			wantAutoDisabled: 0,
+		},
+		{
+			name:              "usage_dead_handling false does not disable master",
+			usageDeadHandling: false,
+			keywords:          []string{"permission denied"},
+			legs: []legSeed{
+				{downstream: "ds-a", group: "g1", status: "ok", remoteID: intPtr(701)},
+			},
+			snapshot: map[usageTarget]ChannelStatsFetch{
+				{downstream: "ds-a", remoteID: 701}: {Stats: &ChannelStats{Status: &st3, RawBanReason: strPtr("permission denied"), BanTime: int64Ptr(now - 60), UsageFinal: true, FetchedAtMs: nowMs}},
+			},
+			wantStatus:       common.ChannelStatusEnabled,
+			wantAutoDisabled: 0,
+		},
+		{
+			name:              "empty keywords do not disable master",
+			usageDeadHandling: true,
+			keywords:          nil,
+			legs: []legSeed{
+				{downstream: "ds-a", group: "g1", status: "ok", remoteID: intPtr(801)},
+			},
+			snapshot: map[usageTarget]ChannelStatsFetch{
+				{downstream: "ds-a", remoteID: 801}: {Stats: &ChannelStats{Status: &st3, RawBanReason: strPtr("permission denied"), BanTime: int64Ptr(now - 60), UsageFinal: true, FetchedAtMs: nowMs}},
+			},
+			wantStatus:       common.ChannelStatusEnabled,
+			wantAutoDisabled: 0,
+		},
+	}
+
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			setupDispatcherTestDB(t)
+			operation_setting.AutomaticDisableKeywords = tc.keywords
+
+			cfg := model.DefaultDispatchConfig()
+			cfg.Enabled = true
+			cfg.UsageDeadHandling = tc.usageDeadHandling
+			cfg.Downstreams = []model.DispatchDownstreamConfig{
+				{Name: "ds-a", BaseURL: "http://ds-a.local", AuthMode: "token", Token: "t1", UserID: "1", Enabled: true, StatisticsMode: "data"},
+				{Name: "ds-b", BaseURL: "http://ds-b.local", AuthMode: "token", Token: "t2", UserID: "1", Enabled: true, StatisticsMode: "data"},
+				{Name: "ds-c", BaseURL: "http://ds-c.local", AuthMode: "token", Token: "t3", UserID: "1", Enabled: true, StatisticsMode: "data"},
+			}
+			cfg.RoutePrefixes = map[string]string{"ds-a": "ds-a", "ds-b": "ds-b", "ds-c": "ds-c"}
+			savedCfg, err := model.SaveDispatchConfig(cfg, false)
+			require.NoError(t, err)
+
+			channelID := 9000 + i
+			require.NoError(t, model.DB.Create(&model.Channel{
+				Id:     channelID,
+				Name:   fmt.Sprintf("kw-ch-%d", channelID),
+				Type:   1,
+				Group:  "ds-a-g1",
+				Status: common.ChannelStatusEnabled,
+				Key:    "sk-test",
+			}).Error)
+
+			for _, leg := range tc.legs {
+				if leg.history {
+					require.NoError(t, model.DB.Create(&model.DispatchHistory{
+						ChannelId:       channelID,
+						Downstream:      leg.downstream,
+						DownstreamGroup: leg.group,
+						Status:          leg.status,
+						RemoteChannelId: *leg.remoteID,
+						RetiredAt:       now - 100,
+					}).Error)
+					continue
+				}
+				require.NoError(t, model.DB.Create(&model.DispatchMapping{
+					ChannelId:       channelID,
+					Downstream:      leg.downstream,
+					DownstreamGroup: leg.group,
+					Status:          leg.status,
+					RemoteChannelId: leg.remoteID,
+					CreatedAt:       now - 200,
+					UpdatedAt:       now - 200,
+				}).Error)
+			}
+
+			runner := NewRunner()
+			defer runner.closeClients()
+			report, err := runner.UsageSync(context.Background(), savedCfg, false, tc.snapshot)
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantAutoDisabled, report.AutoDisabled)
+
+			var stored model.Channel
+			require.NoError(t, model.DB.First(&stored, channelID).Error)
+			assert.Equal(t, tc.wantStatus, stored.Status)
+			if tc.wantReasonSubstr != "" {
+				assert.Contains(t, stored.GetOtherInfo()["status_reason"], tc.wantReasonSubstr)
+			}
 		})
 	}
 }
