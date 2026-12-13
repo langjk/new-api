@@ -219,6 +219,7 @@ export interface GetChannelsResponse {
     page_size: number
     type_counts?: Record<string, number>
     azure_regions?: string[]
+    dispatch_downstreams?: string[]
     creator_usernames?: string[]
     creator_parents?: Record<string, string>
   }
@@ -232,6 +233,7 @@ export interface SearchChannelsResponse {
     total: number
     type_counts?: Record<string, number>
     azure_regions?: string[]
+    dispatch_downstreams?: string[]
     creator_usernames?: string[]
     creator_parents?: Record<string, string>
   }
@@ -353,6 +355,8 @@ export interface GetChannelsParams {
   target_id?: string
   azure_region?: string
   azure_tier?: string
+  dispatch_downstream?: string
+  dispatch_status?: string
   id_sort?: boolean
   tag_mode?: boolean
   sort_by?: ChannelSortBy
@@ -368,6 +372,8 @@ export interface SearchChannelsParams {
   target_id?: string
   azure_region?: string
   azure_tier?: string
+  dispatch_downstream?: string
+  dispatch_status?: string
   status?: string
   type?: number
   id_sort?: boolean

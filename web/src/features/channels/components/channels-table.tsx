@@ -58,6 +58,7 @@ import {
   DEFAULT_PAGE_SIZE,
   CHANNEL_STATUS,
   CHANNEL_STATUS_OPTIONS,
+  DISPATCH_STATUS_OPTIONS,
 } from '../constants'
 import { useChannelPriorityDrag } from '../hooks/use-channel-priority-drag'
 import { useChannelPriorityOrder } from '../hooks/use-channel-priority-order'
@@ -162,6 +163,16 @@ export function ChannelsTable() {
       },
       { columnId: 'azure_region', searchKey: 'azure_region', type: 'array' },
       { columnId: 'azure_tier', searchKey: 'azure_tier', type: 'array' },
+      {
+        columnId: 'dispatch_downstream',
+        searchKey: 'dispatch_downstream',
+        type: 'array',
+      },
+      {
+        columnId: 'dispatch_status',
+        searchKey: 'dispatch_status',
+        type: 'array',
+      },
       { columnId: 'model', searchKey: 'model', type: 'string' },
       { columnId: 'target_id', searchKey: 'target_id', type: 'string' },
     ],
@@ -213,6 +224,17 @@ export function ChannelsTable() {
         | string[]
         | undefined
     )?.join(',') || undefined
+  const selectedDispatchDownstreams =
+    (columnFilters.find((f) => f.id === 'dispatch_downstream')?.value as
+      | string[]
+      | undefined) ?? []
+  const dispatchDownstream = selectedDispatchDownstreams.join(',') || undefined
+  const dispatchStatus =
+    (
+      columnFilters.find((f) => f.id === 'dispatch_status')?.value as
+        | string[]
+        | undefined
+    )?.join(',') || undefined
   const {
     value: modelFilter,
     inputValue: modelFilterInput,
@@ -247,7 +269,9 @@ export function ChannelsTable() {
     creatorParentUsername ||
     creatorUsername ||
     azureRegion ||
-    azureTier
+    azureTier ||
+    dispatchDownstream ||
+    dispatchStatus
   )
 
   const sortParams = useMemo(() => {
@@ -298,6 +322,8 @@ export function ChannelsTable() {
       creator_username: creatorUsername,
       azure_region: azureRegion,
       azure_tier: azureTier,
+      dispatch_downstream: dispatchDownstream,
+      dispatch_status: dispatchStatus,
       group:
         groupFilter.length > 0 && !groupFilter.includes('all')
           ? groupFilter[0]
@@ -327,6 +353,8 @@ export function ChannelsTable() {
             creator_username: creatorUsername,
             azure_region: azureRegion,
             azure_tier: azureTier,
+            dispatch_downstream: dispatchDownstream,
+            dispatch_status: dispatchStatus,
             group:
               groupFilter.length > 0 && !groupFilter.includes('all')
                 ? groupFilter[0]
@@ -490,6 +518,8 @@ export function ChannelsTable() {
       creator_parent_username: false,
       azure_region: false,
       azure_tier: false,
+      dispatch_downstream: false,
+      dispatch_status: false,
     },
     columnVisibilityStorageKey: CHANNELS_COLUMN_VISIBILITY_STORAGE_KEY,
     columnSizingStorageKey: isMobile
@@ -622,6 +652,14 @@ export function ChannelsTable() {
     })),
     { label: 'PTU', value: 'ptu' },
   ]
+  const dispatchDownstreamOptions = [
+    ...new Set([
+      ...(data?.data?.dispatch_downstreams ?? []),
+      ...selectedDispatchDownstreams,
+    ]),
+  ]
+    .sort((a, b) => a.localeCompare(b))
+    .map((site) => ({ label: site, value: site }))
 
   const groupFilterOptions = [
     { label: t('All Groups'), value: 'all' },
@@ -746,6 +784,16 @@ export function ChannelsTable() {
                 columnId: 'azure_tier',
                 title: t('Azure tier'),
                 options: tierFilterOptions,
+              },
+              {
+                columnId: 'dispatch_downstream',
+                title: t('Downstream site'),
+                options: dispatchDownstreamOptions,
+              },
+              {
+                columnId: 'dispatch_status',
+                title: t('Downstream status'),
+                options: [...DISPATCH_STATUS_OPTIONS],
               },
             ],
             preActions: (

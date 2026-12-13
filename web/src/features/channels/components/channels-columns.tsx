@@ -1331,6 +1331,20 @@ export function useChannelsColumns(
         enableSorting: false,
         meta: { mobileHidden: true },
       },
+      {
+        id: 'dispatch_downstream',
+        accessorFn: (channel) => channel.dispatch_info,
+        enableHiding: false,
+        enableSorting: false,
+        meta: { mobileHidden: true },
+      },
+      {
+        id: 'dispatch_status',
+        accessorFn: (channel) => channel.dispatch_info,
+        enableHiding: false,
+        enableSorting: false,
+        meta: { mobileHidden: true },
+      },
 
       // Group column
       {

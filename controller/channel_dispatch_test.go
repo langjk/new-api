@@ -483,3 +483,393 @@ func TestDispatchRemoteChannelBasicEdit(t *testing.T) {
 		}
 	})
 }
+
+func TestChannelDispatchFilterMatching(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		raw         string
+		downstreams []string
+		statuses    []string
+		want        bool
+	}{
+		{
+			name:        "single site match",
+			raw:         `[{"ds":"man","g":"azure","st":"ok","rid":101}]`,
+			downstreams: []string{"man"},
+			want:        true,
+		},
+		{
+			name:        "exact site match excludes prefix sibling",
+			raw:         `[{"ds":"man2","g":"azure","st":"ok","rid":101}]`,
+			downstreams: []string{"man"},
+			want:        false,
+		},
+		{
+			name:        "site matching preserves case",
+			raw:         `[{"ds":"Man","g":"azure","st":"ok","rid":101}]`,
+			downstreams: []string{"man"},
+			want:        false,
+		},
+		{
+			name:        "multi site union",
+			raw:         `[{"ds":"noahgrape","g":"openai","st":"ok","rid":102}]`,
+			downstreams: []string{"man", "noahgrape"},
+			want:        true,
+		},
+		{
+			name:     "enabled maps to ok",
+			raw:      `[{"ds":"man","g":"azure","st":"ok","rid":103}]`,
+			statuses: []string{"enabled"},
+			want:     true,
+		},
+		{
+			name:     "disabled maps to dead",
+			raw:      `[{"ds":"man","g":"azure","st":"dead","rid":104}]`,
+			statuses: []string{"disabled"},
+			want:     true,
+		},
+		{
+			name:     "pending status matches",
+			raw:      `[{"ds":"man","g":"azure","st":"pending"}]`,
+			statuses: []string{"pending"},
+			want:     true,
+		},
+		{
+			name:     "paused status matches",
+			raw:      `[{"ds":"man","g":"azure","st":"paused"}]`,
+			statuses: []string{"paused"},
+			want:     true,
+		},
+		{
+			name:     "failed status matches",
+			raw:      `[{"ds":"man","g":"azure","st":"failed"}]`,
+			statuses: []string{"failed"},
+			want:     true,
+		},
+		{
+			name:     "blocked status matches",
+			raw:      `[{"ds":"man","g":"azure","st":"blocked"}]`,
+			statuses: []string{"blocked"},
+			want:     true,
+		},
+		{
+			name:     "multi status union",
+			raw:      `[{"ds":"man","g":"azure","st":"paused"}]`,
+			statuses: []string{"disabled", "paused"},
+			want:     true,
+		},
+		{
+			name:        "same-entry coupling rejects split site and status",
+			raw:         `[{"ds":"man","g":"azure","st":"ok","rid":1},{"ds":"noahgrape","g":"azure","st":"dead","rid":2}]`,
+			downstreams: []string{"man"},
+			statuses:    []string{"disabled"},
+			want:        false,
+		},
+		{
+			name:        "same-entry coupling matches when same site has disabled leg",
+			raw:         `[{"ds":"man","g":"azure","st":"ok","rid":1},{"ds":"man","g":"openai","st":"dead","rid":2}]`,
+			downstreams: []string{"man"},
+			statuses:    []string{"disabled"},
+			want:        true,
+		},
+		{
+			name:        "superseded old dead leg ignored when current leg exists for same site and group",
+			raw:         `[{"ds":"man","g":"azure","st":"dead","rid":1,"old":1},{"ds":"man","g":"azure","st":"ok","rid":2}]`,
+			downstreams: []string{"man"},
+			statuses:    []string{"disabled"},
+			want:        false,
+		},
+		{
+			name:        "superseded old dead leg still allows matching current ok leg",
+			raw:         `[{"ds":"man","g":"azure","st":"dead","rid":1,"old":1},{"ds":"man","g":"azure","st":"ok","rid":2}]`,
+			downstreams: []string{"man"},
+			statuses:    []string{"enabled"},
+			want:        true,
+		},
+		{
+			name:        "detached historical dead leg without current replacement still matches",
+			raw:         `[{"ds":"man","g":"azure","st":"dead","rid":1,"old":1,"off":1}]`,
+			downstreams: []string{"man"},
+			statuses:    []string{"disabled"},
+			want:        true,
+		},
+		{
+			name:        "waiting placeholder without site is excluded",
+			raw:         `[{"st":"waiting"}]`,
+			downstreams: []string{"man"},
+			want:        false,
+		},
+		{
+			name:     "dash placeholder site is excluded",
+			raw:      `[{"ds":"-","st":"dead"}]`,
+			statuses: []string{"disabled"},
+			want:     false,
+		},
+		{
+			name:        "empty raw excludes",
+			raw:         ``,
+			downstreams: []string{"man"},
+			want:        false,
+		},
+		{
+			name:        "malformed json excludes",
+			raw:         `[broken`,
+			downstreams: []string{"man"},
+			want:        false,
+		},
+		{
+			name:        "legacy unstructured string excludes",
+			raw:         `man:ok`,
+			downstreams: []string{"man"},
+			want:        false,
+		},
+		{
+			name: "no filters matches everything",
+			raw:  ``,
+			want: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := channelMatchesDispatchFilter(&model.Channel{DispatchInfo: tc.raw}, tc.downstreams, tc.statuses)
+			assert.Equal(t, tc.want, got)
+		})
+	}
+}
+
+// Run against SQLite by default, plus isolated real engines via TEST_CHANNEL_SQL_DSN.
+func TestChannelDispatchFiltersDatabase(t *testing.T) {
+	oldDB, oldLogDB := model.DB, model.LOG_DB
+	oldMain, oldLog := common.MainDatabaseType(), common.LogDatabaseType()
+	oldMaster, oldPath := common.IsMasterNode, common.SQLitePath
+	t.Cleanup(func() {
+		model.DB, model.LOG_DB = oldDB, oldLogDB
+		common.SetDatabaseTypes(oldMain, oldLog)
+		common.IsMasterNode, common.SQLitePath = oldMaster, oldPath
+	})
+	t.Setenv("SQL_DSN", os.Getenv("TEST_CHANNEL_SQL_DSN"))
+	t.Setenv("LOG_SQL_DSN", "")
+	common.IsMasterNode = false
+	common.SQLitePath = filepath.Join(t.TempDir(), "dispatch-filters.db")
+	require.NoError(t, model.InitDB())
+	db := model.DB
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, sqlDB.Close()) })
+	require.NoError(t, db.AutoMigrate(&model.Channel{}, &model.User{}))
+
+	versionQuery := "SELECT VERSION()"
+	if common.UsingMainDatabase(common.DatabaseTypeSQLite) {
+		versionQuery = "SELECT sqlite_version()"
+	}
+	var version string
+	require.NoError(t, db.Raw(versionQuery).Scan(&version).Error)
+	t.Logf("database=%s version=%s", common.MainDatabaseType(), version)
+
+	tag := "dispatch-filter-test"
+	infos := []string{
+		// [0] admin(2), enabled, type=3: man/azure ok + noahgrape/azure dead
+		`[{"ds":"man","g":"azure","st":"ok","rid":1001,"name":"mang-secret-0"},{"ds":"noahgrape","g":"azure","st":"dead","rid":2001,"name":"mang-secret-0b","rsn":"secret reason"}]`,
+		// [1] admin(2), enabled, type=14: man/openai dead (with private err/name for redaction test)
+		`[{"ds":"man","g":"openai","st":"dead","rid":1002,"name":"mang-secret-1","err":"secret error","rsn":"secret ban"}]`,
+		// [2] admin(2), auto-disabled, type=3: superseded dead + current ok on man/azure
+		`[{"ds":"man","g":"azure","st":"dead","rid":1003,"old":1,"name":"mang-secret-2-old"},{"ds":"man","g":"azure","st":"ok","rid":1004,"name":"mang-secret-2"}]`,
+		// [3] foreign(3), enabled, type=3: private-site pending
+		`[{"ds":"private-site","g":"vip","st":"pending"}]`,
+		// [4] admin(2), enabled, type=3: detached historical dead on noahgrape + paused on alpha
+		`[{"ds":"noahgrape","g":"vip","st":"dead","rid":2002,"old":1,"off":1},{"ds":"alpha","g":"vip","st":"paused"}]`,
+		// [5] admin(2), enabled, type=14: waiting placeholder only (no downstream site)
+		`[{"st":"waiting"}]`,
+	}
+	channels := make([]model.Channel, len(infos))
+	for i := range channels {
+		channels[i] = model.Channel{
+			Name:         "dispatch-filter-test",
+			Type:         3,
+			CreatorId:    2,
+			Status:       common.ChannelStatusEnabled,
+			Key:          "must-not-leak",
+			Group:        "vip",
+			Models:       "gpt-dispatch-test",
+			DispatchInfo: infos[i],
+			Tag:          &tag,
+		}
+	}
+	channels[1].Type = 14
+	channels[2].Status = common.ChannelStatusAutoDisabled
+	channels[3].CreatorId = 3
+	channels[5].Type = 14
+	require.NoError(t, db.Create(&channels).Error)
+	t.Cleanup(func() { require.NoError(t, db.Delete(&channels).Error) })
+
+	for _, tc := range []struct {
+		name               string
+		query              string
+		list               bool
+		role               int
+		total              int
+		ids                []int
+		wantSites          []string
+		notWantSites       []string
+		wantTypeCounts     map[int]int
+		checkNonRootRedact bool
+	}{
+		{
+			name:         "list downstreams cover other pages and exclude foreign owners",
+			query:        "?p=1&page_size=1&id_sort=true",
+			list:         true,
+			role:         common.RoleAdminUser,
+			total:        5,
+			ids:          []int{channels[5].Id},
+			wantSites:    []string{"alpha", "man", "noahgrape"},
+			notWantSites: []string{"private-site"},
+		},
+		{
+			name:               "filter by man site across pages",
+			query:              "?dispatch_downstream=man&id_sort=true&page_size=2&p=1",
+			list:               true,
+			role:               common.RoleAdminUser,
+			total:              3,
+			ids:                []int{channels[2].Id, channels[1].Id},
+			wantSites:          []string{"alpha", "man", "noahgrape"},
+			checkNonRootRedact: true,
+		},
+		{
+			name:      "filter by man site page two",
+			query:     "?dispatch_downstream=man&id_sort=true&page_size=2&p=2",
+			list:      false,
+			role:      common.RoleAdminUser,
+			total:     3,
+			ids:       []int{channels[0].Id},
+			wantSites: []string{"alpha", "man", "noahgrape"},
+		},
+		{
+			name:      "filter by target disabled status excludes superseded dead leg",
+			query:     "?dispatch_status=disabled&id_sort=true",
+			list:      true,
+			role:      common.RoleAdminUser,
+			total:     3,
+			ids:       []int{channels[4].Id, channels[1].Id, channels[0].Id},
+			wantSites: []string{"alpha", "man", "noahgrape"},
+		},
+		{
+			name:           "same-entry coupling man + disabled excludes man-ok/noahgrape-dead and superseded dead",
+			query:          "?dispatch_downstream=man&dispatch_status=disabled&status=enabled&group=vip&model=gpt-dispatch-test&id_sort=true",
+			list:           false,
+			role:           common.RoleAdminUser,
+			total:          1,
+			ids:            []int{channels[1].Id},
+			wantTypeCounts: map[int]int{14: 1},
+		},
+		{
+			name:           "multi-select union across sites and statuses with type_counts",
+			query:          "?dispatch_downstream=man,noahgrape&dispatch_status=DISABLED,paused&id_sort=true",
+			list:           false,
+			role:           common.RoleAdminUser,
+			total:          3,
+			ids:            []int{channels[4].Id, channels[1].Id, channels[0].Id},
+			wantTypeCounts: map[int]int{3: 2, 14: 1},
+		},
+		{
+			name:      "target_id combines with dispatch filters",
+			query:     "?dispatch_downstream=noahgrape&dispatch_status=disabled&target_id=2001",
+			list:      false,
+			role:      common.RoleAdminUser,
+			total:     1,
+			ids:       []int{channels[0].Id},
+			wantSites: []string{"alpha", "man", "noahgrape"},
+		},
+		{
+			name:      "tag mode search honors dispatch filters",
+			query:     "?dispatch_downstream=man&dispatch_status=disabled&type=14&tag_mode=true",
+			list:      false,
+			role:      common.RoleAdminUser,
+			total:     1,
+			ids:       []int{channels[1].Id},
+			wantSites: []string{"alpha", "man", "noahgrape"},
+		},
+		{
+			name:         "foreign site excluded for admin and common user",
+			query:        "?dispatch_downstream=private-site",
+			list:         false,
+			role:         common.RoleCommonUser,
+			total:        0,
+			ids:          []int{},
+			notWantSites: []string{"private-site"},
+		},
+		{
+			name:      "root sees all owners and foreign site",
+			query:     "?dispatch_downstream=private-site&dispatch_status=pending",
+			list:      false,
+			role:      common.RoleRootUser,
+			total:     1,
+			ids:       []int{channels[3].Id},
+			wantSites: []string{"alpha", "man", "noahgrape", "private-site"},
+		},
+		{
+			name:      "repeated and empty parameters normalized",
+			query:     "?dispatch_downstream=&dispatch_downstream=%20man%20,-&dispatch_status=,%20ENABLED%20&status=enabled&id_sort=true",
+			list:      true,
+			role:      common.RoleAdminUser,
+			total:     1,
+			ids:       []int{channels[0].Id},
+			wantSites: []string{"alpha", "man", "noahgrape"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			recorder := httptest.NewRecorder()
+			ctx, _ := gin.CreateTestContext(recorder)
+			ctx.Request = httptest.NewRequest(http.MethodGet, "/api/channel/"+tc.query, nil)
+			ctx.Set("id", 2)
+			ctx.Set("role", tc.role)
+			if tc.list {
+				GetAllChannels(ctx)
+			} else {
+				SearchChannels(ctx)
+			}
+			var response struct {
+				Success bool `json:"success"`
+				Data    struct {
+					Items               []*model.Channel `json:"items"`
+					Total               int              `json:"total"`
+					DispatchDownstreams []string         `json:"dispatch_downstreams"`
+					TypeCounts          map[int]int      `json:"type_counts"`
+				} `json:"data"`
+			}
+			require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &response))
+			require.True(t, response.Success, recorder.Body.String())
+			assert.Equal(t, tc.total, response.Data.Total)
+
+			ids := make([]int, 0, len(response.Data.Items))
+			for _, channel := range response.Data.Items {
+				ids = append(ids, channel.Id)
+				assert.Empty(t, channel.Key)
+				if tc.checkNonRootRedact {
+					assert.NotContains(t, channel.DispatchInfo, "mang-secret")
+					assert.NotContains(t, channel.DispatchInfo, "secret error")
+					assert.NotContains(t, channel.DispatchInfo, "secret ban")
+				}
+			}
+			assert.Equal(t, tc.ids, ids)
+
+			for _, site := range tc.wantSites {
+				assert.Contains(t, response.Data.DispatchDownstreams, site)
+			}
+			for _, site := range tc.notWantSites {
+				assert.NotContains(t, response.Data.DispatchDownstreams, site)
+			}
+			if tc.wantTypeCounts != nil {
+				assert.Equal(t, tc.wantTypeCounts, response.Data.TypeCounts)
+			}
+		})
+	}
+
+	for _, status := range []string{"ok", "dead", "waiting", "oops", "disabled,oops", "disabled&dispatch_status=oops"} {
+		recorder := httptest.NewRecorder()
+		ctx, _ := gin.CreateTestContext(recorder)
+		ctx.Request = httptest.NewRequest(http.MethodGet, "/api/channel/search?dispatch_status="+status, nil)
+		ctx.Set("id", 2)
+		ctx.Set("role", common.RoleAdminUser)
+		SearchChannels(ctx)
+		assert.Contains(t, recorder.Body.String(), `"success":false`, status)
+	}
+}

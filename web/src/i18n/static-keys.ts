@@ -1115,4 +1115,6 @@ export const STATIC_I18N_KEYS = [
   'Downstream site is not configured',
   'Downstream channel not found',
   'Failed to update downstream channel',
+  'Paused',
+  'Blocked',
 ] as const

@@ -291,7 +291,7 @@ func visibleChannelCreators(callerRole int, callerId int) ([]string, map[string]
 }
 
 func GetAllChannels(c *gin.Context) {
-	if len(c.QueryArray("azure_region")) > 0 || len(c.QueryArray("azure_tier")) > 0 || len(c.QueryArray("creator_username")) > 0 || len(c.QueryArray("creator_parent_username")) > 0 {
+	if len(c.QueryArray("azure_region")) > 0 || len(c.QueryArray("azure_tier")) > 0 || len(c.QueryArray("creator_username")) > 0 || len(c.QueryArray("creator_parent_username")) > 0 || len(c.QueryArray("dispatch_downstream")) > 0 || len(c.QueryArray("dispatch_status")) > 0 {
 		SearchChannels(c)
 		return
 	}
@@ -394,10 +394,12 @@ func GetAllChannels(c *gin.Context) {
 	for _, r := range results {
 		typeCounts[r.Type] = r.Count
 	}
-	// Regions and creators come from all channels visible to this caller, not just this page.
-	var azureChannels []*model.Channel
+	// Regions, dispatch downstreams, and creators come from all channels visible to this caller, not just this page.
+	var metadataChannels []*model.Channel
 	if err := applyChannelOwnerFilter(model.DB.Model(&model.Channel{}), callerRole, callerId).
-		Select("azure_meta").Where("azure_meta IS NOT NULL AND azure_meta <> ?", "").Find(&azureChannels).Error; err != nil {
+		Select("azure_meta", "dispatch_info").
+		Where("(azure_meta IS NOT NULL AND azure_meta <> ?) OR (dispatch_info IS NOT NULL AND dispatch_info <> ?)", "", "").
+		Find(&metadataChannels).Error; err != nil {
 		common.ApiError(c, err)
 		return
 	}
@@ -407,14 +409,15 @@ func GetAllChannels(c *gin.Context) {
 		return
 	}
 	common.ApiSuccess(c, gin.H{
-		"azure_regions":     channelAzureRegions(azureChannels),
-		"creator_usernames": creatorUsernames,
-		"creator_parents":   creatorParents,
-		"items":             channelData,
-		"total":             total,
-		"page":              pageInfo.GetPage(),
-		"page_size":         pageInfo.GetPageSize(),
-		"type_counts":       typeCounts,
+		"azure_regions":        channelAzureRegions(metadataChannels),
+		"dispatch_downstreams": channelDispatchDownstreams(metadataChannels),
+		"creator_usernames":    creatorUsernames,
+		"creator_parents":      creatorParents,
+		"items":                channelData,
+		"total":                total,
+		"page":                 pageInfo.GetPage(),
+		"page_size":            pageInfo.GetPageSize(),
+		"type_counts":          typeCounts,
 	})
 	return
 }
@@ -516,6 +519,12 @@ func SearchChannels(c *gin.Context) {
 	azureTierFilter := parseChannelAzureSelections(c.QueryArray("azure_tier"))
 	creatorParentFilter := parseChannelCreatorSelections(c.QueryArray("creator_parent_username"))
 	creatorFilter := parseChannelCreatorSelections(c.QueryArray("creator_username"))
+	dispatchDownstreamFilter := parseChannelDispatchDownstreamSelections(c.QueryArray("dispatch_downstream"))
+	dispatchStatusFilter, ok := parseChannelDispatchStatusSelections(c.QueryArray("dispatch_status"))
+	if !ok {
+		common.ApiErrorT(c, "Invalid parameters")
+		return
+	}
 	for _, azureTier := range azureTierFilter {
 		if azureTier == "ptu" {
 			continue
@@ -580,9 +589,10 @@ func SearchChannels(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	// Preserve available regions and creators before applying facet filters so
+	// Preserve available regions, downstreams, and creators before applying facet filters so
 	// another option can be selected without first clearing the active selection.
 	azureRegions := channelAzureRegions(channelData)
+	dispatchDownstreams := channelDispatchDownstreams(channelData)
 	creatorUsernames := channelCreatorUsernames(channelData)
 	creatorParents := channelCreatorParents(channelData)
 	if len(creatorParentFilter) > 0 {
@@ -612,6 +622,16 @@ func SearchChannels(c *gin.Context) {
 		filtered := make([]*model.Channel, 0, len(channelData))
 		for _, channel := range channelData {
 			if channelMatchesAzureQuota(channel, azureRegionFilter, azureTierFilter) {
+				filtered = append(filtered, channel)
+			}
+		}
+		channelData = filtered
+	}
+
+	if len(dispatchDownstreamFilter) > 0 || len(dispatchStatusFilter) > 0 {
+		filtered := make([]*model.Channel, 0, len(channelData))
+		for _, channel := range channelData {
+			if channelMatchesDispatchFilter(channel, dispatchDownstreamFilter, dispatchStatusFilter) {
 				filtered = append(filtered, channel)
 			}
 		}
@@ -700,14 +720,15 @@ func SearchChannels(c *gin.Context) {
 		"success": true,
 		"message": "",
 		"data": gin.H{
-			"azure_regions":     azureRegions,
-			"creator_usernames": creatorUsernames,
-			"creator_parents":   creatorParents,
-			"items":             pagedData,
-			"total":             total,
-			"page":              page,
-			"page_size":         pageSize,
-			"type_counts":       typeCounts,
+			"azure_regions":        azureRegions,
+			"dispatch_downstreams": dispatchDownstreams,
+			"creator_usernames":    creatorUsernames,
+			"creator_parents":      creatorParents,
+			"items":                pagedData,
+			"total":                total,
+			"page":                 page,
+			"page_size":            pageSize,
+			"type_counts":          typeCounts,
 		},
 	})
 	return

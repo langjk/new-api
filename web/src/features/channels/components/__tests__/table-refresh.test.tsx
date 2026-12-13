@@ -100,6 +100,7 @@ async function renderChannelsPage(
             total: 25,
             type_counts: {},
             azure_regions: ['eastus', 'westus'],
+            dispatch_downstreams: ['man', 'noahgrape'],
             creator_usernames: ['alice', 'bob', 'sky_sub'],
             creator_parents: { sky_sub: 'alice' },
           },
@@ -367,5 +368,111 @@ it('restores selected primary and secondary vendors from the URL including value
   ).toBeVisible()
   expect(
     screen.getByRole('button', { name: /Secondary vendor.*alice \/ sky_sub/ })
+  ).toBeVisible()
+})
+
+it('combines downstream site and downstream status filters, resets pagination, and clears selections', async () => {
+  const get = await renderChannelsPage(
+    () => Promise.resolve(),
+    '/channels/?page=2'
+  )
+  const user = userEvent.setup()
+
+  expect(
+    screen.queryByRole('columnheader', { name: /dispatch_downstream/i })
+  ).not.toBeInTheDocument()
+  expect(
+    screen.queryByRole('columnheader', { name: /dispatch_status/i })
+  ).not.toBeInTheDocument()
+
+  await user.click(screen.getByRole('button', { name: 'Downstream site' }))
+  await user.click(screen.getByRole('option', { name: 'man' }))
+  await user.click(screen.getByRole('option', { name: 'noahgrape' }))
+  await user.keyboard('{Escape}')
+  await waitFor(() =>
+    expect(
+      get.mock.calls
+        .filter(([url]) => url === '/api/channel/search')
+        .at(-1)?.[1]?.params
+    ).toMatchObject({ dispatch_downstream: 'man,noahgrape', p: 1 })
+  )
+
+  const statusButton = screen.getByRole('button', { name: 'Downstream status' })
+  statusButton.focus()
+  await user.keyboard('{Enter}')
+  await user.type(screen.getByRole('combobox'), 'Disabled')
+  await user.keyboard('{ArrowDown}{Enter}{Escape}')
+  await waitFor(() =>
+    expect(
+      get.mock.calls
+        .filter(([url]) => url === '/api/channel/search')
+        .at(-1)?.[1]?.params
+    ).toMatchObject({
+      dispatch_downstream: 'man,noahgrape',
+      dispatch_status: 'disabled',
+      p: 1,
+    })
+  )
+
+  await user.click(
+    screen.getByRole('button', { name: /Downstream status.*Disabled/ })
+  )
+  await user.clear(screen.getByRole('combobox'))
+  await user.click(screen.getByRole('option', { name: 'Enabled' }))
+  await user.keyboard('{Escape}')
+  await waitFor(() =>
+    expect(
+      get.mock.calls
+        .filter(([url]) => url === '/api/channel/search')
+        .at(-1)?.[1]?.params
+    ).toMatchObject({
+      dispatch_downstream: 'man,noahgrape',
+      dispatch_status: 'disabled,enabled',
+      p: 1,
+    })
+  )
+
+  await user.click(
+    screen.getByRole('button', { name: /Downstream site.*man.*noahgrape/ })
+  )
+  await user.click(screen.getByRole('option', { name: 'noahgrape' }))
+  await user.keyboard('{Escape}')
+  await waitFor(() =>
+    expect(
+      get.mock.calls
+        .filter(([url]) => url === '/api/channel/search')
+        .at(-1)?.[1]?.params
+    ).toMatchObject({
+      dispatch_downstream: 'man',
+      dispatch_status: 'disabled,enabled',
+      p: 1,
+    })
+  )
+
+  await user.click(screen.getByRole('button', { name: 'Reset' }))
+  await waitFor(() => expect(get.mock.calls.at(-1)?.[0]).toBe('/api/channel'))
+  expect(screen.getByRole('button', { name: 'Downstream site' })).toBeVisible()
+  expect(
+    screen.getByRole('button', { name: 'Downstream status' })
+  ).toBeVisible()
+})
+
+it('restores downstream site and status filters from the URL and retains unavailable sites', async () => {
+  const get = await renderChannelsPage(
+    () => Promise.resolve(),
+    '/channels/?dispatch_downstream=%5B%22legacy-site%22,%22man%22%5D&dispatch_status=%5B%22disabled%22,%22paused%22%5D'
+  )
+  expect(
+    get.mock.calls.filter(([url]) => url === '/api/channel/search').at(-1)?.[1]
+      ?.params
+  ).toMatchObject({
+    dispatch_downstream: 'legacy-site,man',
+    dispatch_status: 'disabled,paused',
+  })
+  expect(
+    screen.getByRole('button', { name: /Downstream site.*legacy-site.*man/ })
+  ).toBeVisible()
+  expect(
+    screen.getByRole('button', { name: /Downstream status.*Disabled.*Paused/ })
   ).toBeVisible()
 })

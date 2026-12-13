@@ -37,6 +37,13 @@ const channelsSearchSchema = z.object({
     .array(z.enum(['1', '2', '3', '4', '5', '6', 'ptu']))
     .optional()
     .catch([]),
+  dispatch_downstream: z.array(z.string()).optional().catch([]),
+  dispatch_status: z
+    .array(
+      z.enum(['enabled', 'disabled', 'pending', 'paused', 'failed', 'blocked'])
+    )
+    .optional()
+    .catch([]),
   model: z.string().optional().catch(''),
   target_id: z.string().optional().catch(''),
 })
