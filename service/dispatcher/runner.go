@@ -8,6 +8,7 @@ import (
 	"maps"
 	"math"
 	"math/big"
+	"net/http"
 	"net/url"
 	"slices"
 	"strconv"
@@ -3036,6 +3037,7 @@ func (r *Runner) AzureNewProbe(ctx context.Context, cfg model.DispatchConfig) er
 		}
 
 		entries := make([]map[string]any, len(models))
+		results := make([]AzureProbeResult, len(models))
 		sem := make(chan struct{}, min(azureModelProbeWorkers, len(models)))
 		var wg sync.WaitGroup
 	modelLoop:
@@ -3058,6 +3060,7 @@ func (r *Runner) AzureNewProbe(ctx context.Context, cfg model.DispatchConfig) er
 				if ctx.Err() != nil {
 					return
 				}
+				results[i] = res
 				entry := map[string]any{
 					"model":     modelName,
 					"probed_at": time.Now().Unix(),
@@ -3095,6 +3098,51 @@ func (r *Runner) AzureNewProbe(ctx context.Context, cfg model.DispatchConfig) er
 		}
 		if _, err := model.SaveAzureProbeMetadata(ch.Id, entries); err != nil {
 			common.SysError(fmt.Sprintf("Failed to save Azure probe metadata for channel %d: %v", ch.Id, err))
+		}
+		anyHealthy := false
+		matchedIdx := -1
+		for i, res := range results {
+			if res.Status != nil && *res.Status >= http.StatusOK && *res.Status < http.StatusMultipleChoices {
+				anyHealthy = true
+				break
+			}
+			if matchedIdx >= 0 || res.Status == nil || *res.Status < http.StatusBadRequest || *res.Status == http.StatusProxyAuthRequired {
+				continue
+			}
+			if operation_setting.ShouldDisableByStatusCode(*res.Status) {
+				matchedIdx = i
+				continue
+			}
+			if strings.TrimSpace(res.Error) != "" {
+				if matched, _ := service.AcSearch(strings.ToLower(res.Error), operation_setting.AutomaticDisableKeywords, true); matched {
+					matchedIdx = i
+				}
+			}
+		}
+		if !anyHealthy && matchedIdx >= 0 {
+			var current model.Channel
+			if err := model.DB.First(&current, ch.Id).Error; err == nil &&
+				current.Status == common.ChannelStatusEnabled &&
+				current.GetAutoBan() &&
+				current.Key == ch.Key &&
+				ptrStringValue(current.BaseURL) == ptrStringValue(ch.BaseURL) &&
+				current.Other == ch.Other {
+				matchedRes := results[matchedIdx]
+				errDetail := strings.TrimSpace(matchedRes.Error)
+				if errDetail != "" {
+					errDetail = strings.ReplaceAll(errDetail, ch.Key, "[redacted]")
+					if baseURL != "" {
+						errDetail = strings.ReplaceAll(errDetail, baseURL, "[redacted]")
+					}
+				}
+				reason := fmt.Sprintf("[Azure配额探测] %s HTTP %d", models[matchedIdx], *matchedRes.Status)
+				if errDetail != "" {
+					reason = fmt.Sprintf("%s: %s", reason, truncateString(errDetail, 1000))
+				}
+				if _, dErr := model.AutoDisableMasterChannel(ch.Id, reason); dErr != nil {
+					common.SysError(fmt.Sprintf("Failed to auto-disable Azure channel %d after probe failure: %v", ch.Id, dErr))
+				}
+			}
 		}
 	}
 	r.statusMu.Lock()

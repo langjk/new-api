@@ -2242,3 +2242,185 @@ func TestUsageSyncKeywordAutoDisablePolicy(t *testing.T) {
 		})
 	}
 }
+
+func TestAzureNewProbeAutoDisablePolicy(t *testing.T) {
+	setupDispatcherTestDB(t)
+	oldCodes := operation_setting.AutomaticDisableStatusCodeRanges
+	oldKeywords := operation_setting.AutomaticDisableKeywords
+	t.Cleanup(func() {
+		operation_setting.AutomaticDisableStatusCodeRanges = oldCodes
+		operation_setting.AutomaticDisableKeywords = oldKeywords
+	})
+
+	intPtr := func(v int) *int { return &v }
+	now := time.Now().Unix()
+
+	type probeResponse struct {
+		status int
+		body   string
+	}
+	type testCase struct {
+		name               string
+		codes              []operation_setting.StatusCodeRange
+		keywords           []string
+		models             string
+		autoBan            int
+		transportErr       bool
+		mutateKeyInFlight  bool
+		responses          map[string]probeResponse
+		wantStatus         int
+		wantReasonContains []string
+		wantReasonExcluded []string
+	}
+
+	cases := []testCase{
+		{
+			name:     "all models HTTP 401 matching status range auto-disables and redacts key",
+			codes:    []operation_setting.StatusCodeRange{{Start: 401, End: 401}},
+			keywords: nil,
+			models:   "gpt-6.2-astra,gpt-6.2-sol",
+			autoBan:  1,
+			responses: map[string]probeResponse{
+				"gpt-6.2-astra": {status: http.StatusUnauthorized, body: `{"error":{"code":"401","message":"Access denied for key az-secret-key-123"}}`},
+				"gpt-6.2-sol":   {status: http.StatusUnauthorized, body: `{"error":{"code":"401","message":"Access denied due to invalid subscription key"}}`},
+			},
+			wantStatus:         common.ChannelStatusAutoDisabled,
+			wantReasonContains: []string{"[Azure配额探测] gpt-6.2-astra HTTP 401", "[redacted]"},
+			wantReasonExcluded: []string{"az-secret-key-123"},
+		},
+		{
+			name:     "HTTP 403 not in status range but matching keyword auto-disables",
+			codes:    []operation_setting.StatusCodeRange{{Start: 401, End: 401}},
+			keywords: []string{"permission denied"},
+			models:   "gpt-6.2-astra",
+			autoBan:  1,
+			responses: map[string]probeResponse{
+				"gpt-6.2-astra": {status: http.StatusForbidden, body: `{"error":{"message":"Upstream PERMISSION DENIED"}}`},
+			},
+			wantStatus:         common.ChannelStatusAutoDisabled,
+			wantReasonContains: []string{"[Azure配额探测] gpt-6.2-astra HTTP 403", "PERMISSION DENIED"},
+		},
+		{
+			name:     "non-matching HTTP 429 and 500 keep channel enabled",
+			codes:    []operation_setting.StatusCodeRange{{Start: 401, End: 401}},
+			keywords: []string{"permission denied"},
+			models:   "gpt-6.2-astra,gpt-6.2-sol",
+			autoBan:  1,
+			responses: map[string]probeResponse{
+				"gpt-6.2-astra": {status: http.StatusTooManyRequests, body: `{"error":{"message":"rate limited"}}`},
+				"gpt-6.2-sol":   {status: http.StatusInternalServerError, body: `{"error":{"message":"transient backend error"}}`},
+			},
+			wantStatus: common.ChannelStatusEnabled,
+		},
+		{
+			name:     "partial failure with one healthy 200 model keeps channel enabled",
+			codes:    []operation_setting.StatusCodeRange{{Start: 401, End: 401}},
+			keywords: []string{"invalid subscription key"},
+			models:   "gpt-6.2-astra,gpt-6.2-sol",
+			autoBan:  1,
+			responses: map[string]probeResponse{
+				"gpt-6.2-astra": {status: http.StatusOK, body: `{"model":"gpt-6.2-astra-2026"}`},
+				"gpt-6.2-sol":   {status: http.StatusUnauthorized, body: `{"error":{"message":"invalid subscription key"}}`},
+			},
+			wantStatus: common.ChannelStatusEnabled,
+		},
+		{
+			name:         "transport error keeps channel enabled even with matching keywords",
+			codes:        []operation_setting.StatusCodeRange{{Start: 401, End: 401}},
+			keywords:     []string{"connect", "refused", "eof"},
+			models:       "gpt-6.2-astra",
+			autoBan:      1,
+			transportErr: true,
+			wantStatus:   common.ChannelStatusEnabled,
+		},
+		{
+			name:     "auto_ban disabled keeps channel enabled on HTTP 401",
+			codes:    []operation_setting.StatusCodeRange{{Start: 401, End: 401}},
+			keywords: nil,
+			models:   "gpt-6.2-astra",
+			autoBan:  0,
+			responses: map[string]probeResponse{
+				"gpt-6.2-astra": {status: http.StatusUnauthorized, body: `{"error":{"message":"unauthorized"}}`},
+			},
+			wantStatus: common.ChannelStatusEnabled,
+		},
+		{
+			name:              "concurrent credential change in flight keeps channel enabled",
+			codes:             []operation_setting.StatusCodeRange{{Start: 401, End: 401}},
+			keywords:          nil,
+			models:            "gpt-6.2-astra",
+			autoBan:           1,
+			mutateKeyInFlight: true,
+			responses: map[string]probeResponse{
+				"gpt-6.2-astra": {status: http.StatusUnauthorized, body: `{"error":{"message":"unauthorized"}}`},
+			},
+			wantStatus: common.ChannelStatusEnabled,
+		},
+	}
+
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			setupDispatcherTestDB(t)
+			operation_setting.AutomaticDisableStatusCodeRanges = tc.codes
+			operation_setting.AutomaticDisableKeywords = tc.keywords
+
+			channelID := 9500 + i
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if tc.mutateKeyInFlight {
+					_ = model.DB.Model(&model.Channel{}).Where("id = ?", channelID).Update("key", "az-rotated-key").Error
+				}
+				modelName := ""
+				if strings.HasPrefix(r.URL.Path, "/openai/deployments/") {
+					rest := strings.TrimPrefix(r.URL.Path, "/openai/deployments/")
+					modelName, _, _ = strings.Cut(rest, "/")
+				}
+				respSpec, ok := tc.responses[modelName]
+				if !ok {
+					respSpec = probeResponse{status: http.StatusInternalServerError, body: `{"error":{"message":"unexpected model"}}`}
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(respSpec.status)
+				_, _ = w.Write([]byte(respSpec.body))
+			}))
+			baseURL := upstream.URL
+			if tc.transportErr {
+				upstream.Close()
+			} else {
+				defer upstream.Close()
+			}
+
+			ch := model.Channel{
+				Id:          channelID,
+				Type:        constant.ChannelTypeAzure,
+				Status:      common.ChannelStatusEnabled,
+				Name:        fmt.Sprintf("az-probe-%d", channelID),
+				BaseURL:     &baseURL,
+				Key:         "az-secret-key-123",
+				Models:      tc.models,
+				AutoBan:     intPtr(tc.autoBan),
+				CreatedTime: now - 30,
+			}
+			require.NoError(t, model.DB.Create(&ch).Error)
+
+			runner := NewRunner()
+			defer runner.closeClients()
+			require.NoError(t, runner.AzureNewProbe(context.Background(), model.DefaultDispatchConfig()))
+
+			var stored model.Channel
+			require.NoError(t, model.DB.First(&stored, channelID).Error)
+			assert.Equal(t, tc.wantStatus, stored.Status)
+
+			entries, err := model.ParseAzureMetaEntries(stored.AzureMeta)
+			require.NoError(t, err)
+			require.NotEmpty(t, entries)
+
+			reason, _ := stored.GetOtherInfo()["status_reason"].(string)
+			for _, sub := range tc.wantReasonContains {
+				assert.Contains(t, reason, sub)
+			}
+			for _, sub := range tc.wantReasonExcluded {
+				assert.NotContains(t, reason, sub)
+			}
+		})
+	}
+}
