@@ -10,6 +10,7 @@ import (
 	"unicode"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/google/uuid"
 )
@@ -39,6 +40,8 @@ type BuildPayloadOptions struct {
 	SettingOverrides        map[string]any
 	NamePrefix              string
 	OverrideName            string
+	OverridePriority        *int64
+	OverrideWeight          *uint
 	SecurityGatewayProxy    bool
 	ManagedSocks5Proxy      bool
 	ClearProxy              bool
@@ -155,6 +158,17 @@ func ptrIntValue(p *int) int {
 	return *p
 }
 
+func isNoahAzureDelivery(downstream string, downstreamGroup string, channelType int) bool {
+	if downstream != "noahgrape" {
+		return false
+	}
+	if channelType == constant.ChannelTypeAzure {
+		return true
+	}
+	group := strings.ToLower(strings.TrimSpace(downstreamGroup))
+	return group == "azure" || strings.HasPrefix(group, "azure_") || strings.HasPrefix(group, "azure-")
+}
+
 // BuildPayload converts a master Channel row into a downstream POST /api/channel/ payload.
 func BuildPayload(row *model.Channel, downstreamGroup string, opts BuildPayloadOptions) (map[string]any, error) {
 	if row == nil {
@@ -172,6 +186,15 @@ func BuildPayload(row *model.Channel, downstreamGroup string, opts BuildPayloadO
 		return nil, newDispatchError("无法序列化渠道 setting")
 	}
 
+	priority := ptrInt64Value(row.Priority)
+	if opts.OverridePriority != nil {
+		priority = *opts.OverridePriority
+	}
+	weight := ptrUintValue(row.Weight)
+	if opts.OverrideWeight != nil {
+		weight = *opts.OverrideWeight
+	}
+
 	channelMap := map[string]any{
 		"type":                row.Type,
 		"key":                 row.Key,
@@ -179,8 +202,8 @@ func BuildPayload(row *model.Channel, downstreamGroup string, opts BuildPayloadO
 		"models":              row.Models,
 		"group":               downstreamGroup,
 		"groups":              []string{downstreamGroup},
-		"priority":            ptrInt64Value(row.Priority),
-		"weight":              ptrUintValue(row.Weight),
+		"priority":            priority,
+		"weight":              weight,
 		"auto_ban":            ptrIntValue(row.AutoBan),
 		"max_input_tokens":    0,
 		"base_url":            ptrStringValue(row.BaseURL),

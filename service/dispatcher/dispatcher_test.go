@@ -176,6 +176,173 @@ func TestBuildPayloadNoahAndManContracts(t *testing.T) {
 	assert.Equal(t, "", manSetting["proxy"])
 }
 
+func TestNoahAzureDeliveryPriorityAndWeightOverride(t *testing.T) {
+	t.Run("isNoahAzureDelivery classification", func(t *testing.T) {
+		cases := []struct {
+			downstream string
+			group      string
+			chType     int
+			want       bool
+		}{
+			{"noahgrape", "azure_eastus2", constant.ChannelTypeAzure, true},
+			{"noahgrape", "azure_swedencentral", constant.ChannelTypeAzure, true},
+			{"noahgrape", "azure_eastus", constant.ChannelTypeAzure, true},
+			{"noahgrape", "azure", constant.ChannelTypeAnthropic, true},
+			{"noahgrape", "azure-custom", constant.ChannelTypeAnthropic, true},
+			{"noahgrape", "anthropic", constant.ChannelTypeAnthropic, false},
+			{"noahgrape", "openai", constant.ChannelTypeOpenAI, false},
+			{"man", "azure_eastus2", constant.ChannelTypeAzure, false},
+			{"man", "azure", constant.ChannelTypeAnthropic, false},
+			{"shangliu", "azure高等级1026-美东2", constant.ChannelTypeAzure, false},
+		}
+		for _, tc := range cases {
+			assert.Equal(t, tc.want, isNoahAzureDelivery(tc.downstream, tc.group, tc.chType),
+				"downstream=%s group=%s type=%d", tc.downstream, tc.group, tc.chType)
+		}
+	})
+
+	t.Run("runner overrides priority and weight to 12/12 only for noahgrape azure deliveries", func(t *testing.T) {
+		setupDispatcherTestDB(t)
+		ratio_setting.UpdateGroupRatioByJSONString(`{"default":1,"noahgrape-azure_eastus2":1,"man-azure_eastus2":1,"noahgrape-azure":1,"man-azure":1,"noahgrape-anthropic":1}`)
+
+		type capturedPost struct {
+			Downstream string
+			Group      string
+			Priority   int64
+			Weight     uint
+		}
+		var mu sync.Mutex
+		var posts []capturedPost
+		nextID := 500
+
+		makeClient := func(dsName string) *DownstreamClient {
+			handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				defer mu.Unlock()
+				w.Header().Set("Content-Type", "application/json")
+				switch {
+				case r.Method == http.MethodGet && r.URL.Path == "/api/channel/search":
+					raw, _ := common.Marshal(map[string]any{"success": true, "data": map[string]any{"items": []any{}, "total": 0}})
+					_, _ = w.Write(raw)
+				case r.Method == http.MethodPost && r.URL.Path == "/api/channel/":
+					var body struct {
+						Channel struct {
+							Group    string `json:"group"`
+							Priority int64  `json:"priority"`
+							Weight   uint   `json:"weight"`
+						} `json:"channel"`
+					}
+					require.NoError(t, common.DecodeJson(r.Body, &body))
+					nextID++
+					posts = append(posts, capturedPost{
+						Downstream: dsName,
+						Group:      body.Channel.Group,
+						Priority:   body.Channel.Priority,
+						Weight:     body.Channel.Weight,
+					})
+					raw, _ := common.Marshal(map[string]any{"success": true, "data": map[string]any{"id": nextID}})
+					_, _ = w.Write(raw)
+				default:
+					http.NotFound(w, r)
+				}
+			})
+			return &DownstreamClient{
+				baseURL:        "http://mock-" + dsName + ".local",
+				authMode:       "token",
+				token:          "tok",
+				userID:         "1",
+				sendUserHeader: true,
+				httpClient: &http.Client{
+					Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+						rec := httptest.NewRecorder()
+						handler.ServeHTTP(rec, req)
+						resp := rec.Result()
+						if resp.Body == nil {
+							resp.Body = io.NopCloser(bytes.NewReader(nil))
+						}
+						return resp, nil
+					}),
+				},
+			}
+		}
+
+		cfg := model.DefaultDispatchConfig()
+		cfg.Enabled = true
+		cfg.RoutePrefixes = map[string]string{"noahgrape": "noahgrape", "man": "man"}
+		cfg.Downstreams = []model.DispatchDownstreamConfig{
+			{Name: "noahgrape", BaseURL: "http://mock-noahgrape.local", AuthMode: "token", Token: "t-noah", UserID: "1", SendUserHeader: true, Enabled: true, StatisticsMode: "none"},
+			{Name: "man", BaseURL: "http://mock-man.local", AuthMode: "token", Token: "t-man", UserID: "1", SendUserHeader: true, Enabled: true, StatisticsMode: "none"},
+		}
+		savedCfg, err := model.SaveDispatchConfig(cfg, false)
+		require.NoError(t, err)
+
+		require.NoError(t, model.DB.Create(&model.User{Id: 2, Username: "alice", Password: "p", AffCode: "a", Remark: "al"}).Error)
+
+		runner := NewRunner()
+		defer runner.closeClients()
+		runner.clients["noahgrape"] = makeClient("noahgrape")
+		runner.clients["man"] = makeClient("man")
+		require.NoError(t, runner.ensureInitialized())
+
+		p1 := int64(1)
+		w1 := uint(1)
+		p0 := int64(0)
+		w0 := uint(0)
+		emptySetting := `{}`
+		azCh := model.Channel{
+			CreatorId: 2,
+			Type:      constant.ChannelTypeAzure,
+			Status:    common.ChannelStatusEnabled,
+			Name:      "az-hi-tier",
+			Key:       "sk-az-test",
+			Models:    "gpt-5",
+			Group:     "default",
+			Priority:  &p1,
+			Weight:    &w1,
+			Setting:   &emptySetting,
+		}
+		require.NoError(t, model.DB.Create(&azCh).Error)
+
+		antCh := model.Channel{
+			CreatorId: 2,
+			Type:      constant.ChannelTypeAnthropic,
+			Status:    common.ChannelStatusEnabled,
+			Name:      "ant-az-host",
+			Key:       "sk-ant-test",
+			Models:    "claude-opus-4-6",
+			Group:     "default",
+			Priority:  &p0,
+			Weight:    &w0,
+			Setting:   &emptySetting,
+		}
+		require.NoError(t, model.DB.Create(&antCh).Error)
+
+		ctx := context.Background()
+		require.NoError(t, runner.Tick(ctx, savedCfg))
+		require.NoError(t, model.DB.Model(&model.Channel{}).Where("id = ?", azCh.Id).Update("group", "noahgrape-azure_eastus2,man-azure_eastus2").Error)
+		require.NoError(t, model.DB.Model(&model.Channel{}).Where("id = ?", antCh.Id).Update("group", "noahgrape-azure,man-azure,noahgrape-anthropic").Error)
+		require.NoError(t, runner.Tick(ctx, savedCfg))
+
+		mu.Lock()
+		defer mu.Unlock()
+		got := make(map[string]capturedPost, len(posts))
+		for _, p := range posts {
+			got[p.Downstream+":"+p.Group] = p
+		}
+		require.Len(t, got, 5)
+		assert.Equal(t, int64(12), got["noahgrape:azure_eastus2"].Priority)
+		assert.Equal(t, uint(12), got["noahgrape:azure_eastus2"].Weight)
+		assert.Equal(t, int64(12), got["noahgrape:azure"].Priority)
+		assert.Equal(t, uint(12), got["noahgrape:azure"].Weight)
+		assert.Equal(t, int64(0), got["noahgrape:anthropic"].Priority)
+		assert.Equal(t, uint(0), got["noahgrape:anthropic"].Weight)
+		assert.Equal(t, int64(1), got["man:azure_eastus2"].Priority)
+		assert.Equal(t, uint(1), got["man:azure_eastus2"].Weight)
+		assert.Equal(t, int64(0), got["man:azure"].Priority)
+		assert.Equal(t, uint(0), got["man:azure"].Weight)
+	})
+}
+
 func TestRunnerEndToEndDeliveryRepushBindingAndHealthLinkage(t *testing.T) {
 	setupDispatcherTestDB(t)
 	oldKeywords := operation_setting.AutomaticDisableKeywords
