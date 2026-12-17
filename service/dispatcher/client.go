@@ -1526,12 +1526,9 @@ func ProbeAzure(ctx context.Context, baseURL string, key string, modelName strin
 	var out AzureProbeResult
 	lowerModel := strings.ToLower(modelName)
 	useEmbeddings := strings.Contains(lowerModel, "embedding")
-	useResponses := !useEmbeddings && (strings.HasPrefix(lowerModel, "gpt-6.1-sol") || strings.HasPrefix(lowerModel, "gpt-6-sol") || strings.Contains(lowerModel, "codex"))
-	targetURL := fmt.Sprintf("%s/openai/deployments/%s/chat/completions?api-version=%s", strings.TrimRight(baseURL, "/"), url.PathEscape(modelName), url.QueryEscape(apiVersion))
+	targetURL := strings.TrimRight(baseURL, "/") + "/openai/v1/responses"
 	if useEmbeddings {
 		targetURL = fmt.Sprintf("%s/openai/deployments/%s/embeddings?api-version=%s", strings.TrimRight(baseURL, "/"), url.PathEscape(modelName), url.QueryEscape(apiVersion))
-	} else if useResponses {
-		targetURL = strings.TrimRight(baseURL, "/") + "/openai/v1/responses"
 	}
 	client, err := buildHTTPClient("", timeout, true)
 	if err != nil {
@@ -1540,53 +1537,39 @@ func ProbeAzure(ctx context.Context, baseURL string, key string, modelName strin
 	}
 	defer client.CloseIdleConnections()
 
-	fire := func(tokenParam string) (*http.Response, []byte, error) {
-		var payload map[string]any
-		if useEmbeddings {
-			payload = map[string]any{
-				"input": "hi",
-			}
-		} else if useResponses {
-			payload = map[string]any{
-				"model":             modelName,
-				"input":             []map[string]any{{"role": "user", "content": "hi"}},
-				"max_output_tokens": 64,
-			}
-		} else {
-			payload = map[string]any{
-				"messages": []map[string]any{{"role": "user", "content": "hi"}},
-				tokenParam: 64,
-			}
+	var payload map[string]any
+	if useEmbeddings {
+		payload = map[string]any{
+			"input": "hi",
 		}
-		raw, err := common.Marshal(payload)
-		if err != nil {
-			return nil, nil, err
+	} else {
+		payload = map[string]any{
+			"model":             modelName,
+			"input":             []map[string]any{{"role": "user", "content": "hi"}},
+			"max_output_tokens": 64,
 		}
-		reqCtx, cancel := context.WithTimeout(ctx, timeout)
-		defer cancel()
-		req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, targetURL, bytes.NewReader(raw))
-		if err != nil {
-			return nil, nil, err
-		}
-		req.Header.Set("api-key", key)
-		req.Header.Set("Content-Type", "application/json")
-		resp, err := client.Do(req)
-		if err != nil {
-			return nil, nil, err
-		}
-		defer resp.Body.Close()
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-		return resp, body, nil
 	}
-
-	resp, body, err := fire("max_completion_tokens")
-	if err == nil && !useEmbeddings && !useResponses && resp.StatusCode == http.StatusBadRequest && strings.Contains(string(body), "max_completion_tokens") {
-		resp, body, err = fire("max_tokens")
-	}
+	raw, err := common.Marshal(payload)
 	if err != nil {
 		out.Error = SafeFailure(err)
 		return out
 	}
+	reqCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, targetURL, bytes.NewReader(raw))
+	if err != nil {
+		out.Error = SafeFailure(err)
+		return out
+	}
+	req.Header.Set("api-key", key)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := client.Do(req)
+	if err != nil {
+		out.Error = SafeFailure(err)
+		return out
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	st := resp.StatusCode
 	out.Status = &st
 	out.Region = strings.ToLower(strings.Join(strings.Fields(resp.Header.Get("x-ms-region")), ""))

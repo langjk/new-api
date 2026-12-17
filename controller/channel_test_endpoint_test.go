@@ -17,11 +17,13 @@ func TestAutomaticChannelTestProtocol(t *testing.T) {
 	}{
 		{"azure sol61", 3, "gpt-6.1-sol", string(constant.EndpointTypeOpenAIResponse)},
 		{"azure sol6", 3, "gpt-6-sol", string(constant.EndpointTypeOpenAIResponse)},
+		{"azure astra63", 3, "gpt-6.3-astra", string(constant.EndpointTypeOpenAIResponse)},
 		{"openai sol61", 1, "gpt-6.1-sol", string(constant.EndpointTypeOpenAIResponse)},
 		{"aws claude", 33, "us.anthropic.claude-sonnet-4-6", string(constant.EndpointTypeAnthropic)},
 		{"aws nova", 33, "amazon.nova-pro-v1:0", ""},
 		{"anthropic", 14, "claude-opus-4-8", string(constant.EndpointTypeAnthropic)},
-		{"azure existing", 3, "gpt-4o", ""},
+		{"azure existing", 3, "gpt-4o", string(constant.EndpointTypeOpenAIResponse)},
+		{"azure embedding", 3, "text-embedding-3-large", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			channel := &model.Channel{Type: tc.provider}

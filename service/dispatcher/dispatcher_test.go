@@ -1582,10 +1582,10 @@ func TestAzureNewProbeAllModelsAnd24hRefresh(t *testing.T) {
 
 	// Verify all 4 unique models on newCh were probed via their proper endpoints.
 	mu.Lock()
-	assert.Equal(t, 3, probedPaths["/openai/deployments/gpt-5/chat/completions:gpt-5"]) // newCh gpt-5 + alias-gpt5 + refreshCh gpt-5
+	assert.Equal(t, 3, probedPaths["/openai/v1/responses:gpt-5"]) // newCh gpt-5 + alias-gpt5 + refreshCh gpt-5
 	assert.Equal(t, 1, probedPaths["/openai/v1/responses:gpt-5-codex"])
 	assert.Equal(t, 1, probedPaths["/openai/deployments/text-embedding-3-large/embeddings:text-embedding-3-large"])
-	assert.Equal(t, 1, probedPaths["/openai/deployments/gpt-5-mini/chat/completions:gpt-5-mini"])
+	assert.Equal(t, 1, probedPaths["/openai/v1/responses:gpt-5-mini"])
 	mu.Unlock()
 
 	var savedNew model.Channel
@@ -2537,7 +2537,13 @@ func TestAzureNewProbeAutoDisablePolicy(t *testing.T) {
 					_ = model.DB.Model(&model.Channel{}).Where("id = ?", channelID).Update("key", "az-rotated-key").Error
 				}
 				modelName := ""
-				if strings.HasPrefix(r.URL.Path, "/openai/deployments/") {
+				switch {
+				case r.URL.Path == "/openai/v1/responses":
+					body, _ := io.ReadAll(r.Body)
+					var req map[string]any
+					_ = common.Unmarshal(body, &req)
+					modelName, _ = req["model"].(string)
+				case strings.HasPrefix(r.URL.Path, "/openai/deployments/"):
 					rest := strings.TrimPrefix(r.URL.Path, "/openai/deployments/")
 					modelName, _, _ = strings.Cut(rest, "/")
 				}

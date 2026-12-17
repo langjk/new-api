@@ -49,14 +49,19 @@ func TestAzureTierStorage(t *testing.T) {
 			initial, err := model.GetAzureTierTable()
 			require.NoError(t, err)
 			require.Empty(t, initial.Revision)
-			found := false
+			found62, found63 := false, false
 			for _, row := range initial.Rows {
-				if row.Model == "gpt-6.2-astra" {
-					found = true
+				switch row.Model {
+				case "gpt-6.2-astra":
+					found62 = true
+					assert.Equal(t, []int64{250000, 1000000, 2500000, 7000000, 10000000, 15000000}, row.TPM)
+				case "gpt-6.3-astra":
+					found63 = true
 					assert.Equal(t, []int64{250000, 1000000, 2500000, 7000000, 10000000, 15000000}, row.TPM)
 				}
 			}
-			require.True(t, found)
+			require.True(t, found62)
+			require.True(t, found63)
 			edited := model.AzureTierTable{Rows: []model.AzureTierRow{{Model: " New-Model ", TPM: []int64{100, 200, 0, 400, 400, 600}}}}
 			saved, err := model.SaveAzureTierTable(edited)
 			require.NoError(t, err)

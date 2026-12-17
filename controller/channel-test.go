@@ -79,7 +79,13 @@ func normalizeChannelTestEndpoint(channel *model.Channel, endpointType string, m
 	if channel.Type == constant.ChannelTypeAws {
 		return normalized
 	}
-	if channel.Type == constant.ChannelTypeOpenAI || channel.Type == constant.ChannelTypeAzure || channel.Type == constant.ChannelTypeNewAPI {
+	if channel.Type == constant.ChannelTypeAzure {
+		if strings.Contains(lower, "embedding") || strings.Contains(lower, "embed") || strings.Contains(lower, "rerank") {
+			return normalized
+		}
+		return string(constant.EndpointTypeOpenAIResponse)
+	}
+	if channel.Type == constant.ChannelTypeOpenAI || channel.Type == constant.ChannelTypeNewAPI {
 		if strings.HasPrefix(lower, "gpt-6.1-sol") || strings.HasPrefix(lower, "gpt-6-sol") || strings.Contains(lower, "codex") {
 			return string(constant.EndpointTypeOpenAIResponse)
 		}
