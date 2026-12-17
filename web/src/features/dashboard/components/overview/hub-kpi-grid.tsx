@@ -49,11 +49,15 @@ interface HubKpiGridProps {
 }
 
 function CardJumpAction(props: {
-  target: 'channels' | 'totals' | 'audit' | 'dispatcher'
+  target: 'channels' | 'supply' | 'totals' | 'audit' | 'dispatcher'
   label: string
 }) {
   let linkElement = <Link to='/channels' />
-  if (props.target === 'totals') {
+  if (props.target === 'supply') {
+    linkElement = (
+      <Link to='/dashboard/$section' params={{ section: 'supply' }} />
+    )
+  } else if (props.target === 'totals') {
     linkElement = (
       <Link to='/dashboard/$section' params={{ section: 'totals' }} />
     )
@@ -100,17 +104,25 @@ export function HubKpiGrid(props: HubKpiGridProps) {
   const manualDisabledCount = channels?.manually_disabled ?? 0
   const azureTotal = channels?.azure_total ?? 0
   const azureProbed = channels?.azure_probed ?? 0
+  const addedToday = channels?.added_today ?? 0
+  const azureAddedToday = channels?.azure_added_today ?? 0
 
   const channelDetails: StatCardDetail[] = [
+    {
+      label: t('Added today'),
+      value:
+        azureAddedToday > 0
+          ? t('+{{total}} (Azure +{{azure}})', {
+              total: formatNumber(addedToday, locale),
+              azure: formatNumber(azureAddedToday, locale),
+            })
+          : `+${formatNumber(addedToday, locale)}`,
+      tone: addedToday > 0 ? 'success' : 'muted',
+    },
     {
       label: t('Auto-disabled'),
       value: formatNumber(autoDisabledCount, locale),
       tone: autoDisabledCount > 0 ? 'destructive' : 'success',
-    },
-    {
-      label: t('Pending group'),
-      value: formatNumber(stagingCount, locale),
-      tone: stagingCount > 0 ? 'warning' : 'muted',
     },
   ]
 
@@ -212,10 +224,11 @@ export function HubKpiGrid(props: HubKpiGridProps) {
             title={t('Channels active')}
             value={enabledTotalValue}
             description={t(
-              'Azure probed: {{probed}}/{{total}} · Dead: {{dead}}',
+              'Azure probed: {{probed}}/{{total}} · Pending: {{staging}} · Dead: {{dead}}',
               {
                 probed: formatNumber(azureProbed, locale),
                 total: formatNumber(azureTotal, locale),
+                staging: formatNumber(stagingCount, locale),
                 dead: formatNumber(deadCount, locale),
               }
             )}
@@ -224,7 +237,9 @@ export function HubKpiGrid(props: HubKpiGridProps) {
             iconTone='chart-1'
             details={channelDetails}
             loading={props.loading}
-            action={<CardJumpAction target='channels' label={t('Channels')} />}
+            action={
+              <CardJumpAction target='supply' label={t('Channel supply')} />
+            }
           />
         </StaggerItem>
 

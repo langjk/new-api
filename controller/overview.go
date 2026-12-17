@@ -30,6 +30,8 @@ type hubOverviewChannels struct {
 	Dead             int `json:"dead"`
 	AzureTotal       int `json:"azure_total"`
 	AzureProbed      int `json:"azure_probed"`
+	AddedToday       int `json:"added_today"`
+	AzureAddedToday  int `json:"azure_added_today"`
 }
 
 type hubOverviewChannelAlert struct {
@@ -170,6 +172,9 @@ func GetHubOverview(c *gin.Context) {
 
 	isRoot := role >= common.RoleRootUser
 	now := time.Now().Unix()
+	tzOffset := parseAnalyticsTimezoneOffset(c.Query("tz_offset"))
+	todayStart := startOfDayWithOffset(now, tzOffset)
+	todayEnd := todayStart + analyticsDaySeconds
 
 	cfg := model.DefaultDispatchConfig()
 	if model.DB != nil {
@@ -178,7 +183,7 @@ func GetHubOverview(c *gin.Context) {
 		}
 	}
 
-	channelsSummary, channelAlerts, err := loadOverviewChannels(isRoot, userID, cfg.UsageDeadGroup)
+	channelsSummary, channelAlerts, err := loadOverviewChannels(isRoot, userID, cfg.UsageDeadGroup, todayStart, todayEnd)
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -214,7 +219,7 @@ func GetHubOverview(c *gin.Context) {
 	})
 }
 
-func loadOverviewChannels(isRoot bool, userID int, deadGroup string) (hubOverviewChannels, []hubOverviewChannelAlert, error) {
+func loadOverviewChannels(isRoot bool, userID int, deadGroup string, todayStart, todayEnd int64) (hubOverviewChannels, []hubOverviewChannelAlert, error) {
 	var summary hubOverviewChannels
 	alerts := make([]hubOverviewChannelAlert, 0)
 	if model.DB == nil {
@@ -254,6 +259,13 @@ func loadOverviewChannels(isRoot bool, userID int, deadGroup string) (hubOvervie
 			}
 		}
 		isStaging := !isDead && !hasNonDefault
+
+		if row.CreatedTime >= todayStart && row.CreatedTime < todayEnd {
+			summary.AddedToday++
+			if row.Type == constant.ChannelTypeAzure {
+				summary.AzureAddedToday++
+			}
+		}
 
 		if row.Type == constant.ChannelTypeAzure {
 			summary.AzureTotal++

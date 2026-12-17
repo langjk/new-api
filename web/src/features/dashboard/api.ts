@@ -113,6 +113,10 @@ export async function getChannelUsageTotals(
   return response.data
 }
 
+function getLocalTimezoneOffsetSeconds(): number {
+  return -new Date().getTimezoneOffset() * 60
+}
+
 export interface SupplyAnalyticsSummary {
   total: number
   enabled: number
@@ -125,6 +129,11 @@ export interface SupplyAnalyticsSummary {
   azure_ptu: number
   added_in_window: number
   died_in_window: number
+  added_today: number
+  added_yesterday: number
+  azure_added_today: number
+  azure_added_yesterday: number
+  azure_added_in_window: number
 }
 
 export interface SupplySourceStat {
@@ -135,6 +144,21 @@ export interface SupplySourceStat {
   manually_disabled: number
   staging: number
   dead: number
+  added_today: number
+  added_in_window: number
+  used_quota: number
+}
+
+export interface SupplyChannelTypeStat {
+  type: number
+  total: number
+  enabled: number
+  auto_disabled: number
+  manually_disabled: number
+  staging: number
+  dead: number
+  added_today: number
+  added_in_window: number
   used_quota: number
 }
 
@@ -142,7 +166,12 @@ export interface SupplyAzureTierStat {
   tier: string
   total: number
   enabled: number
+  auto_disabled: number
+  manually_disabled: number
+  staging: number
   dead: number
+  added_today: number
+  added_in_window: number
 }
 
 export interface SupplyAzureRegionStat {
@@ -150,6 +179,61 @@ export interface SupplyAzureRegionStat {
   total: number
   enabled: number
   dead: number
+  added_today: number
+  added_in_window: number
+}
+
+export interface SupplyAzureTierCount {
+  tier: string
+  count: number
+}
+
+export interface SupplyTodayHourlyPoint {
+  hour_start: number
+  added: number
+  azure_added: number
+}
+
+export interface SupplyTodaySummary {
+  day_start: number
+  total: number
+  enabled: number
+  auto_disabled: number
+  manually_disabled: number
+  staging: number
+  dead: number
+  yesterday_total: number
+  azure_total: number
+  azure_enabled: number
+  azure_auto_disabled: number
+  azure_manually_disabled: number
+  azure_staging: number
+  azure_dead: number
+  azure_probed: number
+  azure_ptu: number
+  azure_unprobed: number
+  azure_yesterday_total: number
+  by_type: SupplyChannelTypeStat[]
+  azure_tiers: SupplyAzureTierStat[]
+  azure_regions: SupplyAzureRegionStat[]
+  hourly: SupplyTodayHourlyPoint[]
+}
+
+export interface SupplyCreatorStat {
+  owner_id: number
+  username: string
+  parent_username?: string
+  total: number
+  enabled: number
+  auto_disabled: number
+  manually_disabled: number
+  staging: number
+  dead: number
+  added_today: number
+  added_in_window: number
+  azure_total: number
+  azure_added_today: number
+  azure_tiers_today: SupplyAzureTierCount[]
 }
 
 export interface SupplyBanReasonStat {
@@ -161,6 +245,7 @@ export interface SupplyBanReasonStat {
 export interface SupplyLifecyclePoint {
   day_start: number
   added: number
+  azure_added: number
   dead: number
 }
 
@@ -168,10 +253,14 @@ export interface HubSupplyAnalyticsData {
   scope: 'all' | 'own'
   days: number
   generated_at: number
+  today_start: number
   summary: SupplyAnalyticsSummary
+  today: SupplyTodaySummary
+  by_type: SupplyChannelTypeStat[]
   by_source: SupplySourceStat[]
   azure_tiers: SupplyAzureTierStat[]
   azure_regions: SupplyAzureRegionStat[]
+  by_creator: SupplyCreatorStat[]
   ban_reasons: SupplyBanReasonStat[]
   lifecycle_trend: SupplyLifecyclePoint[]
 }
@@ -182,7 +271,10 @@ export async function getHubSupplyAnalytics(days: number, signal?: AbortSignal) 
     message?: string
     quota_per_unit?: number
     data?: HubSupplyAnalyticsData
-  }>('/api/data/supply-analytics', { params: { days }, signal })
+  }>('/api/data/supply-analytics', {
+    params: { days, tz_offset: getLocalTimezoneOffsetSeconds() },
+    signal,
+  })
   return response.data
 }
 
@@ -296,6 +388,8 @@ export interface HubOverviewChannels {
   dead: number
   azure_total: number
   azure_probed: number
+  added_today?: number
+  azure_added_today?: number
 }
 
 export interface HubOverviewChannelAlert {
@@ -415,6 +509,9 @@ export async function getHubOverview(signal?: AbortSignal) {
     success: boolean
     message?: string
     data?: HubOverviewData
-  }>('/api/data/overview', { signal })
+  }>('/api/data/overview', {
+    params: { tz_offset: getLocalTimezoneOffsetSeconds() },
+    signal,
+  })
   return response.data
 }

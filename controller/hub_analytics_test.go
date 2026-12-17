@@ -142,6 +142,140 @@ func TestGetHubSupplyAnalyticsScopingAndAggregations(t *testing.T) {
 	assert.Len(t, rootResp.Data.BanReasons, 2)
 }
 
+func TestGetHubSupplyAnalyticsTodayAndFineGrainedBreakdowns(t *testing.T) {
+	db := setupHubAnalyticsTestDB(t)
+	now := time.Now().Unix()
+	const tzOffset = int64(8 * 3600)
+	todayStart := startOfDayWithOffset(now, tzOffset)
+	yesterdayStart := todayStart - analyticsDaySeconds
+
+	require.NoError(t, db.Create(&model.User{Id: 10, Username: "sup-alpha", Password: "x", Role: common.RoleAdminUser, AffCode: "supalpha"}).Error)
+	require.NoError(t, db.Create(&model.User{Id: 11, Username: "sup-alpha-sub", Password: "x", Role: common.RoleAdminUser, ParentId: 10, AffCode: "supalphasub"}).Error)
+	require.NoError(t, db.Create(&model.User{Id: 20, Username: "sup-beta", Password: "x", Role: common.RoleAdminUser, AffCode: "supbeta"}).Error)
+
+	azureBase := "https://demo.openai.azure.com"
+	claudeAzureBase := "https://demo.services.ai.azure.com"
+	azureMetaT5 := `[{"model":"gpt-4o","tier":5,"region":"eastus2"}]`
+	azureMetaT2 := `[{"model":"gpt-4o","tier":2,"region":"swedencentral"}]`
+	azureMetaPTU := `[{"model":"gpt-4o","offer":"ptum","region":"eastus2"}]`
+
+	channels := []model.Channel{
+		// Today (UTC+8)
+		{Id: 101, Name: "today-az-t5", Type: constant.ChannelTypeAzure, BaseURL: &azureBase, Status: common.ChannelStatusEnabled, Group: "prod", CreatedTime: todayStart + 3600, UsedQuota: 100, AzureMeta: &azureMetaT5, CreatorId: 10},
+		{Id: 102, Name: "today-az-ptu-staging", Type: constant.ChannelTypeAzure, BaseURL: &azureBase, Status: common.ChannelStatusEnabled, Group: "default", CreatedTime: todayStart + 3600 + 300, UsedQuota: 200, AzureMeta: &azureMetaPTU, CreatorId: 11},
+		{Id: 103, Name: "today-az-unprobed-auto", Type: constant.ChannelTypeAzure, BaseURL: &azureBase, Status: common.ChannelStatusAutoDisabled, Group: "prod", CreatedTime: todayStart + 7200, UsedQuota: 0, CreatorId: 20},
+		{Id: 104, Name: "today-openai", Type: constant.ChannelTypeOpenAI, Status: common.ChannelStatusEnabled, Group: "prod", CreatedTime: todayStart + 7200 + 60, UsedQuota: 50, CreatorId: 20},
+		{Id: 105, Name: "today-claude-azure", Type: constant.ChannelTypeAnthropic, BaseURL: &claudeAzureBase, Status: common.ChannelStatusManuallyDisabled, Group: "prod", CreatedTime: todayStart + 10800, UsedQuota: 0, CreatorId: 10},
+		// Yesterday (UTC+8)
+		{Id: 106, Name: "yesterday-az-t2", Type: constant.ChannelTypeAzure, BaseURL: &azureBase, Status: common.ChannelStatusEnabled, Group: "prod", CreatedTime: yesterdayStart + 1800, UsedQuota: 300, AzureMeta: &azureMetaT2, CreatorId: 10},
+		{Id: 107, Name: "yesterday-openai-dead", Type: constant.ChannelTypeOpenAI, Status: common.ChannelStatusAutoDisabled, Group: "已死", CreatedTime: yesterdayStart + 3600, UsedQuota: 400, CreatorId: 20},
+	}
+	for i := range channels {
+		require.NoError(t, db.Create(&channels[i]).Error)
+	}
+
+	// Root request with UTC+8 tz_offset.
+	recRoot := httptest.NewRecorder()
+	ctxRoot, _ := gin.CreateTestContext(recRoot)
+	ctxRoot.Set("role", common.RoleRootUser)
+	ctxRoot.Set("id", 1)
+	ctxRoot.Request = httptest.NewRequest(http.MethodGet, fmt.Sprintf("/api/data/supply-analytics?days=7&tz_offset=%d", tzOffset), nil)
+	GetHubSupplyAnalytics(ctxRoot)
+	require.Equal(t, http.StatusOK, recRoot.Code)
+
+	var rootResp struct {
+		Success bool                      `json:"success"`
+		Data    hubSupplyAnalyticsPayload `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(recRoot.Body.Bytes(), &rootResp))
+	require.True(t, rootResp.Success)
+
+	data := rootResp.Data
+	assert.Equal(t, todayStart, data.TodayStart)
+	assert.Equal(t, 5, data.Summary.AddedToday)
+	assert.Equal(t, 2, data.Summary.AddedYesterday)
+	assert.Equal(t, 3, data.Summary.AzureAddedToday)
+	assert.Equal(t, 1, data.Summary.AzureAddedYesterday)
+	assert.Equal(t, 4, data.Summary.AzureAddedInWindow)
+
+	assert.Equal(t, 5, data.Today.Total)
+	assert.Equal(t, 3, data.Today.Enabled)
+	assert.Equal(t, 1, data.Today.Staging)
+	assert.Equal(t, 1, data.Today.AutoDisabled)
+	assert.Equal(t, 1, data.Today.ManuallyDisabled)
+	assert.Equal(t, 2, data.Today.YesterdayTotal)
+	assert.Equal(t, 3, data.Today.AzureTotal)
+	assert.Equal(t, 2, data.Today.AzureEnabled)
+	assert.Equal(t, 1, data.Today.AzureStaging)
+	assert.Equal(t, 1, data.Today.AzureAutoDisabled)
+	assert.Equal(t, 2, data.Today.AzureProbed)
+	assert.Equal(t, 1, data.Today.AzurePTU)
+	assert.Equal(t, 1, data.Today.AzureUnprobed)
+	assert.Equal(t, 1, data.Today.AzureYesterdayTotal)
+
+	// Hourly buckets align with todayStart (UTC+8).
+	require.Len(t, data.Today.Hourly, 24)
+	assert.Equal(t, 2, data.Today.Hourly[1].Added)
+	assert.Equal(t, 2, data.Today.Hourly[1].AzureAdded)
+	assert.Equal(t, 2, data.Today.Hourly[2].Added)
+	assert.Equal(t, 1, data.Today.Hourly[2].AzureAdded)
+	assert.Equal(t, 1, data.Today.Hourly[3].Added)
+	assert.Equal(t, 0, data.Today.Hourly[3].AzureAdded)
+
+	// Today's channel types: Azure (3), OpenAI (1), Anthropic (1).
+	require.Len(t, data.Today.ByType, 3)
+	assert.Equal(t, constant.ChannelTypeAzure, data.Today.ByType[0].Type)
+	assert.Equal(t, 3, data.Today.ByType[0].Total)
+
+	// Today's Azure tiers: PTU (1), T5 (1), unprobed (1).
+	require.Len(t, data.Today.AzureTiers, 3)
+	assert.Equal(t, "PTU", data.Today.AzureTiers[0].Tier)
+	assert.Equal(t, 1, data.Today.AzureTiers[0].Total)
+	assert.Equal(t, 1, data.Today.AzureTiers[0].Staging)
+	assert.Equal(t, "T5", data.Today.AzureTiers[1].Tier)
+	assert.Equal(t, 1, data.Today.AzureTiers[1].Enabled)
+	assert.Equal(t, "unprobed", data.Today.AzureTiers[2].Tier)
+	assert.Equal(t, 1, data.Today.AzureTiers[2].AutoDisabled)
+
+	// Root creator rollup merges sub-account 11 into parent supplier 10 ("sup-alpha").
+	require.Len(t, data.ByCreator, 2)
+	assert.Equal(t, "sup-alpha", data.ByCreator[0].Username)
+	assert.Equal(t, 3, data.ByCreator[0].AddedToday)
+	assert.Equal(t, 2, data.ByCreator[0].AzureAddedToday)
+	assert.Equal(t, []supplyAzureTierCount{{Tier: "PTU", Count: 1}, {Tier: "T5", Count: 1}}, data.ByCreator[0].AzureTiersToday)
+	assert.Equal(t, "sup-beta", data.ByCreator[1].Username)
+	assert.Equal(t, 2, data.ByCreator[1].AddedToday)
+	assert.Equal(t, 1, data.ByCreator[1].AzureAddedToday)
+
+	// Supplier (id=10) only sees own + sub-account 11 separately, never sup-beta.
+	recSup := httptest.NewRecorder()
+	ctxSup, _ := gin.CreateTestContext(recSup)
+	ctxSup.Set("role", common.RoleAdminUser)
+	ctxSup.Set("id", 10)
+	ctxSup.Request = httptest.NewRequest(http.MethodGet, fmt.Sprintf("/api/data/supply-analytics?days=7&tz_offset=%d", tzOffset), nil)
+	GetHubSupplyAnalytics(ctxSup)
+	require.Equal(t, http.StatusOK, recSup.Code)
+
+	var supResp struct {
+		Success bool                      `json:"success"`
+		Data    hubSupplyAnalyticsPayload `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(recSup.Body.Bytes(), &supResp))
+	require.True(t, supResp.Success)
+	assert.Equal(t, 3, supResp.Data.Today.Total)
+	assert.Equal(t, 2, supResp.Data.Today.AzureTotal)
+	require.Len(t, supResp.Data.ByCreator, 2)
+	assert.Equal(t, "sup-alpha", supResp.Data.ByCreator[0].Username)
+	assert.Equal(t, "sup-alpha-sub", supResp.Data.ByCreator[1].Username)
+	assert.NotContains(t, recSup.Body.String(), "sup-beta")
+
+	// Lifecycle trend tracks Azure additions per day.
+	lastDay := data.LifecycleTrend[len(data.LifecycleTrend)-1]
+	assert.Equal(t, todayStart, lastDay.DayStart)
+	assert.Equal(t, 5, lastDay.Added)
+	assert.Equal(t, 3, lastDay.AzureAdded)
+}
+
 func TestGetHubDispatchAnalyticsRootOnlyAndMetrics(t *testing.T) {
 	db := setupHubAnalyticsTestDB(t)
 	now := time.Now().Unix()

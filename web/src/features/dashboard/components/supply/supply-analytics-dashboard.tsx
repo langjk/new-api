@@ -20,8 +20,6 @@ import { useQuery } from '@tanstack/react-query'
 import {
   AlertTriangle,
   Cloud,
-  Globe,
-  Layers,
   RadioTower,
   RotateCw,
   ShieldAlert,
@@ -34,7 +32,6 @@ import { StaticDataTable } from '@/components/data-table'
 import { EmptyState } from '@/components/empty-state'
 import { ErrorState } from '@/components/error-state'
 import { LoadingState } from '@/components/loading-state'
-import { StatusBadge } from '@/components/status-badge'
 import { Button } from '@/components/ui/button'
 import { IconBadge } from '@/components/ui/icon-badge'
 import { toIntlLocale } from '@/i18n/languages'
@@ -51,6 +48,10 @@ import {
 } from '../ui/analytics-bar-chart'
 import { PanelWrapper } from '../ui/panel-wrapper'
 import { StatCard, type StatCardDetail } from '../ui/stat-card'
+import { AzureBreakdownSection } from './azure-breakdown-section'
+import { ChannelTypeInventoryPanel } from './channel-type-inventory-panel'
+import { CreatorSupplyPanel } from './creator-supply-panel'
+import { TodayAdditionsSection } from './today-additions-section'
 
 const SUPPLY_WINDOW_OPTIONS = [
   { days: 7, labelKey: '7 Days' },
@@ -82,7 +83,8 @@ export function SupplyAnalyticsDashboard() {
     meta: { errorToast: false },
   })
 
-  const addedLabel = t('Added channels')
+  const addedAzureLabel = t('Added (Azure)')
+  const addedOtherLabel = t('Added (Other)')
   const deadLabel = t('Marked dead')
 
   const lifecycleChartData = useMemo<AnalyticsBarPoint[]>(() => {
@@ -90,11 +92,13 @@ export function SupplyAnalyticsDashboard() {
     const rows: AnalyticsBarPoint[] = []
     for (const point of points) {
       const label = formatChartTime(point.day_start, 'day')
-      rows.push({ time: label, series: addedLabel, value: point.added })
+      const otherAdded = Math.max(0, point.added - point.azure_added)
+      rows.push({ time: label, series: addedAzureLabel, value: point.azure_added })
+      rows.push({ time: label, series: addedOtherLabel, value: otherAdded })
       rows.push({ time: label, series: deadLabel, value: point.dead })
     }
     return rows
-  }, [addedLabel, deadLabel, query.data])
+  }, [addedAzureLabel, addedOtherLabel, deadLabel, query.data])
 
   const hasLifecycleActivity = useMemo(
     () =>
@@ -185,19 +189,14 @@ export function SupplyAnalyticsDashboard() {
       tone: 'success',
     },
     {
-      label: t('Marked dead'),
-      value: formatNumber(summary.died_in_window, locale),
-      tone: summary.died_in_window > 0 ? 'destructive' : 'muted',
+      label: t('Azure added'),
+      value: `+${formatNumber(summary.azure_added_in_window, locale)}`,
+      tone: 'default',
     },
   ]
 
-  const maxTierTotal = Math.max(
-    1,
-    ...data.azure_tiers.map((tier) => tier.total)
-  )
-
   return (
-    <div className='min-w-0 space-y-4'>
+    <div className='min-w-0 space-y-5'>
       {/* Toolbar */}
       <div className='flex flex-wrap items-center justify-between gap-2'>
         <div className='flex flex-wrap items-center gap-2'>
@@ -240,57 +239,92 @@ export function SupplyAnalyticsDashboard() {
         </Button>
       </div>
 
-      {/* KPI Grid */}
-      <div className='grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4'>
-        <div className='bg-card rounded-2xl border p-4 shadow-xs'>
-          <StatCard
-            title={t('Channels active')}
-            value={`${formatNumber(summary.enabled, locale)} / ${formatNumber(summary.total, locale)}`}
-            description={t('{{pct}}% of total channels enabled', {
-              pct: formatNumber(enabledPct, locale),
-            })}
-            icon={RadioTower}
-            tone='accent-1'
-            iconTone='chart-1'
-            details={activeDetails}
-          />
+      {/* Today's New Channels Spotlight */}
+      <TodayAdditionsSection today={data.today} />
+
+      {/* Overall Inventory KPI Grid */}
+      <section className='space-y-3' aria-label={t('Overall channel inventory')}>
+        <h3 className='text-sm font-semibold'>
+          {t('Overall channel inventory')}
+        </h3>
+        <div className='grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4'>
+          <div className='bg-card rounded-2xl border p-4 shadow-xs'>
+            <StatCard
+              title={t('Channels active')}
+              value={`${formatNumber(summary.enabled, locale)} / ${formatNumber(summary.total, locale)}`}
+              description={t('{{pct}}% of total channels enabled', {
+                pct: formatNumber(enabledPct, locale),
+              })}
+              icon={RadioTower}
+              tone='accent-1'
+              iconTone='chart-1'
+              details={activeDetails}
+            />
+          </div>
+          <div className='bg-card rounded-2xl border p-4 shadow-xs'>
+            <StatCard
+              title={t('Pending & dead channels')}
+              value={formatNumber(summary.staging + summary.dead, locale)}
+              description={t('Awaiting dispatch grouping or finalized as dead')}
+              icon={AlertTriangle}
+              tone='accent-2'
+              iconTone={summary.staging > 0 ? 'warning' : 'chart-2'}
+              details={queueDeadDetails}
+            />
+          </div>
+          <div className='bg-card rounded-2xl border p-4 shadow-xs'>
+            <StatCard
+              title={t('Azure probe coverage')}
+              value={`${formatNumber(summary.azure_probed, locale)} / ${formatNumber(summary.azure_total, locale)}`}
+              description={t('Azure channels with tier or region metadata')}
+              icon={Cloud}
+              tone='accent-3'
+              iconTone='info'
+              details={azureDetails}
+            />
+          </div>
+          <div className='bg-card rounded-2xl border p-4 shadow-xs'>
+            <StatCard
+              title={t('Net channel change')}
+              value={netDeltaDisplay}
+              description={t(
+                'Added minus marked dead ({{dead}}) in the last {{days}} days',
+                {
+                  dead: formatNumber(summary.died_in_window, locale),
+                  days: formatNumber(days, locale),
+                }
+              )}
+              icon={TrendingUp}
+              tone='accent-1'
+              iconTone={netDelta >= 0 ? 'success' : 'destructive'}
+              details={turnoverDetails}
+            />
+          </div>
         </div>
-        <div className='bg-card rounded-2xl border p-4 shadow-xs'>
-          <StatCard
-            title={t('Pending & dead channels')}
-            value={formatNumber(summary.staging + summary.dead, locale)}
-            description={t('Awaiting dispatch grouping or finalized as dead')}
-            icon={AlertTriangle}
-            tone='accent-2'
-            iconTone={summary.staging > 0 ? 'warning' : 'chart-2'}
-            details={queueDeadDetails}
-          />
-        </div>
-        <div className='bg-card rounded-2xl border p-4 shadow-xs'>
-          <StatCard
-            title={t('Azure probe coverage')}
-            value={`${formatNumber(summary.azure_probed, locale)} / ${formatNumber(summary.azure_total, locale)}`}
-            description={t('Azure channels with tier or region metadata')}
-            icon={Cloud}
-            tone='accent-3'
-            iconTone='info'
-            details={azureDetails}
-          />
-        </div>
-        <div className='bg-card rounded-2xl border p-4 shadow-xs'>
-          <StatCard
-            title={t('Net channel change')}
-            value={netDeltaDisplay}
-            description={t('Added minus marked dead in the last {{days}} days', {
-              days: formatNumber(days, locale),
-            })}
-            icon={TrendingUp}
-            tone='accent-1'
-            iconTone={netDelta >= 0 ? 'success' : 'destructive'}
-            details={turnoverDetails}
-          />
-        </div>
-      </div>
+      </section>
+
+      {/* Fine-Grained Inventory by Type & Source */}
+      <ChannelTypeInventoryPanel
+        byType={data.by_type}
+        bySource={data.by_source}
+        totalChannels={summary.total}
+        days={days}
+        formatMoney={formatMoney}
+      />
+
+      {/* Azure Tiers & Regions */}
+      <AzureBreakdownSection
+        azureTiers={data.azure_tiers}
+        azureRegions={data.azure_regions}
+        days={days}
+      />
+
+      {/* Supplier / Account Breakdown */}
+      <CreatorSupplyPanel
+        creators={data.by_creator}
+        scope={data.scope}
+        days={days}
+      />
 
       {/* Added vs Dead Trend */}
       <AnalyticsBarChart
@@ -303,222 +337,16 @@ export function SupplyAnalyticsDashboard() {
           </span>
         }
         description={t(
-          'Daily newly uploaded channels compared against channels marked dead'
+          'Daily newly uploaded Azure and other channels compared against channels marked dead'
         )}
         data={lifecycleChartData}
-        seriesOrder={[addedLabel, deadLabel]}
-        colors={['#10b981', '#ef4444']}
+        seriesOrder={[addedAzureLabel, addedOtherLabel, deadLabel]}
+        colors={['#3b82f6', '#10b981', '#ef4444']}
         stacked={false}
         empty={!hasLifecycleActivity}
         emptyMessage={t('No channel additions or deaths recorded in this window')}
         heightClassName='h-64'
       />
-
-      {/* Source Breakdown */}
-      <PanelWrapper
-        title={
-          <span className='flex items-center gap-2'>
-            <IconBadge tone='chart-2' size='sm'>
-              <Layers />
-            </IconBadge>
-            <span>{t('Inventory by channel source')}</span>
-          </span>
-        }
-        description={t(
-          'Channel availability, status breakdown, and cumulative usage per source'
-        )}
-        empty={data.by_source.length === 0}
-        emptyMessage={t('No channels found')}
-        height='h-40'
-      >
-        <StaticDataTable
-          data={data.by_source}
-          getRowKey={(row) => row.source}
-          tableProps={{ 'aria-label': t('Inventory by channel source') }}
-          tableClassName='min-w-[680px]'
-          emptyContent={<EmptyState title={t('No data available')} />}
-          columns={[
-            {
-              id: 'source',
-              header: t('Channel source'),
-              cell: (row) => (
-                <span className='font-mono text-xs font-medium'>
-                  {row.source}
-                </span>
-              ),
-            },
-            {
-              id: 'total',
-              header: t('Total'),
-              className: 'text-right',
-              cellClassName: 'text-right tabular-nums',
-              cell: (row) => formatNumber(row.total, locale),
-            },
-            {
-              id: 'enabled',
-              header: t('Enabled'),
-              className: 'text-right',
-              cellClassName: 'text-right text-success font-medium tabular-nums',
-              cell: (row) => formatNumber(row.enabled, locale),
-            },
-            {
-              id: 'auto_disabled',
-              header: t('Auto-disabled'),
-              className: 'text-right',
-              cellClassName: 'text-right text-destructive tabular-nums',
-              cell: (row) => formatNumber(row.auto_disabled, locale),
-            },
-            {
-              id: 'staging',
-              header: t('Pending group'),
-              className: 'text-right',
-              cellClassName: 'text-right text-warning tabular-nums',
-              cell: (row) => formatNumber(row.staging, locale),
-            },
-            {
-              id: 'dead',
-              header: t('Dead / settled'),
-              className: 'text-right',
-              cellClassName: 'text-muted-foreground text-right tabular-nums',
-              cell: (row) => formatNumber(row.dead, locale),
-            },
-            {
-              id: 'used_quota',
-              header: t('Cumulative consumption'),
-              className: 'text-right',
-              cellClassName: 'text-right whitespace-nowrap tabular-nums',
-              cell: (row) => formatMoney(row.used_quota),
-            },
-          ]}
-        />
-      </PanelWrapper>
-
-      {/* Azure Tiers & Regions */}
-      <div className='grid grid-cols-1 gap-4 xl:grid-cols-2'>
-        <PanelWrapper
-          title={
-            <span className='flex items-center gap-2'>
-              <IconBadge tone='info' size='sm'>
-                <Cloud />
-              </IconBadge>
-              <span>{t('Azure tier distribution')}</span>
-            </span>
-          }
-          description={t(
-            'Probed Azure tier and PTU breakdown across active and dead channels'
-          )}
-          empty={data.azure_tiers.length === 0}
-          emptyMessage={t('No Azure channels available')}
-          height='h-48'
-        >
-          <div className='space-y-3'>
-            {data.azure_tiers.map((tier) => {
-              const widthPct = Math.max(
-                4,
-                Math.round((tier.total / maxTierTotal) * 100)
-              )
-              const enabledWidthPct =
-                tier.total > 0
-                  ? Math.round((tier.enabled / tier.total) * 100)
-                  : 0
-              const tierLabel =
-                tier.tier === 'unprobed' ? t('Unprobed') : tier.tier
-              let tierVariant: 'info' | 'neutral' | 'success' = 'success'
-              if (tier.tier === 'PTU') {
-                tierVariant = 'info'
-              } else if (tier.tier === 'unprobed') {
-                tierVariant = 'neutral'
-              }
-              return (
-                <div key={tier.tier} className='space-y-1'>
-                  <div className='flex items-center justify-between gap-2 text-xs'>
-                    <div className='flex items-center gap-2'>
-                      <StatusBadge
-                        label={tierLabel}
-                        variant={tierVariant}
-                        copyable={false}
-                      />
-                      <span className='text-muted-foreground tabular-nums'>
-                        {t('Enabled')}: {formatNumber(tier.enabled, locale)} ·{' '}
-                        {t('Dead / settled')}: {formatNumber(tier.dead, locale)}
-                      </span>
-                    </div>
-                    <span className='font-mono font-semibold tabular-nums'>
-                      {formatNumber(tier.total, locale)}
-                    </span>
-                  </div>
-                  <div className='bg-muted/60 h-2 w-full overflow-hidden rounded-full'>
-                    <div
-                      className='bg-primary/25 h-full overflow-hidden rounded-full'
-                      style={{ width: `${widthPct}%` }}
-                    >
-                      <div
-                        className='bg-success h-full rounded-full'
-                        style={{ width: `${enabledWidthPct}%` }}
-                      />
-                    </div>
-                  </div>
-                </div>
-              )
-            })}
-          </div>
-        </PanelWrapper>
-
-        <PanelWrapper
-          title={
-            <span className='flex items-center gap-2'>
-              <IconBadge tone='chart-3' size='sm'>
-                <Globe />
-              </IconBadge>
-              <span>{t('Azure region distribution')}</span>
-            </span>
-          }
-          description={t('Top Azure regions discovered by channel probing')}
-          empty={data.azure_regions.length === 0}
-          emptyMessage={t('No Azure region metadata available')}
-          height='h-48'
-        >
-          <StaticDataTable
-            data={data.azure_regions}
-            getRowKey={(row) => row.region}
-            tableProps={{ 'aria-label': t('Azure region distribution') }}
-            tableClassName='min-w-[360px]'
-            emptyContent={<EmptyState title={t('No data available')} />}
-            columns={[
-              {
-                id: 'region',
-                header: t('Region'),
-                cell: (row) => (
-                  <span className='font-mono text-xs font-medium'>
-                    {row.region}
-                  </span>
-                ),
-              },
-              {
-                id: 'total',
-                header: t('Total'),
-                className: 'text-right',
-                cellClassName: 'text-right tabular-nums',
-                cell: (row) => formatNumber(row.total, locale),
-              },
-              {
-                id: 'enabled',
-                header: t('Enabled'),
-                className: 'text-right',
-                cellClassName: 'text-right text-success tabular-nums',
-                cell: (row) => formatNumber(row.enabled, locale),
-              },
-              {
-                id: 'dead',
-                header: t('Dead / settled'),
-                className: 'text-right',
-                cellClassName: 'text-muted-foreground text-right tabular-nums',
-                cell: (row) => formatNumber(row.dead, locale),
-              },
-            ]}
-          />
-        </PanelWrapper>
-      </div>
 
       {/* Ban Reasons Ranking */}
       <PanelWrapper
