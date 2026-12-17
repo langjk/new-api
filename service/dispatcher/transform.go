@@ -169,6 +169,22 @@ func isNoahAzureDelivery(downstream string, downstreamGroup string, channelType 
 	return group == "azure" || strings.HasPrefix(group, "azure_") || strings.HasPrefix(group, "azure-")
 }
 
+func noahAzureDeliveryOverrides(downstream string, downstreamGroup string, channelType int, azureMeta *string) (*int64, *uint) {
+	if !isNoahAzureDelivery(downstream, downstreamGroup, channelType) {
+		return nil, nil
+	}
+	tier := model.ParseAzureMinTier(azureMeta)
+	if tier == nil || *tier < 3 {
+		return nil, nil
+	}
+	priority := int64(12)
+	weight := uint(8)
+	if *tier >= 4 {
+		weight = 12
+	}
+	return &priority, &weight
+}
+
 // BuildPayload converts a master Channel row into a downstream POST /api/channel/ payload.
 func BuildPayload(row *model.Channel, downstreamGroup string, opts BuildPayloadOptions) (map[string]any, error) {
 	if row == nil {

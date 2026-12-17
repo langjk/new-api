@@ -1187,14 +1187,7 @@ func (r *Runner) deliverCreate(ctx context.Context, cfg model.DispatchConfig, ds
 			delete(settingOverrides, "proxy")
 		}
 
-		var overridePriority *int64
-		var overrideWeight *uint
-		if isNoahAzureDelivery(item.Downstream, item.DownstreamGroup, row.Type) {
-			priority := int64(12)
-			weight := uint(12)
-			overridePriority = &priority
-			overrideWeight = &weight
-		}
+		overridePriority, overrideWeight := noahAzureDeliveryOverrides(item.Downstream, item.DownstreamGroup, row.Type, row.AzureMeta)
 
 		payload, pErr := BuildPayload(row, item.DownstreamGroup, BuildPayloadOptions{
 			SettingOverrides:        settingOverrides,

@@ -177,37 +177,52 @@ func TestBuildPayloadNoahAndManContracts(t *testing.T) {
 }
 
 func TestNoahAzureDeliveryPriorityAndWeightOverride(t *testing.T) {
-	t.Run("isNoahAzureDelivery classification", func(t *testing.T) {
+	t.Run("noahAzureDeliveryOverrides by tier", func(t *testing.T) {
+		meta := func(s string) *string { return &s }
+		p12 := int64(12)
+		w8 := uint(8)
+		w12 := uint(12)
 		cases := []struct {
-			downstream string
-			group      string
-			chType     int
-			want       bool
+			name         string
+			downstream   string
+			group        string
+			chType       int
+			azureMeta    *string
+			wantPriority *int64
+			wantWeight   *uint
 		}{
-			{"noahgrape", "azure_eastus2", constant.ChannelTypeAzure, true},
-			{"noahgrape", "azure_swedencentral", constant.ChannelTypeAzure, true},
-			{"noahgrape", "azure_eastus", constant.ChannelTypeAzure, true},
-			{"noahgrape", "azure", constant.ChannelTypeAnthropic, true},
-			{"noahgrape", "azure-custom", constant.ChannelTypeAnthropic, true},
-			{"noahgrape", "anthropic", constant.ChannelTypeAnthropic, false},
-			{"noahgrape", "openai", constant.ChannelTypeOpenAI, false},
-			{"man", "azure_eastus2", constant.ChannelTypeAzure, false},
-			{"man", "azure", constant.ChannelTypeAnthropic, false},
-			{"shangliu", "azure高等级1026-美东2", constant.ChannelTypeAzure, false},
+			{"nil meta keeps default", "noahgrape", "azure_eastus2", constant.ChannelTypeAzure, nil, nil, nil},
+			{"anthropic azure without meta keeps default", "noahgrape", "azure", constant.ChannelTypeAnthropic, nil, nil, nil},
+			{"tier 1 keeps default", "noahgrape", "azure_eastus2", constant.ChannelTypeAzure, meta(`[{"model":"gpt-5","tier":1}]`), nil, nil},
+			{"tier 2 keeps default", "noahgrape", "azure_eastus2", constant.ChannelTypeAzure, meta(`[{"model":"gpt-5","tier":2}]`), nil, nil},
+			{"mixed tier 2 and 4 uses min tier 2", "noahgrape", "azure_eastus2", constant.ChannelTypeAzure, meta(`[{"model":"a","tier":2},{"model":"b","tier":4}]`), nil, nil},
+			{"tier 3 overrides to 12/8", "noahgrape", "azure_eastus2", constant.ChannelTypeAzure, meta(`[{"model":"gpt-5","tier":3}]`), &p12, &w8},
+			{"mixed tier 3 and 5 uses min tier 3 (12/8)", "noahgrape", "azure_swedencentral", constant.ChannelTypeAzure, meta(`[{"model":"a","tier":3},{"model":"b","tier":5}]`), &p12, &w8},
+			{"tier 4 overrides to 12/12", "noahgrape", "azure_swedencentral", constant.ChannelTypeAzure, meta(`[{"model":"gpt-5","tier":4}]`), &p12, &w12},
+			{"tier 5 overrides to 12/12", "noahgrape", "azure_eastus", constant.ChannelTypeAzure, meta(`[{"model":"gpt-5","tier":5}]`), &p12, &w12},
+			{"tier 6 overrides to 12/12", "noahgrape", "azure_eastus", constant.ChannelTypeAzure, meta(`[{"model":"gpt-5","tier":6}]`), &p12, &w12},
+			{"non-azure group on noahgrape keeps default", "noahgrape", "anthropic", constant.ChannelTypeAnthropic, meta(`[{"model":"gpt-5","tier":5}]`), nil, nil},
+			{"openai on noahgrape keeps default", "noahgrape", "openai", constant.ChannelTypeOpenAI, meta(`[{"model":"gpt-5","tier":5}]`), nil, nil},
+			{"man downstream keeps default", "man", "azure_eastus2", constant.ChannelTypeAzure, meta(`[{"model":"gpt-5","tier":4}]`), nil, nil},
+			{"other downstream keeps default", "shangliu", "azure高等级1026-美东2", constant.ChannelTypeAzure, meta(`[{"model":"gpt-5","tier":5}]`), nil, nil},
 		}
 		for _, tc := range cases {
-			assert.Equal(t, tc.want, isNoahAzureDelivery(tc.downstream, tc.group, tc.chType),
-				"downstream=%s group=%s type=%d", tc.downstream, tc.group, tc.chType)
+			t.Run(tc.name, func(t *testing.T) {
+				gotP, gotW := noahAzureDeliveryOverrides(tc.downstream, tc.group, tc.chType, tc.azureMeta)
+				assert.Equal(t, tc.wantPriority, gotP)
+				assert.Equal(t, tc.wantWeight, gotW)
+			})
 		}
 	})
 
-	t.Run("runner overrides priority and weight to 12/12 only for noahgrape azure deliveries", func(t *testing.T) {
+	t.Run("runner applies tier-based priority and weight overrides only for noahgrape azure T3+", func(t *testing.T) {
 		setupDispatcherTestDB(t)
-		ratio_setting.UpdateGroupRatioByJSONString(`{"default":1,"noahgrape-azure_eastus2":1,"man-azure_eastus2":1,"noahgrape-azure":1,"man-azure":1,"noahgrape-anthropic":1}`)
+		ratio_setting.UpdateGroupRatioByJSONString(`{"default":1,"noahgrape-azure_eastus2":1,"noahgrape-azure_swedencentral":1,"noahgrape-azure_eastus":1,"man-azure_eastus2":1,"noahgrape-azure":1,"man-azure":1,"noahgrape-anthropic":1}`)
 
 		type capturedPost struct {
 			Downstream string
 			Group      string
+			Key        string
 			Priority   int64
 			Weight     uint
 		}
@@ -228,6 +243,7 @@ func TestNoahAzureDeliveryPriorityAndWeightOverride(t *testing.T) {
 					var body struct {
 						Channel struct {
 							Group    string `json:"group"`
+							Key      string `json:"key"`
 							Priority int64  `json:"priority"`
 							Weight   uint   `json:"weight"`
 						} `json:"channel"`
@@ -237,6 +253,7 @@ func TestNoahAzureDeliveryPriorityAndWeightOverride(t *testing.T) {
 					posts = append(posts, capturedPost{
 						Downstream: dsName,
 						Group:      body.Channel.Group,
+						Key:        body.Channel.Key,
 						Priority:   body.Channel.Priority,
 						Weight:     body.Channel.Weight,
 					})
@@ -284,42 +301,31 @@ func TestNoahAzureDeliveryPriorityAndWeightOverride(t *testing.T) {
 		runner.clients["man"] = makeClient("man")
 		require.NoError(t, runner.ensureInitialized())
 
-		p1 := int64(1)
-		w1 := uint(1)
+		p10 := int64(10)
+		w10 := uint(10)
 		p0 := int64(0)
 		w0 := uint(0)
 		emptySetting := `{}`
-		azCh := model.Channel{
-			CreatorId: 2,
-			Type:      constant.ChannelTypeAzure,
-			Status:    common.ChannelStatusEnabled,
-			Name:      "az-hi-tier",
-			Key:       "sk-az-test",
-			Models:    "gpt-5",
-			Group:     "default",
-			Priority:  &p1,
-			Weight:    &w1,
-			Setting:   &emptySetting,
-		}
-		require.NoError(t, model.DB.Create(&azCh).Error)
+		t2Meta := `[{"model":"gpt-5","tier":2}]`
+		t3Meta := `[{"model":"gpt-5","tier":3}]`
+		t4Meta := `[{"model":"gpt-5","tier":4}]`
+		t5Meta := `[{"model":"gpt-5","tier":5}]`
 
-		antCh := model.Channel{
-			CreatorId: 2,
-			Type:      constant.ChannelTypeAnthropic,
-			Status:    common.ChannelStatusEnabled,
-			Name:      "ant-az-host",
-			Key:       "sk-ant-test",
-			Models:    "claude-opus-4-6",
-			Group:     "default",
-			Priority:  &p0,
-			Weight:    &w0,
-			Setting:   &emptySetting,
+		azT2 := model.Channel{CreatorId: 2, Type: constant.ChannelTypeAzure, Status: common.ChannelStatusEnabled, Name: "az-t2", Key: "sk-az-t2", Models: "gpt-5", Group: "default", Priority: &p10, Weight: &w10, Setting: &emptySetting, AzureMeta: &t2Meta}
+		azT3 := model.Channel{CreatorId: 2, Type: constant.ChannelTypeAzure, Status: common.ChannelStatusEnabled, Name: "az-t3", Key: "sk-az-t3", Models: "gpt-5", Group: "default", Priority: &p10, Weight: &w10, Setting: &emptySetting, AzureMeta: &t3Meta}
+		azT4 := model.Channel{CreatorId: 2, Type: constant.ChannelTypeAzure, Status: common.ChannelStatusEnabled, Name: "az-t4", Key: "sk-az-t4", Models: "gpt-5", Group: "default", Priority: &p10, Weight: &w10, Setting: &emptySetting, AzureMeta: &t4Meta}
+		azT5 := model.Channel{CreatorId: 2, Type: constant.ChannelTypeAzure, Status: common.ChannelStatusEnabled, Name: "az-t5", Key: "sk-az-t5", Models: "gpt-5", Group: "default", Priority: &p10, Weight: &w10, Setting: &emptySetting, AzureMeta: &t5Meta}
+		antCh := model.Channel{CreatorId: 2, Type: constant.ChannelTypeAnthropic, Status: common.ChannelStatusEnabled, Name: "ant-az-host", Key: "sk-ant-test", Models: "claude-opus-4-6", Group: "default", Priority: &p0, Weight: &w0, Setting: &emptySetting}
+		for _, ch := range []*model.Channel{&azT2, &azT3, &azT4, &azT5, &antCh} {
+			require.NoError(t, model.DB.Create(ch).Error)
 		}
-		require.NoError(t, model.DB.Create(&antCh).Error)
 
 		ctx := context.Background()
 		require.NoError(t, runner.Tick(ctx, savedCfg))
-		require.NoError(t, model.DB.Model(&model.Channel{}).Where("id = ?", azCh.Id).Update("group", "noahgrape-azure_eastus2,man-azure_eastus2").Error)
+		require.NoError(t, model.DB.Model(&model.Channel{}).Where("id = ?", azT2.Id).Update("group", "noahgrape-azure_eastus2").Error)
+		require.NoError(t, model.DB.Model(&model.Channel{}).Where("id = ?", azT3.Id).Update("group", "noahgrape-azure_eastus2,man-azure_eastus2").Error)
+		require.NoError(t, model.DB.Model(&model.Channel{}).Where("id = ?", azT4.Id).Update("group", "noahgrape-azure_swedencentral").Error)
+		require.NoError(t, model.DB.Model(&model.Channel{}).Where("id = ?", azT5.Id).Update("group", "noahgrape-azure_eastus").Error)
 		require.NoError(t, model.DB.Model(&model.Channel{}).Where("id = ?", antCh.Id).Update("group", "noahgrape-azure,man-azure,noahgrape-anthropic").Error)
 		require.NoError(t, runner.Tick(ctx, savedCfg))
 
@@ -327,19 +333,25 @@ func TestNoahAzureDeliveryPriorityAndWeightOverride(t *testing.T) {
 		defer mu.Unlock()
 		got := make(map[string]capturedPost, len(posts))
 		for _, p := range posts {
-			got[p.Downstream+":"+p.Group] = p
+			got[p.Key+"|"+p.Downstream+":"+p.Group] = p
 		}
-		require.Len(t, got, 5)
-		assert.Equal(t, int64(12), got["noahgrape:azure_eastus2"].Priority)
-		assert.Equal(t, uint(12), got["noahgrape:azure_eastus2"].Weight)
-		assert.Equal(t, int64(12), got["noahgrape:azure"].Priority)
-		assert.Equal(t, uint(12), got["noahgrape:azure"].Weight)
-		assert.Equal(t, int64(0), got["noahgrape:anthropic"].Priority)
-		assert.Equal(t, uint(0), got["noahgrape:anthropic"].Weight)
-		assert.Equal(t, int64(1), got["man:azure_eastus2"].Priority)
-		assert.Equal(t, uint(1), got["man:azure_eastus2"].Weight)
-		assert.Equal(t, int64(0), got["man:azure"].Priority)
-		assert.Equal(t, uint(0), got["man:azure"].Weight)
+		require.Len(t, got, 8)
+		assert.Equal(t, int64(10), got["sk-az-t2|noahgrape:azure_eastus2"].Priority)
+		assert.Equal(t, uint(10), got["sk-az-t2|noahgrape:azure_eastus2"].Weight)
+		assert.Equal(t, int64(12), got["sk-az-t3|noahgrape:azure_eastus2"].Priority)
+		assert.Equal(t, uint(8), got["sk-az-t3|noahgrape:azure_eastus2"].Weight)
+		assert.Equal(t, int64(10), got["sk-az-t3|man:azure_eastus2"].Priority)
+		assert.Equal(t, uint(10), got["sk-az-t3|man:azure_eastus2"].Weight)
+		assert.Equal(t, int64(12), got["sk-az-t4|noahgrape:azure_swedencentral"].Priority)
+		assert.Equal(t, uint(12), got["sk-az-t4|noahgrape:azure_swedencentral"].Weight)
+		assert.Equal(t, int64(12), got["sk-az-t5|noahgrape:azure_eastus"].Priority)
+		assert.Equal(t, uint(12), got["sk-az-t5|noahgrape:azure_eastus"].Weight)
+		assert.Equal(t, int64(0), got["sk-ant-test|noahgrape:azure"].Priority)
+		assert.Equal(t, uint(0), got["sk-ant-test|noahgrape:azure"].Weight)
+		assert.Equal(t, int64(0), got["sk-ant-test|noahgrape:anthropic"].Priority)
+		assert.Equal(t, uint(0), got["sk-ant-test|noahgrape:anthropic"].Weight)
+		assert.Equal(t, int64(0), got["sk-ant-test|man:azure"].Priority)
+		assert.Equal(t, uint(0), got["sk-ant-test|man:azure"].Weight)
 	})
 }
 
