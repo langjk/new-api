@@ -222,6 +222,9 @@ export function HubKpiGrid(props: HubKpiGridProps) {
         <StaggerItem className='bg-card rounded-2xl border p-4 shadow-xs'>
           <StatCard
             title={t('Channels active')}
+            tooltip={t(
+              'Currently enabled channels out of all channels in the hub. Sub-metrics show today’s new uploads and auto-disabled channels needing attention.'
+            )}
             value={enabledTotalValue}
             description={t(
               'Azure probed: {{probed}}/{{total}} · Pending: {{staging}} · Dead: {{dead}}',
@@ -246,6 +249,9 @@ export function HubKpiGrid(props: HubKpiGridProps) {
         <StaggerItem className='bg-card rounded-2xl border p-4 shadow-xs'>
           <StatCard
             title={t('Cumulative consumption')}
+            tooltip={t(
+              'All-time synchronized channel consumption from the usage ledger (not split by month). Matches Consumption totals.'
+            )}
             value={consumptionValue}
             description={consumptionDescription}
             icon={Coins}
@@ -262,6 +268,9 @@ export function HubKpiGrid(props: HubKpiGridProps) {
         <StaggerItem className='bg-card rounded-2xl border p-4 shadow-xs'>
           <StatCard
             title={t('Channel dispatcher')}
+            tooltip={t(
+              'Runtime state of the built-in Go dispatcher that pushes channels to downstream sites and syncs usage back.'
+            )}
             value={dispatcherValue}
             description={dispatcherDesc}
             icon={Send}
@@ -281,6 +290,9 @@ export function HubKpiGrid(props: HubKpiGridProps) {
         <StaggerItem className='bg-card rounded-2xl border p-4 shadow-xs'>
           <StatCard
             title={t('24h alerts & incidents')}
+            tooltip={t(
+              'Sum of high/critical security audit events and failed push or sync executions in the last 24 hours.'
+            )}
             value={formatNumber(totalIncidents24h, locale)}
             description={
               totalIncidents24h > 0
@@ -331,6 +343,9 @@ export function HubKpiGrid(props: HubKpiGridProps) {
       <StaggerItem className='bg-card rounded-2xl border p-4 shadow-xs'>
         <StatCard
           title={t('My channels')}
+          tooltip={t(
+            'Enabled channels out of total channels owned by your account and sub-accounts.'
+          )}
           value={enabledTotalValue}
           description={t('Enabled out of total uploaded channels')}
           icon={RadioTower}
@@ -345,6 +360,9 @@ export function HubKpiGrid(props: HubKpiGridProps) {
       <StaggerItem className='bg-card rounded-2xl border p-4 shadow-xs'>
         <StatCard
           title={t('Cumulative consumption')}
+          tooltip={t(
+            'All-time synchronized consumption of channels owned by your account and sub-accounts since account start.'
+          )}
           value={consumptionValue}
           description={consumptionDescription}
           icon={Coins}
@@ -361,6 +379,9 @@ export function HubKpiGrid(props: HubKpiGridProps) {
       <StaggerItem className='bg-card rounded-2xl border p-4 shadow-xs'>
         <StatCard
           title={t('Supply status')}
+          tooltip={t(
+            'Overall availability of your uploaded channels. Auto-disabled channels require checking ban reasons or replacing keys.'
+          )}
           value={supplierHealthValue}
           description={supplierHealthDesc}
           icon={needsAttention ? AlertTriangle : CheckCircle2}

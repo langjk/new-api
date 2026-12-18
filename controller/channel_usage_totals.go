@@ -143,13 +143,19 @@ func GetChannelUsageTotals(c *gin.Context) {
 		common.ApiErrorT(c, "Unauthorized, insufficient privileges")
 		return
 	}
+	ledgerReady := model.IsDispatchUsageLedgerReady()
 	selection := channelUsageRange{Status: "all_time"}
 	if c.Query("start_timestamp") != "" || c.Query("end_timestamp") != "" {
 		start, end, ok := parseFlowQuotaTimeRange(c)
 		if !ok {
 			return
 		}
-		if end <= start || end-start > 30*86400 {
+		if ledgerReady {
+			if end <= start || end-start > 5*366*86400 {
+				common.ApiErrorT(c, "Select a valid time range")
+				return
+			}
+		} else if end <= start || end-start > 30*86400 {
 			common.ApiErrorT(c, "Select a valid time range of up to 30 days")
 			return
 		}
@@ -157,7 +163,7 @@ func GetChannelUsageTotals(c *gin.Context) {
 		selection.RequestedStart, selection.RequestedEnd = start, end
 		selection.Status = "complete"
 	}
-	if model.IsDispatchUsageLedgerReady() {
+	if ledgerReady {
 		allUsers := c.GetInt("role") >= common.RoleRootUser
 		parentIDs, err := model.SubAccountParentIDs()
 		if err != nil {
@@ -398,7 +404,7 @@ func serveChannelUsageTotalsFromLedger(c *gin.Context, allUsers bool, visibleOwn
 	}
 
 	var dbUsers []model.User
-	userQuery := model.DB.Model(&model.User{}).Select("id", "username", "display_name")
+	userQuery := model.DB.Model(&model.User{}).Select("id", "username", "display_name", "created_at")
 	if !allUsers {
 		if len(visibleOwners) > 0 {
 			userQuery = userQuery.Where("id IN ?", visibleOwners)
@@ -409,6 +415,12 @@ func serveChannelUsageTotalsFromLedger(c *gin.Context, allUsers bool, visibleOwn
 	if err := userQuery.Find(&dbUsers).Error; err != nil {
 		common.ApiError(c, err)
 		return
+	}
+	var accountStartAt int64
+	for _, u := range dbUsers {
+		if u.CreatedAt > 0 && (accountStartAt == 0 || u.CreatedAt < accountStartAt) {
+			accountStartAt = u.CreatedAt
+		}
 	}
 
 	totalRows, maxUpdatedAt, err := model.LoadDispatchUsageTotals(ownerFilter)
@@ -519,13 +531,18 @@ func serveChannelUsageTotalsFromLedger(c *gin.Context, allUsers bool, visibleOwn
 	}
 
 	type timelineKey struct {
-		hour   int64
+		bucket int64
 		source string
 	}
 	timelineTotals := make(map[timelineKey]int64)
+	dailyTimelineTotals := make(map[timelineKey]int64)
 	availableFrom := model.GetDispatchUsageLedgerAvailableFrom()
+	if accountStartAt == 0 {
+		accountStartAt = availableFrom
+	}
 	selection.AvailableFrom = availableFrom
 	selection.AvailableUntil = now
+	aggregatePeriodByDay := selection.Active && selection.RequestedEnd-selection.RequestedStart > 30*86400
 
 	addPeriodDelta := func(hourStart int64, userID int, source string, downstream string, quota int64) bool {
 		if quota == 0 {
@@ -541,7 +558,14 @@ func serveChannelUsageTotalsFromLedger(c *gin.Context, allUsers bool, visibleOwn
 		if !addChannelUsageAmount(&ods.PeriodQuota, quota) || !addChannelUsageAmount(&sds.PeriodQuota, quota) {
 			return false
 		}
-		key := timelineKey{hour: hourStart, source: sg.Source}
+		bucket := hourStart
+		if aggregatePeriodByDay {
+			dayDate := model.DailyStatementDateForUnix(hourStart)
+			if ds, _, err := model.DailyStatementDayBounds(dayDate); err == nil {
+				bucket = ds
+			}
+		}
+		key := timelineKey{bucket: bucket, source: sg.Source}
 		total := timelineTotals[key]
 		if !addChannelUsageAmount(&total, quota) {
 			return false
@@ -648,7 +672,7 @@ func serveChannelUsageTotalsFromLedger(c *gin.Context, allUsers bool, visibleOwn
 			if src == "" {
 				src = "unknown"
 			}
-			key := timelineKey{hour: hr.HourStart, source: src}
+			key := timelineKey{bucket: hr.HourStart, source: src}
 			total := timelineTotals[key]
 			if !addChannelUsageAmount(&total, hr.Quota) {
 				common.ApiErrorT(c, "Downstream statistics are not available yet")
@@ -656,25 +680,111 @@ func serveChannelUsageTotalsFromLedger(c *gin.Context, allUsers bool, visibleOwn
 			}
 			timelineTotals[key] = total
 		}
+
+		// Build full all-time daily timeline starting from earliest recorded usage.
+		_ = model.EnsureDailyStatementsSettled(now, false)
+		todayStr := model.DailyStatementDateForUnix(now)
+		settledRuns, runsErr := model.LoadDailyStatementRunsInRange("0001-01-01", todayStr)
+		settledRows, stmtErr := model.LoadDailyStatementsInRange("0001-01-01", todayStr, ownerFilter)
+		if runsErr == nil && stmtErr == nil && len(settledRuns) > 0 {
+			settledDates := make(map[string]bool, len(settledRuns))
+			for _, r := range settledRuns {
+				settledDates[r.StatementDate] = true
+			}
+			for _, sr := range settledRows {
+				if sr.Quota == 0 {
+					continue
+				}
+				src := sr.Source
+				if src == "" {
+					src = "unknown"
+				}
+				key := timelineKey{bucket: sr.DayStart, source: src}
+				total := dailyTimelineTotals[key]
+				if !addChannelUsageAmount(&total, sr.Quota) {
+					common.ApiErrorT(c, "Downstream statistics are not available yet")
+					return
+				}
+				dailyTimelineTotals[key] = total
+			}
+			// Include live today and unsettled yesterday from the 30-day hourly slice.
+			for _, hr := range hourlyRows {
+				if hr.Quota == 0 {
+					continue
+				}
+				dayDate := model.DailyStatementDateForUnix(hr.HourStart)
+				if settledDates[dayDate] {
+					continue
+				}
+				dayStart, _, bErr := model.DailyStatementDayBounds(dayDate)
+				if bErr != nil {
+					continue
+				}
+				src := hr.Source
+				if src == "" {
+					src = "unknown"
+				}
+				key := timelineKey{bucket: dayStart, source: src}
+				total := dailyTimelineTotals[key]
+				if !addChannelUsageAmount(&total, hr.Quota) {
+					common.ApiErrorT(c, "Downstream statistics are not available yet")
+					return
+				}
+				dailyTimelineTotals[key] = total
+			}
+		} else {
+			// Fallback when daily statement tables are empty/not migrated: aggregate all hourly ledger rows by UTC+8 day.
+			allHourly, allErr := model.LoadDispatchUsageHourly(0, endHour, ownerFilter)
+			if allErr != nil {
+				common.ApiError(c, allErr)
+				return
+			}
+			for _, hr := range allHourly {
+				if hr.Quota == 0 {
+					continue
+				}
+				dayDate := model.DailyStatementDateForUnix(hr.HourStart)
+				dayStart, _, bErr := model.DailyStatementDayBounds(dayDate)
+				if bErr != nil {
+					continue
+				}
+				src := hr.Source
+				if src == "" {
+					src = "unknown"
+				}
+				key := timelineKey{bucket: dayStart, source: src}
+				total := dailyTimelineTotals[key]
+				if !addChannelUsageAmount(&total, hr.Quota) {
+					common.ApiErrorT(c, "Downstream statistics are not available yet")
+					return
+				}
+				dailyTimelineTotals[key] = total
+			}
+		}
 	}
 
-	timeline := make([]channelUsageTimelinePoint, 0, len(timelineTotals))
-	for key, quota := range timelineTotals {
-		if quota == 0 {
-			continue
+	materializeTimeline := func(totals map[timelineKey]int64) []channelUsageTimelinePoint {
+		out := make([]channelUsageTimelinePoint, 0, len(totals))
+		for key, quota := range totals {
+			if quota == 0 {
+				continue
+			}
+			out = append(out, channelUsageTimelinePoint{
+				CreatedAt: key.bucket,
+				Source:    key.source,
+				Quota:     quota,
+			})
 		}
-		timeline = append(timeline, channelUsageTimelinePoint{
-			CreatedAt: key.hour,
-			Source:    key.source,
-			Quota:     quota,
+		slices.SortFunc(out, func(a, b channelUsageTimelinePoint) int {
+			if a.CreatedAt != b.CreatedAt {
+				return cmp.Compare(a.CreatedAt, b.CreatedAt)
+			}
+			return strings.Compare(a.Source, b.Source)
 		})
+		return out
 	}
-	slices.SortFunc(timeline, func(a, b channelUsageTimelinePoint) int {
-		if a.CreatedAt != b.CreatedAt {
-			return cmp.Compare(a.CreatedAt, b.CreatedAt)
-		}
-		return strings.Compare(a.Source, b.Source)
-	})
+	timeline := materializeTimeline(timelineTotals)
+	dailyTimeline := materializeTimeline(dailyTimelineTotals)
 
 	if err := applyAccountSettlementTotals(owners, allUsers, visibleOwners, parentIDs); err != nil {
 		common.ApiError(c, err)
@@ -727,7 +837,8 @@ func serveChannelUsageTotalsFromLedger(c *gin.Context, allUsers bool, visibleOwn
 
 	updatedAt := max(maxUpdatedAt, now)
 	c.JSON(http.StatusOK, gin.H{"success": true, "quota_per_unit": common.QuotaPerUnit, "data": gin.H{
-		"sources": sourceRows, "users": userRows, "timeline": timeline, "all_users": allUsers, "metric": "channel_sync_delta",
+		"sources": sourceRows, "users": userRows, "timeline": timeline, "daily_timeline": dailyTimeline,
+		"account_start_at": accountStartAt, "all_users": allUsers, "metric": "channel_sync_delta",
 		"updated_at": updatedAt, "window_start": windowStart, "window_end": windowEnd,
 		"error": "", "recent_error": "", "range": selection,
 	}})

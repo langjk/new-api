@@ -41,6 +41,7 @@ type dailyStatementUserOption struct {
 	Username       string `json:"username"`
 	DisplayName    string `json:"display_name"`
 	MonthQuota     int64  `json:"month_quota"`
+	TotalQuota     int64  `json:"total_quota"`
 }
 
 type dailyStatementDay struct {
@@ -57,6 +58,7 @@ type dailyStatementDay struct {
 
 type dailyStatementSummary struct {
 	MonthQuota        int64  `json:"month_quota"`
+	TotalQuota        int64  `json:"total_quota"`
 	SettledQuota      int64  `json:"settled_quota"`
 	LiveQuota         int64  `json:"live_quota"`
 	SettledDays       int    `json:"settled_days"`
@@ -66,10 +68,11 @@ type dailyStatementSummary struct {
 	PeakQuota         int64  `json:"peak_quota"`
 }
 
-// GetDailyStatements returns a monthly calendar of daily consumption statements
-// (Asia/Shanghai natural days, settled daily at 00:05 UTC+8, with live progress
-// for today). Root sees all owners and can filter any account; suppliers see
-// themselves and their sub-accounts and can filter within that scope.
+// GetDailyStatements returns daily consumption statements (Asia/Shanghai natural
+// days, settled daily at 00:05 UTC+8, with live progress for today). By default
+// (scope=all or omitted month) it spans from the account start date through
+// today without splitting by month; passing month=YYYY-MM returns a single
+// calendar month view.
 func GetDailyStatements(c *gin.Context) {
 	role := c.GetInt("role")
 	viewerID := c.GetInt("id")
@@ -79,14 +82,32 @@ func GetDailyStatements(c *gin.Context) {
 	}
 
 	now := time.Now().Unix()
+	todayStr := model.DailyStatementDateForUnix(now)
+	yesterdayStr := model.DailyStatementDateForUnix(now - 86400)
+
+	scopeParam := strings.TrimSpace(c.Query("scope"))
 	monthStr := strings.TrimSpace(c.Query("month"))
-	if monthStr == "" {
-		monthStr = model.DailyStatementMonthForUnix(now)
-	}
-	monthDays, _, _, err := model.DailyStatementMonthDays(monthStr)
-	if err != nil || len(monthDays) == 0 {
+	isAllTime := scopeParam == "all" || monthStr == "all" || (scopeParam == "" && monthStr == "")
+	if scopeParam != "" && scopeParam != "all" && scopeParam != "month" {
 		common.ApiErrorT(c, "Invalid parameters")
 		return
+	}
+
+	var monthDays []string
+	if isAllTime {
+		scopeParam = "all"
+		monthStr = ""
+	} else {
+		scopeParam = "month"
+		if monthStr == "" {
+			monthStr = model.DailyStatementMonthForUnix(now)
+		}
+		var err error
+		monthDays, _, _, err = model.DailyStatementMonthDays(monthStr)
+		if err != nil || len(monthDays) == 0 {
+			common.ApiErrorT(c, "Invalid parameters")
+			return
+		}
 	}
 
 	allUsers := role >= common.RoleRootUser
@@ -122,9 +143,9 @@ func GetDailyStatements(c *gin.Context) {
 	// Ensure any completed past days are settled before reading.
 	_ = model.EnsureDailyStatementsSettled(now, false)
 
-	// Load visible user metadata for dropdown selector and display names.
+	// Load visible user metadata for dropdown selector, display names, and account start date.
 	var dbUsers []model.User
-	userQuery := model.DB.Model(&model.User{}).Select("id", "username", "display_name")
+	userQuery := model.DB.Model(&model.User{}).Select("id", "username", "display_name", "created_at")
 	if !allUsers {
 		if len(scopeOwners) > 0 {
 			userQuery = userQuery.Where("id IN ?", scopeOwners)
@@ -138,8 +159,12 @@ func GetDailyStatements(c *gin.Context) {
 	}
 	userInfo := make(map[int]model.User, len(dbUsers))
 	parentIDList := make([]int, 0)
+	var minVisibleCreatedAt int64
 	for _, u := range dbUsers {
 		userInfo[u.Id] = u
+		if u.CreatedAt > 0 && (minVisibleCreatedAt == 0 || u.CreatedAt < minVisibleCreatedAt) {
+			minVisibleCreatedAt = u.CreatedAt
+		}
 		if pid := parentIDs[u.Id]; pid > 0 {
 			parentIDList = append(parentIDList, pid)
 		}
@@ -150,9 +175,34 @@ func GetDailyStatements(c *gin.Context) {
 		return
 	}
 
-	firstDate := monthDays[0]
-	lastDate := monthDays[len(monthDays)-1]
-	runs, err := model.LoadDailyStatementRunsInRange(firstDate, lastDate)
+	var accountStartDate string
+	if selectedUserID > 0 {
+		if u, ok := userInfo[selectedUserID]; ok && u.CreatedAt > 0 {
+			accountStartDate = model.DailyStatementDateForUnix(u.CreatedAt)
+		}
+	} else if minVisibleCreatedAt > 0 {
+		accountStartDate = model.DailyStatementDateForUnix(minVisibleCreatedAt)
+	}
+	if accountStartDate > todayStr {
+		accountStartDate = todayStr
+	}
+
+	availableFrom := model.GetEarliestDailyStatementDate()
+	var scopeFilter []int
+	if !allUsers {
+		scopeFilter = scopeOwners
+	}
+
+	var queryStart, queryEnd string
+	if isAllTime {
+		queryStart = "0001-01-01"
+		queryEnd = todayStr
+	} else {
+		queryStart = monthDays[0]
+		queryEnd = monthDays[len(monthDays)-1]
+	}
+
+	runs, err := model.LoadDailyStatementRunsInRange(queryStart, queryEnd)
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -162,19 +212,11 @@ func GetDailyStatements(c *gin.Context) {
 		runByDate[r.StatementDate] = r
 	}
 
-	var scopeFilter []int
-	if !allUsers {
-		scopeFilter = scopeOwners
-	}
-	settledRows, err := model.LoadDailyStatementsInRange(firstDate, lastDate, scopeFilter)
+	settledRows, err := model.LoadDailyStatementsInRange(queryStart, queryEnd, scopeFilter)
 	if err != nil {
 		common.ApiError(c, err)
 		return
 	}
-
-	todayStr := model.DailyStatementDateForUnix(now)
-	yesterdayStr := model.DailyStatementDateForUnix(now - 86400)
-	availableFrom := model.GetEarliestDailyStatementDate()
 
 	type dayRowItem struct {
 		userId     int
@@ -182,16 +224,20 @@ func GetDailyStatements(c *gin.Context) {
 		downstream string
 		quota      int64
 	}
-	rowsByDate := make(map[string][]dayRowItem, len(monthDays))
-	userMonthTotals := make(map[int]int64, len(dbUsers))
+	rowsByDate := make(map[string][]dayRowItem)
+	userPeriodTotals := make(map[int]int64, len(dbUsers))
+	var earliestDataDate string
 
 	for _, sr := range settledRows {
 		if sr.Quota == 0 {
 			continue
 		}
-		userMonthTotals[sr.UserId] += sr.Quota
+		userPeriodTotals[sr.UserId] += sr.Quota
 		if selectedUserID > 0 && sr.UserId != selectedUserID {
 			continue
+		}
+		if earliestDataDate == "" || sr.StatementDate < earliestDataDate {
+			earliestDataDate = sr.StatementDate
 		}
 		rowsByDate[sr.StatementDate] = append(rowsByDate[sr.StatementDate], dayRowItem{
 			userId:     sr.UserId,
@@ -224,7 +270,7 @@ func GetDailyStatements(c *gin.Context) {
 			if hr.Quota == 0 {
 				continue
 			}
-			userMonthTotals[hr.UserId] += hr.Quota
+			userPeriodTotals[hr.UserId] += hr.Quota
 			if selectedUserID > 0 && hr.UserId != selectedUserID {
 				continue
 			}
@@ -233,6 +279,9 @@ func GetDailyStatements(c *gin.Context) {
 		for k, q := range agg {
 			if q == 0 {
 				continue
+			}
+			if earliestDataDate == "" || dateStr < earliestDataDate {
+				earliestDataDate = dateStr
 			}
 			rowsByDate[dateStr] = append(rowsByDate[dateStr], dayRowItem{
 				userId:     k.uid,
@@ -244,26 +293,82 @@ func GetDailyStatements(c *gin.Context) {
 		return nil
 	}
 
-	if slices.Contains(monthDays, todayStr) {
+	if isAllTime {
 		if err := loadLiveDate(todayStr); err != nil {
 			common.ApiError(c, err)
 			return
 		}
-	}
-	if slices.Contains(monthDays, yesterdayStr) {
 		if _, ok := runByDate[yesterdayStr]; !ok {
 			if err := loadLiveDate(yesterdayStr); err != nil {
 				common.ApiError(c, err)
 				return
 			}
 		}
+	} else {
+		if slices.Contains(monthDays, todayStr) {
+			if err := loadLiveDate(todayStr); err != nil {
+				common.ApiError(c, err)
+				return
+			}
+		}
+		if slices.Contains(monthDays, yesterdayStr) {
+			if _, ok := runByDate[yesterdayStr]; !ok {
+				if err := loadLiveDate(yesterdayStr); err != nil {
+					common.ApiError(c, err)
+					return
+				}
+			}
+		}
 	}
 
-	days := make([]dailyStatementDay, 0, len(monthDays))
+	var periodStart, periodEnd string
+	var targetDates []string
+	if isAllTime {
+		periodStart = accountStartDate
+		if periodStart == "" {
+			periodStart = availableFrom
+		}
+		if periodStart == "" {
+			periodStart = earliestDataDate
+		}
+		if periodStart == "" || periodStart > todayStr {
+			periodStart = todayStr
+		}
+		if earliestDataDate != "" && earliestDataDate < periodStart {
+			periodStart = earliestDataDate
+		}
+		periodEnd = todayStr
+
+		allDates, rangeErr := model.DailyStatementDateRange(periodStart, periodEnd)
+		if rangeErr != nil {
+			common.ApiError(c, rangeErr)
+			return
+		}
+		if len(allDates) <= 120 {
+			targetDates = allDates
+		} else {
+			targetDates = make([]string, 0, 120)
+			for _, d := range allDates {
+				_, hasRun := runByDate[d]
+				if hasRun || len(rowsByDate[d]) > 0 || d == todayStr || d == yesterdayStr || (availableFrom != "" && d >= availableFrom) {
+					targetDates = append(targetDates, d)
+				}
+			}
+			if len(targetDates) == 0 {
+				targetDates = []string{todayStr}
+			}
+		}
+	} else {
+		periodStart = monthDays[0]
+		periodEnd = monthDays[len(monthDays)-1]
+		targetDates = monthDays
+	}
+
+	days := make([]dailyStatementDay, 0, len(targetDates))
 	var summary dailyStatementSummary
 	var recordedDayCount int
 
-	for _, dateStr := range monthDays {
+	for _, dateStr := range targetDates {
 		dayStart, dayEnd, _ := model.DailyStatementDayBounds(dateStr)
 		run, hasRun := runByDate[dateStr]
 		status := "unrecorded"
@@ -411,6 +516,7 @@ func GetDailyStatements(c *gin.Context) {
 	if recordedDayCount > 0 {
 		summary.AverageDailyQuota = summary.MonthQuota / int64(recordedDayCount)
 	}
+	summary.TotalQuota = summary.MonthQuota
 
 	userOptions := make([]dailyStatementUserOption, 0, len(dbUsers))
 	seenOpt := make(map[int]bool, len(dbUsers))
@@ -421,16 +527,18 @@ func GetDailyStatements(c *gin.Context) {
 		if pid > 0 {
 			pName = parentSummaries[pid].Username
 		}
+		q := userPeriodTotals[u.Id]
 		userOptions = append(userOptions, dailyStatementUserOption{
 			UserID:         u.Id,
 			ParentID:       pid,
 			ParentUsername: pName,
 			Username:       u.Username,
 			DisplayName:    u.DisplayName,
-			MonthQuota:     userMonthTotals[u.Id],
+			MonthQuota:     q,
+			TotalQuota:     q,
 		})
 	}
-	for uid, q := range userMonthTotals {
+	for uid, q := range userPeriodTotals {
 		if seenOpt[uid] || q == 0 {
 			continue
 		}
@@ -444,11 +552,12 @@ func GetDailyStatements(c *gin.Context) {
 			ParentID:       pid,
 			ParentUsername: pName,
 			MonthQuota:     q,
+			TotalQuota:     q,
 		})
 	}
 	slices.SortFunc(userOptions, func(a, b dailyStatementUserOption) int {
-		if a.MonthQuota != b.MonthQuota {
-			return cmp.Compare(b.MonthQuota, a.MonthQuota)
+		if a.TotalQuota != b.TotalQuota {
+			return cmp.Compare(b.TotalQuota, a.TotalQuota)
 		}
 		return cmp.Compare(a.UserID, b.UserID)
 	})
@@ -457,16 +566,20 @@ func GetDailyStatements(c *gin.Context) {
 		"success":        true,
 		"quota_per_unit": common.QuotaPerUnit,
 		"data": gin.H{
-			"month":            monthStr,
-			"timezone":         model.DailyStatementTZName,
-			"settlement_time":  model.DailyStatementSettleTimeString,
-			"today":            todayStr,
-			"all_users":        allUsers,
-			"selected_user_id": selectedUserID,
-			"available_from":   availableFrom,
-			"users":            userOptions,
-			"summary":          summary,
-			"days":             days,
+			"scope":              scopeParam,
+			"month":              monthStr,
+			"account_start_date": accountStartDate,
+			"period_start":       periodStart,
+			"period_end":         periodEnd,
+			"timezone":           model.DailyStatementTZName,
+			"settlement_time":    model.DailyStatementSettleTimeString,
+			"today":              todayStr,
+			"all_users":          allUsers,
+			"selected_user_id":   selectedUserID,
+			"available_from":     availableFrom,
+			"users":              userOptions,
+			"summary":            summary,
+			"days":               days,
 		},
 	})
 }

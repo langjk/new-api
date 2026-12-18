@@ -37,8 +37,13 @@ import type {
   DailyStatementDayStatus,
   DailyStatementUserRow,
 } from '../../api'
+import { InfoTooltip } from '../ui/dashboard-guide'
 
-function formatShare(part: number, total: number, locale: string): string {
+function formatShare(
+  part: number,
+  total: number,
+  locale: string | undefined
+): string {
   if (total <= 0 || part <= 0) return '0%'
   return new Intl.NumberFormat(locale, {
     style: 'percent',
@@ -52,7 +57,7 @@ function getStatusBadgeProps(status: DailyStatementDayStatus): {
 } {
   switch (status) {
     case 'settled':
-      return { labelKey: 'Settled', variant: 'default' }
+      return { labelKey: 'Statement finalized', variant: 'default' }
     case 'live':
       return { labelKey: 'In progress', variant: 'warning' }
     case 'pending':
@@ -66,7 +71,7 @@ function getStatusBadgeProps(status: DailyStatementDayStatus): {
 
 export function StatementDayDetail(props: {
   day: DailyStatementDay
-  locale: string
+  locale: string | undefined
   money: (quota: number) => string
 }) {
   const { t } = useTranslation()
@@ -118,8 +123,14 @@ export function StatementDayDetail(props: {
       <CardContent className='space-y-6'>
         <div className='grid gap-6 lg:grid-cols-2'>
           <section className='space-y-2'>
-            <h3 className='text-sm font-medium'>
-              {t('Consumption by channel source')}
+            <h3 className='flex items-center gap-1.5 text-sm font-medium'>
+              <span>{t('Consumption by channel source')}</span>
+              <InfoTooltip
+                label={t('Consumption by channel source')}
+                content={t(
+                  'Grouped by upstream provider type and endpoint (such as gpt-openai, claude-azure, gemini-google-vertex).'
+                )}
+              />
             </h3>
             <StaticDataTable
               data={props.day.sources}
@@ -157,8 +168,14 @@ export function StatementDayDetail(props: {
           </section>
 
           <section className='space-y-2'>
-            <h3 className='text-sm font-medium'>
-              {t('Downstream consumption')}
+            <h3 className='flex items-center gap-1.5 text-sm font-medium'>
+              <span>{t('Downstream consumption')}</span>
+              <InfoTooltip
+                label={t('Downstream consumption')}
+                content={t(
+                  'Consumption attributed to each downstream site on this day. Unattributed amounts reflect synchronization differences or legacy balances.'
+                )}
+              />
             </h3>
             <StaticDataTable
               data={props.day.downstreams}

@@ -459,13 +459,31 @@ test('time-only filter rejects inverted dates while existing model filters keep 
   expect(screen.getByText('Time Granularity')).toBeInTheDocument()
 })
 
-test('renders stacked bar chart grouped by channel source and switches range windows in all-time mode', async () => {
+test('renders stacked bar chart grouped by channel source defaulting to all time and switches range windows', async () => {
   const anchorEnd = Math.floor(new Date('2026-12-07T13:15:00').getTime() / 1000)
   const endHour = anchorEnd - (anchorEnd % 3600)
   const data = fixture({
     updated_at: anchorEnd,
     window_start: anchorEnd - 300,
     window_end: anchorEnd,
+    account_start_at: endHour - 45 * 86400,
+    daily_timeline: [
+      {
+        created_at: endHour - 45 * 86400,
+        source: 'gemini-google',
+        quota: 2_500_000,
+      },
+      {
+        created_at: endHour,
+        source: 'gpt-openai',
+        quota: 1_000_000,
+      },
+      {
+        created_at: endHour,
+        source: 'claude-azure',
+        quota: 500_000,
+      },
+    ],
     timeline: [
       {
         created_at: endHour - 3 * 86400,
@@ -492,7 +510,12 @@ test('renders stacked bar chart grouped by channel source and switches range win
   ).toBeInTheDocument()
   await waitFor(() => expect(capturedChartSpecs.length).toBeGreaterThan(0))
 
-  const hourlySpec = capturedChartSpecs.at(-1) as {
+  // Default range is "All" (from account start, using daily_timeline across > 30 days).
+  expect(screen.getByRole('button', { name: 'All' })).toHaveAttribute(
+    'aria-pressed',
+    'true'
+  )
+  const allSpec = capturedChartSpecs.at(-1) as {
     type: string
     stack: boolean
     legends: { visible: boolean }
@@ -500,16 +523,33 @@ test('renders stacked bar chart grouped by channel source and switches range win
       values: Array<{ Time: string; Model: string; rawQuota: number }>
     }>
   }
-  expect(hourlySpec.type).toBe('bar')
-  expect(hourlySpec.stack).toBe(true)
-  expect(hourlySpec.legends.visible).toBe(true)
+  expect(allSpec.type).toBe('bar')
+  expect(allSpec.stack).toBe(true)
+  expect(allSpec.legends.visible).toBe(true)
+  expect(
+    [...new Set(allSpec.data[0].values.map((row) => row.Model))].sort()
+  ).toEqual(['claude-azure', 'gemini-google', 'gpt-openai'])
 
-  const hourlyValues = hourlySpec.data[0].values
-  const hourlySources = [
-    ...new Set(hourlyValues.map((row) => row.Model)),
-  ].sort()
-  expect(hourlySources).toEqual(['claude-azure', 'gpt-openai'])
-  expect(new Set(hourlyValues.map((row) => row.Time)).size).toBe(24)
+  // Expand and collapse the collapsible Data guide.
+  await user.click(screen.getByRole('button', { name: 'Show guide' }))
+  expect(await screen.findByText('Settled & Unsettled')).toBeInTheDocument()
+  await user.click(screen.getByRole('button', { name: 'Hide guide' }))
+
+  // Switch to 1 Day: 24 hourly buckets exclude the 3-day-old gemini-google point.
+  await user.click(screen.getByRole('button', { name: '1 Day' }))
+  expect(screen.getByRole('button', { name: '1 Day' })).toHaveAttribute(
+    'aria-pressed',
+    'true'
+  )
+  await waitFor(() => {
+    const hourlySpec = capturedChartSpecs.at(-1) as typeof allSpec
+    const hourlyValues = hourlySpec.data[0].values
+    const hourlySources = [
+      ...new Set(hourlyValues.map((row) => row.Model)),
+    ].sort()
+    expect(hourlySources).toEqual(['claude-azure', 'gpt-openai'])
+    expect(new Set(hourlyValues.map((row) => row.Time)).size).toBe(24)
+  })
 
   // Switch to 7 Days: daily buckets include the 3-day-old gemini-google point.
   await user.click(screen.getByRole('button', { name: '7 Days' }))
@@ -518,13 +558,38 @@ test('renders stacked bar chart grouped by channel source and switches range win
     'true'
   )
   await waitFor(() => {
-    const latest = capturedChartSpecs.at(-1) as typeof hourlySpec
+    const latest = capturedChartSpecs.at(-1) as typeof allSpec
     const sources = [
       ...new Set(latest.data[0].values.map((row) => row.Model)),
     ].sort()
     expect(sources).toEqual(['claude-azure', 'gemini-google', 'gpt-openai'])
   })
   client.clear()
+})
+
+test('time-only filter with maxRangeDays=0 allows ranges longer than 30 days', async () => {
+  const user = userEvent.setup()
+  const onChange = vi.fn()
+  const filters = {
+    start_timestamp: new Date(2026, 8, 1),
+    end_timestamp: new Date(2026, 11, 1),
+    time_granularity: 'day' as const,
+    username: '',
+  }
+  render(
+    <ModelsFilter
+      preferences={DEFAULT_DASHBOARD_CHART_PREFERENCES}
+      currentFilters={filters}
+      onFilterChange={onChange}
+      onReset={() => {}}
+      timeOnly
+      maxRangeDays={0}
+    />
+  )
+  await user.click(screen.getByRole('button', { name: 'Filter' }))
+  expect(screen.getByRole('button', { name: 'Apply Filters' })).toBeEnabled()
+  await user.click(screen.getByRole('button', { name: 'Apply Filters' }))
+  expect(onChange).toHaveBeenCalledTimes(1)
 })
 
 test('hides chart quick-range buttons during a filtered period and clears chart when history is unavailable', async () => {

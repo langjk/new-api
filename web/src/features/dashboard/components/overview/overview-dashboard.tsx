@@ -50,6 +50,7 @@ import { cn } from '@/lib/utils'
 import { useAuthStore } from '@/stores/auth-store'
 
 import { useDashboardContentVisibility } from '../../hooks/use-status-data'
+import { DashboardGuide } from '../ui/dashboard-guide'
 import { AnnouncementsPanel } from './announcements-panel'
 import { AttentionPanel } from './attention-panel'
 import { DispatcherHealthPanel } from './dispatcher-health-panel'
@@ -309,6 +310,55 @@ export function OverviewDashboard() {
 
           {isAdmin && !overviewQuery.isError && (
             <>
+              <DashboardGuide
+                summary={t(
+                  'Quick map of hub metrics and how each dashboard tab organizes channel inventory, consumption, statements, and settlements.'
+                )}
+                items={
+                  isSuperAdmin
+                    ? [
+                        {
+                          title: t('Consumption totals & Settlements'),
+                          description: t(
+                            'Consumption totals shows all-time synced channel usage from account start; Settlement records logs manual payouts and reconciles unsettled balances.'
+                          ),
+                        },
+                        {
+                          title: t('Daily statements vs Downstream analytics'),
+                          description: t(
+                            'Daily statements locks per-day consumption at 00:05 UTC+8 from the channel ledger; Downstream analytics aggregates hourly site-level model and request reports.'
+                          ),
+                        },
+                        {
+                          title: t('Channel supply & Dispatch'),
+                          description: t(
+                            'Channel supply tracks live inventory, today’s uploads, and Azure tiers; Dispatch & sync monitors delivery mappings, push reliability, and sync jobs.'
+                          ),
+                        },
+                      ]
+                    : [
+                        {
+                          title: t('Consumption totals'),
+                          description: t(
+                            'Tracks all-time synchronized consumption across your channels and sub-accounts from account start, along with settled and unsettled balances.'
+                          ),
+                        },
+                        {
+                          title: t('Daily statements & Settlements'),
+                          description: t(
+                            'Daily statements provides continuous day-by-day consumption from account start (locked at 00:05 UTC+8); Settlement records lists admin payout history.'
+                          ),
+                        },
+                        {
+                          title: t('Channel supply'),
+                          description: t(
+                            'Monitors active, pending, auto-disabled, and dead channels under your account, plus today’s uploads and Azure probe breakdown.'
+                          ),
+                        },
+                      ]
+                }
+              />
+
               <HubKpiGrid
                 data={overview}
                 loading={overviewQuery.isPending}

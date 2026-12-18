@@ -47,12 +47,14 @@ import {
 } from '../../constants'
 import type { DashboardFilters, QuotaDataItem } from '../../types'
 import { SettlementFormDialog } from '../settlements/settlement-form-dialog'
+import { DashboardGuide, InfoTooltip } from '../ui/dashboard-guide'
 import { StatCard } from '../ui/stat-card'
 import { ConsumptionDistributionChart } from './consumption-distribution-chart'
 import { ModelsFilter } from './models-filter-dialog'
 import { UserDownstreamDialog } from './user-downstream-dialog'
 
 const CHART_RANGE_OPTIONS = [
+  { days: 0, labelKey: 'All' },
   { days: 1, labelKey: '1 Day' },
   { days: 7, labelKey: '7 Days' },
   { days: 30, labelKey: '30 Days' },
@@ -62,6 +64,7 @@ type ChartRangeDays = (typeof CHART_RANGE_OPTIONS)[number]['days']
 
 function buildChannelSourceTimeline(
   timeline: ChannelUsageTimelinePoint[],
+  dailyTimeline: ChannelUsageTimelinePoint[] | undefined,
   updatedAt: number,
   range: ChannelUsageTotals['range'],
   chartRangeDays: ChartRangeDays
@@ -95,16 +98,22 @@ function buildChannelSourceTimeline(
     granularity = chartRangeDays === 1 ? 'hour' : 'day'
     const anchorEnd = updatedAt || Math.floor(Date.now() / 1000)
     const endHour = anchorEnd - (anchorEnd % 3600)
+    const basePoints =
+      chartRangeDays === 0 && dailyTimeline && dailyTimeline.length > 0
+        ? dailyTimeline
+        : timeline
     let cutoff = 0
     if (chartRangeDays === 1) {
       cutoff = endHour - 23 * 3600
     } else if (chartRangeDays === 7) {
       cutoff = endHour - (7 * 24 - 1) * 3600
+    } else if (chartRangeDays === 30) {
+      cutoff = endHour - (30 * 24 - 1) * 3600
     }
     filtered =
       cutoff > 0
-        ? timeline.filter((point) => point.created_at >= cutoff)
-        : timeline
+        ? basePoints.filter((point) => point.created_at >= cutoff)
+        : basePoints
     if (filtered.length === 0) {
       return { items: [], granularity }
     }
@@ -231,7 +240,17 @@ function UsageTable(props: {
         },
         {
           id: 'quota',
-          header: t('Cumulative consumption'),
+          header: (
+            <span className='inline-flex items-center justify-end gap-1'>
+              <span>{t('Cumulative consumption')}</span>
+              <InfoTooltip
+                label={t('Cumulative consumption')}
+                content={t(
+                  'All-time synchronized channel consumption from account start (never reset by month and retains deleted channels observed by the ledger).'
+                )}
+              />
+            </span>
+          ),
           className: 'text-right',
           cellClassName: 'text-right whitespace-nowrap tabular-nums',
           cell: (row) => props.money(row.quota),
@@ -240,7 +259,17 @@ function UsageTable(props: {
           ? [
               {
                 id: 'settled',
-                header: t('Settled balance'),
+                header: (
+                  <span className='inline-flex items-center justify-end gap-1'>
+                    <span>{t('Settled balance')}</span>
+                    <InfoTooltip
+                      label={t('Settled balance')}
+                      content={t(
+                        'Sum of active manual payout records entered in Settlement records (voided records excluded).'
+                      )}
+                    />
+                  </span>
+                ),
                 className: 'text-right',
                 cellClassName: 'text-right whitespace-nowrap tabular-nums',
                 cell: (row: ChannelUsageGroup) => {
@@ -260,7 +289,17 @@ function UsageTable(props: {
               },
               {
                 id: 'unsettled',
-                header: t('Unsettled'),
+                header: (
+                  <span className='inline-flex items-center justify-end gap-1'>
+                    <span>{t('Unsettled')}</span>
+                    <InfoTooltip
+                      label={t('Unsettled')}
+                      content={t(
+                        'Cumulative consumption minus active settled payouts. Negative values mean recorded payouts exceed current synced consumption.'
+                      )}
+                    />
+                  </span>
+                ),
                 className: 'text-right',
                 cellClassName: 'text-right whitespace-nowrap tabular-nums',
                 cell: (row: ChannelUsageGroup) => {
@@ -281,7 +320,17 @@ function UsageTable(props: {
           : []),
         {
           id: 'recent',
-          header: t('New consumption synced in five minutes'),
+          header: (
+            <span className='inline-flex items-center justify-end gap-1'>
+              <span>{t('New consumption synced in five minutes')}</span>
+              <InfoTooltip
+                label={t('New consumption synced in five minutes')}
+                content={t(
+                  'Incremental consumption delta synchronized from downstream sites in the latest 5-minute window.'
+                )}
+              />
+            </span>
+          ),
           className: 'text-right',
           cellClassName: 'text-right whitespace-nowrap tabular-nums',
           cell: (row) =>
@@ -333,7 +382,7 @@ export function ChannelTotalsDashboard() {
   const [sort, setSort] = useState<'quota' | 'recent_quota' | 'unsettled'>(
     'quota'
   )
-  const [chartRangeDays, setChartRangeDays] = useState<ChartRangeDays>(1)
+  const [chartRangeDays, setChartRangeDays] = useState<ChartRangeDays>(0)
   const [filters, setFilters] = useState<DashboardFilters>(
     EMPTY_DASHBOARD_FILTERS
   )
@@ -369,11 +418,12 @@ export function ChannelTotalsDashboard() {
       responseData
         ? buildChannelSourceTimeline(
             responseData.timeline ?? [],
+            responseData.daily_timeline,
             responseData.updated_at,
             responseData.range,
             chartRangeDays
           )
-        : { items: [], granularity: 'hour' as TimeGranularity },
+        : { items: [], granularity: 'day' as TimeGranularity },
     [responseData, chartRangeDays]
   )
   if (query.isPending) return <LoadingState />
@@ -398,6 +448,8 @@ export function ChannelTotalsDashboard() {
     })
   const stamp = (value: number) =>
     value ? new Date(value * 1000).toLocaleString(locale) : '—'
+  const dateStamp = (value: number) =>
+    value ? new Date(value * 1000).toLocaleDateString(locale) : ''
   const now = Date.now() / 1000
   const available =
     data.metric === 'channel_sync_delta' &&
@@ -442,7 +494,12 @@ export function ChannelTotalsDashboard() {
       'Channels owned by your account and your sub-accounts are included.'
   }
   let primaryValue = money(total)
-  let primaryDescription = `${t('Last sync')}: ${stamp(data.updated_at)}`
+  let primaryDescription = data.account_start_at
+    ? t('Since {{date}} · Last sync: {{time}}', {
+        date: dateStamp(data.account_start_at),
+        time: stamp(data.updated_at),
+      })
+    : `${t('Last sync')}: ${stamp(data.updated_at)}`
   if (period) {
     primaryValue = periodAvailable ? money(periodTotal) : '—'
     primaryDescription = `${t('Actual sampled range')}: ${stamp(data.range?.actual_start ?? 0)} – ${stamp(data.range?.actual_end ?? 0)}`
@@ -483,51 +540,93 @@ export function ChannelTotalsDashboard() {
   }
   return (
     <div className='min-w-0 space-y-4'>
-      <p className='text-muted-foreground text-sm'>
-        {t(
-          'Channel counters include all available synchronized history. Recent usage is the increase between samples about five minutes apart, subject to downstream billing delays.'
+      <DashboardGuide
+        summary={t(
+          'All-time synchronized channel consumption and settlement reconciliation from account start, without splitting by month.'
         )}
-      </p>
+        items={[
+          {
+            title: t('Cumulative consumption'),
+            description: t(
+              'Aggregated from the master channel sync ledger since account start. Retains observed usage of deleted channels and never resets monthly.'
+            ),
+          },
+          {
+            title: t('Settled & Unsettled'),
+            description: t(
+              'Unsettled = Cumulative consumption minus active manual payout records in Settlement records. Recording a payout never modifies channel consumption counters.'
+            ),
+          },
+          {
+            title: t('Difference from other tabs'),
+            description: t(
+              'Daily statements lock daily snapshots at 00:05 UTC+8; Downstream analytics aggregates hourly site-level model reports. Short-term differences come from sync latency.'
+            ),
+          },
+        ]}
+      />
       <div className='grid gap-3 sm:grid-cols-2 xl:grid-cols-4'>
-        <StatCard
-          title={t(
-            period ? 'Consumption in selected period' : 'Cumulative consumption'
-          )}
-          icon={Coins}
-          value={primaryValue}
-          description={primaryDescription}
-        />
-        <StatCard
-          title={t('Settled balance')}
-          icon={CheckCircle2}
-          tone='accent-2'
-          value={money(settledTotal)}
-          description={t('{{count}} active records', {
-            count: settlementCountTotal,
-          })}
-        />
-        <StatCard
-          title={t('Unsettled')}
-          icon={Wallet}
-          tone='accent-3'
-          value={money(unsettledTotal)}
-          description={
-            unsettledTotal < 0
-              ? t('Settled amount exceeds cumulative consumption')
-              : t('Cumulative consumption minus active settlements')
-          }
-        />
-        <StatCard
-          title={t('New consumption synced in five minutes')}
-          icon={Clock3}
-          tone='accent-2'
-          value={available ? money(recent) : '—'}
-          description={
-            available
-              ? `${stamp(data.window_start)} – ${stamp(data.window_end)}`
-              : status
-          }
-        />
+        <div className='bg-card rounded-2xl border p-4 shadow-xs'>
+          <StatCard
+            title={t(
+              period ? 'Consumption in selected period' : 'Cumulative consumption'
+            )}
+            tooltip={t(
+              period
+                ? 'Sum of synchronized channel usage deltas recorded inside the selected time range.'
+                : 'Total synchronized consumption across all visible channels from account start through the latest sync.'
+            )}
+            icon={Coins}
+            value={primaryValue}
+            description={primaryDescription}
+          />
+        </div>
+        <div className='bg-card rounded-2xl border p-4 shadow-xs'>
+          <StatCard
+            title={t('Settled balance')}
+            tooltip={t(
+              'Total active payout records logged in Settlement records for visible accounts (voided records excluded).'
+            )}
+            icon={CheckCircle2}
+            tone='accent-2'
+            value={money(settledTotal)}
+            description={t('{{count}} active records', {
+              count: settlementCountTotal,
+            })}
+          />
+        </div>
+        <div className='bg-card rounded-2xl border p-4 shadow-xs'>
+          <StatCard
+            title={t('Unsettled')}
+            tooltip={t(
+              'Remaining amount to reconcile: Cumulative consumption minus active settled balance.'
+            )}
+            icon={Wallet}
+            tone='accent-3'
+            value={money(unsettledTotal)}
+            description={
+              unsettledTotal < 0
+                ? t('Settled amount exceeds cumulative consumption')
+                : t('Cumulative consumption minus active settlements')
+            }
+          />
+        </div>
+        <div className='bg-card rounded-2xl border p-4 shadow-xs'>
+          <StatCard
+            title={t('New consumption synced in five minutes')}
+            tooltip={t(
+              'Total consumption delta synced from downstream sites within the most recent 5-minute window, subject to downstream billing delays.'
+            )}
+            icon={Clock3}
+            tone='accent-2'
+            value={available ? money(recent) : '—'}
+            description={
+              available
+                ? `${stamp(data.window_start)} – ${stamp(data.window_end)}`
+                : status
+            }
+          />
+        </div>
       </div>
       <p role='status' className='text-muted-foreground text-sm'>
         {t(scopeNote)}
@@ -544,8 +643,9 @@ export function ChannelTotalsDashboard() {
           onFilterChange={setFilters}
           onReset={() => setFilters(EMPTY_DASHBOARD_FILTERS)}
           timeOnly
+          maxRangeDays={0}
           titleKey='Consumption time range'
-          descriptionKey='Query consumption by synchronization time. Up to 30 days of recorded samples are retained.'
+          descriptionKey='Query consumption by synchronization time across all recorded history.'
         />
         <Button
           variant='outline'

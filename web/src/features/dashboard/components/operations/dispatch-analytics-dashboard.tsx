@@ -46,6 +46,7 @@ import {
   AnalyticsBarChart,
   type AnalyticsBarPoint,
 } from '../ui/analytics-bar-chart'
+import { DashboardGuide } from '../ui/dashboard-guide'
 import { PanelWrapper } from '../ui/panel-wrapper'
 import { StatCard, type StatCardDetail } from '../ui/stat-card'
 
@@ -241,6 +242,32 @@ export function DispatchAnalyticsDashboard() {
 
   return (
     <div className='min-w-0 space-y-4'>
+      <DashboardGuide
+        summary={t(
+          'Operational health of channel delivery mappings, push execution reliability, and background synchronization jobs.'
+        )}
+        items={[
+          {
+            title: t('Delivery mappings'),
+            description: t(
+              'Live mapping state between master channels and downstream targets: Delivered (active), Pending/Waiting (queued), Failed (needs retry), and Archived (retired).'
+            ),
+          },
+          {
+            title: t('Push reliability'),
+            description: t(
+              'Measures create, group-update, repush, and bind calls sent to downstream sites within the selected 1/7/14/30-day window.'
+            ),
+          },
+          {
+            title: t('Sync jobs'),
+            description: t(
+              'Tracks background usage sync, supplier usage sync, and dashboard snapshot sync runs, including partial failures and average duration.'
+            ),
+          },
+        ]}
+      />
+
       {/* Toolbar */}
       <div className='flex flex-wrap items-center justify-between gap-2'>
         <div className='flex flex-wrap items-center gap-1.5'>
@@ -297,6 +324,9 @@ export function DispatchAnalyticsDashboard() {
         <div className='bg-card rounded-2xl border p-4 shadow-xs'>
           <StatCard
             title={t('Delivered mappings')}
+            tooltip={t(
+              'Active channel-to-downstream mappings in Delivered (ok) state out of all non-archived mappings.'
+            )}
             value={`${formatNumber(summary.mapping_ok, locale)} / ${formatNumber(summary.mapping_total, locale)}`}
             description={t('Active downstream delivery legs')}
             icon={GitBranch}
@@ -308,6 +338,9 @@ export function DispatchAnalyticsDashboard() {
         <div className='bg-card rounded-2xl border p-4 shadow-xs'>
           <StatCard
             title={t('Push success rate')}
+            tooltip={t(
+              'Percentage of non-skipped push attempts (create, update group, repush, bind) that succeeded in the selected window.'
+            )}
             value={pushRateValue}
             description={`${t('Avg duration')}: ${formatDurationMs(summary.push_avg_duration_ms, locale)}`}
             icon={Send}
@@ -319,6 +352,9 @@ export function DispatchAnalyticsDashboard() {
         <div className='bg-card rounded-2xl border p-4 shadow-xs'>
           <StatCard
             title={t('Sync success rate')}
+            tooltip={t(
+              'Percentage of background sync jobs (usage sync, supplier sync, dashboard sync) that completed cleanly without partial or full failure.'
+            )}
             value={syncRateValue}
             description={`${t('Avg duration')}: ${formatDurationMs(summary.sync_avg_duration_ms, locale)}`}
             icon={RefreshCw}
@@ -330,6 +366,9 @@ export function DispatchAnalyticsDashboard() {
         <div className='bg-card rounded-2xl border p-4 shadow-xs'>
           <StatCard
             title={t('Operations volume')}
+            tooltip={t(
+              'Total push attempts vs total background sync job executions recorded in the selected window.'
+            )}
             value={`${formatNumber(summary.push_total, locale)} / ${formatNumber(summary.sync_total, locale)}`}
             description={t('Push attempts / sync runs in selected window')}
             icon={Activity}

@@ -52,6 +52,7 @@ import type { DashboardFilters, QuotaDataItem } from '../../types'
 import { ConsumptionDistributionChart } from '../models/consumption-distribution-chart'
 import { ModelsFilter } from '../models/models-filter-dialog'
 import { formatOverviewTimestamp } from '../overview/format'
+import { DashboardGuide } from '../ui/dashboard-guide'
 import { PanelWrapper } from '../ui/panel-wrapper'
 import { StatCard, type StatCardDetail } from '../ui/stat-card'
 
@@ -416,6 +417,32 @@ export function DownstreamAnalyticsDashboard() {
 
   return (
     <div className='min-w-0 space-y-4'>
+      <DashboardGuide
+        summary={t(
+          'Hourly model, request, and token statistics pulled directly from each downstream New API site for the selected time window.'
+        )}
+        items={[
+          {
+            title: t('Data source'),
+            description: t(
+              'Collected by periodic dashboard snapshot syncs from downstream sites’ /api/data endpoints, grouped by site and model.'
+            ),
+          },
+          {
+            title: t('Difference from Consumption totals'),
+            description: t(
+              'Consumption totals reads master channel usage counters across all time for settlement reconciliation; this view shows site-level model traffic inside the chosen window.'
+            ),
+          },
+          {
+            title: t('Push-only & Sync error sites'),
+            description: t(
+              'Push-only sites receive channels without exposing dashboard stats; sites with sync errors retain their last successful snapshot until connectivity recovers.'
+            ),
+          },
+        ]}
+      />
+
       {/* Filter toolbar */}
       <div className='flex flex-wrap items-center justify-between gap-2'>
         <div className='flex flex-wrap items-center gap-1.5'>
@@ -517,6 +544,9 @@ export function DownstreamAnalyticsDashboard() {
         <div className='bg-card rounded-2xl border p-4 shadow-xs'>
           <StatCard
             title={t('Downstream consumption')}
+            tooltip={t(
+              'Total quota reported by selected downstream sites’ hourly statistics within the chosen time range.'
+            )}
             value={formatMoney(analytics.totalQuota)}
             description={
               effectiveSelectedSite === 'all'
@@ -532,6 +562,9 @@ export function DownstreamAnalyticsDashboard() {
         <div className='bg-card rounded-2xl border p-4 shadow-xs'>
           <StatCard
             title={t('Downstream requests')}
+            tooltip={t(
+              'Total API call count reported by selected downstream sites in the chosen window, along with total and per-request average tokens.'
+            )}
             value={formatCompactNumber(analytics.totalRequests, locale)}
             description={t('Synced calls within selected period')}
             icon={Activity}
@@ -543,6 +576,9 @@ export function DownstreamAnalyticsDashboard() {
         <div className='bg-card rounded-2xl border p-4 shadow-xs'>
           <StatCard
             title={t('Top model')}
+            tooltip={t(
+              'Model with the highest reported consumption in the current site and time range filter.'
+            )}
             value={analytics.topModel ? analytics.topModel.model : '—'}
             description={t('Highest consumption model in range')}
             icon={Cpu}
@@ -554,6 +590,9 @@ export function DownstreamAnalyticsDashboard() {
         <div className='bg-card rounded-2xl border p-4 shadow-xs'>
           <StatCard
             title={t('Downstream sites')}
+            tooltip={t(
+              'Number of enabled downstream sites with healthy dashboard snapshot sync out of all configured sites.'
+            )}
             value={`${formatNumber(analytics.healthySites, locale)} / ${formatNumber(sites.length, locale)}`}
             description={t('Healthy sites out of configured downstreams')}
             icon={Globe}

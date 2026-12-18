@@ -31,15 +31,19 @@ afterEach(() => {
   vi.restoreAllMocks()
 })
 
-test('renders monthly calendar, selects day detail, and filters by account', async () => {
+test('defaults to continuous all-time usage from account start, supports monthly calendar toggle, day selection, and account filter', async () => {
   const payload: DailyStatementsData = {
-    month: '2026-12',
+    scope: 'all',
+    month: '',
+    account_start_date: '2026-11-15',
+    period_start: '2026-11-15',
+    period_end: '2026-12-18',
     timezone: 'Asia/Shanghai',
     settlement_time: '00:05',
     today: '2026-12-18',
     all_users: true,
     selected_user_id: 0,
-    available_from: '2026-12-01',
+    available_from: '2026-11-15',
     users: [
       {
         user_id: 56,
@@ -48,25 +52,27 @@ test('renders monthly calendar, selects day detail, and filters by account', asy
         username: 'alanHidden',
         display_name: 'alanHidden',
         month_quota: 39587293,
+        total_quota: 39587293,
       },
     ],
     summary: {
       month_quota: 45000000,
+      total_quota: 45000000,
       settled_quota: 40000000,
       live_quota: 5000000,
-      settled_days: 1,
+      settled_days: 2,
       active_days: 2,
       average_daily_quota: 22500000,
-      peak_date: '2026-12-17',
+      peak_date: '2026-11-28',
       peak_quota: 40000000,
     },
     days: [
       {
-        date: '2026-12-17',
-        day_start: 1797436800,
-        day_end: 1797523199,
+        date: '2026-11-28',
+        day_start: 1795795200,
+        day_end: 1795881599,
         status: 'settled',
-        settled_at: 1797523500,
+        settled_at: 1795881900,
         quota: 40000000,
         users: [
           {
@@ -82,6 +88,17 @@ test('renders monthly calendar, selects day detail, and filters by account', asy
         ],
         sources: [{ source: 'gemini-google-vertex', quota: 40000000 }],
         downstreams: [{ downstream: 'noahgrape', quota: 40000000 }],
+      },
+      {
+        date: '2026-12-17',
+        day_start: 1797436800,
+        day_end: 1797523199,
+        status: 'settled',
+        settled_at: 1797523500,
+        quota: 0,
+        users: [],
+        sources: [],
+        downstreams: [],
       },
       {
         date: '2026-12-18',
@@ -114,15 +131,43 @@ test('renders monthly calendar, selects day detail, and filters by account', asy
     </QueryClientProvider>
   )
 
-  expect(await screen.findByText('Daily consumption calendar')).toBeTruthy()
+  // Defaults to continuous all-time usage starting from account start (no month separation).
+  expect(await screen.findByText('Daily usage history')).toBeTruthy()
+  expect(screen.getByRole('button', { name: 'All usage' })).toHaveAttribute(
+    'aria-pressed',
+    'true'
+  )
+  expect(
+    screen.getByText('Since account start: 2026-11-15 – 2026-12-18')
+  ).toBeTruthy()
   expect(screen.getByText('alanHidden')).toBeTruthy()
   expect(screen.getByText('noahgrape')).toBeTruthy()
 
-  // Switch selected day to 2026-12-18 (live today).
+  // Initial API call uses scope=all without a month parameter.
+  expect(getSpy).toHaveBeenCalledWith(
+    '/api/data/daily-statements',
+    expect.objectContaining({
+      params: expect.objectContaining({ scope: 'all' }),
+    })
+  )
+
   const user = userEvent.setup()
+
+  // Expand collapsible data guide.
+  await user.click(screen.getByRole('button', { name: 'Show guide' }))
+  expect(
+    await screen.findByText('Statement finalized vs Settled balance')
+  ).toBeTruthy()
+
+  // Filter out zero-consumption days.
+  expect(screen.getByRole('button', { name: /2026-12-17/ })).toBeTruthy()
+  await user.click(screen.getByRole('button', { name: 'Active days only' }))
+  expect(screen.queryByRole('button', { name: /2026-12-17/ })).toBeNull()
+  await user.click(screen.getByRole('button', { name: 'Show all days' }))
+
+  // Switch selected day to 2026-12-18 (live today).
   await user.click(screen.getByRole('button', { name: /2026-12-18/ }))
-  expect(await screen.findByText('gpt-openai')).toBeTruthy()
-  expect(screen.getByText('shangliu')).toBeTruthy()
+  expect(await screen.findByText('shangliu')).toBeTruthy()
 
   // Filter by account ID 56 triggers API call with user_id=56.
   await user.selectOptions(screen.getByLabelText('Filter by account'), '56')
@@ -130,7 +175,22 @@ test('renders monthly calendar, selects day detail, and filters by account', asy
     expect(getSpy).toHaveBeenCalledWith(
       '/api/data/daily-statements',
       expect.objectContaining({
-        params: expect.objectContaining({ user_id: 56 }),
+        params: expect.objectContaining({ scope: 'all', user_id: 56 }),
+      })
+    )
+  })
+
+  // Switch to Monthly calendar view on demand.
+  await user.click(screen.getByRole('button', { name: 'Monthly calendar' }))
+  expect(await screen.findByText('Daily consumption calendar')).toBeTruthy()
+  await waitFor(() => {
+    expect(getSpy).toHaveBeenCalledWith(
+      '/api/data/daily-statements',
+      expect.objectContaining({
+        params: expect.objectContaining({
+          scope: 'month',
+          month: expect.stringMatching(/^\d{4}-\d{2}$/),
+        }),
       })
     )
   })

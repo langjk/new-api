@@ -85,6 +85,27 @@ func DailyStatementMonthDays(monthStr string) ([]string, int64, int64, error) {
 	return days, firstDay.Unix(), nextMonth.Unix() - 1, nil
 }
 
+// DailyStatementDateRange parses inclusive [startDate, endDate] YYYY-MM-DD bounds
+// in UTC+8 and returns every YYYY-MM-DD date in ascending order.
+func DailyStatementDateRange(startDate, endDate string) ([]string, error) {
+	start, err := time.ParseInLocation("2006-01-02", startDate, dailyStatementLoc)
+	if err != nil {
+		return nil, fmt.Errorf("invalid start date %q: %w", startDate, err)
+	}
+	end, err := time.ParseInLocation("2006-01-02", endDate, dailyStatementLoc)
+	if err != nil {
+		return nil, fmt.Errorf("invalid end date %q: %w", endDate, err)
+	}
+	if end.Before(start) {
+		return []string{}, nil
+	}
+	days := make([]string, 0, int(end.Sub(start)/(24*time.Hour))+1)
+	for d := start; !d.After(end); d = d.AddDate(0, 0, 1) {
+		days = append(days, d.Format("2006-01-02"))
+	}
+	return days, nil
+}
+
 // SettleDailyStatementForDate aggregates dispatch_usage_hourly for one complete
 // UTC+8 calendar day and persists an immutable statement run and rows.
 func SettleDailyStatementForDate(dateStr string, now int64, force bool) error {

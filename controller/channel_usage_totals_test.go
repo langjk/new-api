@@ -577,3 +577,162 @@ func TestDailyStatementsCalendarAndOwnerIsolation(t *testing.T) {
 	GetDailyStatements(forbiddenCtx)
 	assert.Equal(t, http.StatusForbidden, forbiddenRec.Code)
 }
+
+func TestDailyStatementsAllTimeFromAccountStartAndExtendedTotalsRange(t *testing.T) {
+	db := setupOverviewTestDB(t)
+	require.NoError(t, db.AutoMigrate(
+		&model.DispatchMapping{},
+		&model.DispatchHistory{},
+		&model.DispatchMeta{},
+		&model.DispatchChannelSyncLog{},
+		&model.DispatchUsageTotal{},
+		&model.DispatchUsageHourly{},
+		&model.DispatchDailyStatementRun{},
+		&model.DispatchDailyStatement{},
+	))
+
+	now := time.Now().Unix()
+	todayStr := model.DailyStatementDateForUnix(now)
+	todayStart, _, err := model.DailyStatementDayBounds(todayStr)
+	require.NoError(t, err)
+
+	// Place usage 45 days ago (strictly across a month boundary and > 30 days ago) and 5 days ago.
+	oldDate := model.DailyStatementDateForUnix(todayStart - 45*86400)
+	oldStart, _, err := model.DailyStatementDayBounds(oldDate)
+	require.NoError(t, err)
+	midDate := model.DailyStatementDateForUnix(todayStart - 5*86400)
+	midStart, _, err := model.DailyStatementDayBounds(midDate)
+	require.NoError(t, err)
+	aliceCreated := oldStart - 2*86400
+	aliceCreatedDate := model.DailyStatementDateForUnix(aliceCreated)
+
+	require.NoError(t, db.Create(&model.User{
+		Id:          1,
+		Username:    "alice",
+		DisplayName: "Alice",
+		Role:        common.RoleAdminUser,
+		AffCode:     "ALICE_ALL",
+		CreatedAt:   aliceCreated,
+	}).Error)
+	require.NoError(t, db.Create(&model.User{
+		Id:          2,
+		Username:    "bob",
+		DisplayName: "Bob",
+		Role:        common.RoleAdminUser,
+		AffCode:     "BOB_ALL",
+		CreatedAt:   midStart,
+	}).Error)
+
+	require.NoError(t, model.EnsureDispatchUsageLedgerInitialized(false))
+	require.NoError(t, model.RecordDispatchUsageLedgerDeltas([]model.DispatchUsageLedgerDelta{
+		{SyncedAt: oldStart + 3600, UserId: 1, Source: "gpt-openai", Downstream: "noah", DeltaQuota: 1000},
+		{SyncedAt: midStart + 7200, UserId: 1, Source: "claude-azure", Downstream: "noah", DeltaQuota: 2500},
+		{SyncedAt: midStart + 7200, UserId: 2, Source: "gpt-openai", Downstream: "shangliu", DeltaQuota: 900},
+		{SyncedAt: todayStart + 1800, UserId: 1, Source: "gpt-openai", Downstream: "noah", DeltaQuota: 300},
+	}))
+	require.NoError(t, model.SettleDailyStatementForDate(oldDate, todayStart+600, false))
+	require.NoError(t, model.SettleDailyStatementForDate(midDate, todayStart+600, false))
+
+	// 1. Default GetDailyStatements (no month param) returns all-time usage from account start across months.
+	rec := httptest.NewRecorder()
+	ctx, _ := gin.CreateTestContext(rec)
+	ctx.Set("id", 1)
+	ctx.Set("role", common.RoleAdminUser)
+	ctx.Request = httptest.NewRequest(http.MethodGet, "/api/data/daily-statements", nil)
+	GetDailyStatements(ctx)
+
+	var stmtBody struct {
+		Success bool `json:"success"`
+		Data    struct {
+			Scope            string                `json:"scope"`
+			Month            string                `json:"month"`
+			AccountStartDate string                `json:"account_start_date"`
+			PeriodStart      string                `json:"period_start"`
+			PeriodEnd        string                `json:"period_end"`
+			Summary          dailyStatementSummary `json:"summary"`
+			Days             []dailyStatementDay   `json:"days"`
+		} `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(rec.Body.Bytes(), &stmtBody))
+	require.True(t, stmtBody.Success, rec.Body.String())
+	assert.Equal(t, "all", stmtBody.Data.Scope)
+	assert.Empty(t, stmtBody.Data.Month)
+	assert.Equal(t, aliceCreatedDate, stmtBody.Data.AccountStartDate)
+	assert.Equal(t, aliceCreatedDate, stmtBody.Data.PeriodStart)
+	assert.Equal(t, todayStr, stmtBody.Data.PeriodEnd)
+	assert.Equal(t, int64(3800), stmtBody.Data.Summary.TotalQuota)
+	assert.Equal(t, int64(3800), stmtBody.Data.Summary.MonthQuota)
+	assert.Equal(t, int64(3500), stmtBody.Data.Summary.SettledQuota)
+	assert.Equal(t, int64(300), stmtBody.Data.Summary.LiveQuota)
+
+	foundOld, foundMid, foundToday := false, false, false
+	for _, d := range stmtBody.Data.Days {
+		if d.Date == oldDate && d.Quota == 1000 {
+			foundOld = true
+		}
+		if d.Date == midDate && d.Quota == 2500 {
+			foundMid = true
+		}
+		if d.Date == todayStr && d.Quota == 300 {
+			foundToday = true
+		}
+	}
+	assert.True(t, foundOld, "expected 45-day-old settled day across month boundary")
+	assert.True(t, foundMid, "expected 5-day-old settled day")
+	assert.True(t, foundToday, "expected live today")
+
+	// 2. GetChannelUsageTotals all-time returns account_start_at and daily_timeline spanning > 30 days.
+	totalsRec := httptest.NewRecorder()
+	totalsCtx, _ := gin.CreateTestContext(totalsRec)
+	totalsCtx.Set("id", 1)
+	totalsCtx.Set("role", common.RoleAdminUser)
+	totalsCtx.Request = httptest.NewRequest(http.MethodGet, "/api/data/channel-totals", nil)
+	GetChannelUsageTotals(totalsCtx)
+
+	var totalsBody struct {
+		Success bool `json:"success"`
+		Data    struct {
+			AccountStartAt int64                       `json:"account_start_at"`
+			DailyTimeline  []channelUsageTimelinePoint `json:"daily_timeline"`
+			Sources        []channelUsageGroup         `json:"sources"`
+		} `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(totalsRec.Body.Bytes(), &totalsBody))
+	require.True(t, totalsBody.Success, totalsRec.Body.String())
+	assert.Equal(t, aliceCreated, totalsBody.Data.AccountStartAt)
+	var dailySum int64
+	hasOldPoint := false
+	for _, pt := range totalsBody.Data.DailyTimeline {
+		dailySum += pt.Quota
+		if pt.CreatedAt == oldStart && pt.Source == "gpt-openai" && pt.Quota == 1000 {
+			hasOldPoint = true
+		}
+	}
+	assert.True(t, hasOldPoint, "expected daily_timeline to include usage older than 30 days")
+	assert.Equal(t, int64(3800), dailySum)
+
+	// 3. GetChannelUsageTotals accepts custom ranges > 30 days in ledger mode.
+	extRec := httptest.NewRecorder()
+	extCtx, _ := gin.CreateTestContext(extRec)
+	extCtx.Set("id", 1)
+	extCtx.Set("role", common.RoleAdminUser)
+	extCtx.Request = httptest.NewRequest(
+		http.MethodGet,
+		"/api/data/channel-totals?start_timestamp="+strconv.FormatInt(oldStart, 10)+"&end_timestamp="+strconv.FormatInt(todayStart+86399, 10),
+		nil,
+	)
+	GetChannelUsageTotals(extCtx)
+	var extBody struct {
+		Success bool `json:"success"`
+		Data    struct {
+			Sources []channelUsageGroup `json:"sources"`
+		} `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(extRec.Body.Bytes(), &extBody))
+	require.True(t, extBody.Success, extRec.Body.String())
+	var periodSum int64
+	for _, s := range extBody.Data.Sources {
+		periodSum += s.PeriodQuota
+	}
+	assert.Equal(t, int64(3800), periodSum)
+}

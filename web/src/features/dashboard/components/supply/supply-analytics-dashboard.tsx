@@ -46,6 +46,7 @@ import {
   AnalyticsBarChart,
   type AnalyticsBarPoint,
 } from '../ui/analytics-bar-chart'
+import { DashboardGuide } from '../ui/dashboard-guide'
 import { PanelWrapper } from '../ui/panel-wrapper'
 import { StatCard, type StatCardDetail } from '../ui/stat-card'
 import { AzureBreakdownSection } from './azure-breakdown-section'
@@ -197,6 +198,32 @@ export function SupplyAnalyticsDashboard() {
 
   return (
     <div className='min-w-0 space-y-5'>
+      <DashboardGuide
+        summary={t(
+          'Real-time channel inventory snapshot, today’s upload breakdown, Azure tier/region probing, and lifecycle turnover.'
+        )}
+        items={[
+          {
+            title: t('Real-time inventory vs Window stats'),
+            description: t(
+              'Active, pending, dead, and Azure coverage cards reflect live inventory right now. The 7/14/30-day switcher controls net change, lifecycle trend, and ban reason ranking.'
+            ),
+          },
+          {
+            title: t('Pending & Dead channels'),
+            description: t(
+              'Pending group means newly uploaded channels awaiting dispatch group assignment; Dead means channels finalized after disable and final usage reconciliation.'
+            ),
+          },
+          {
+            title: t('Azure probe coverage'),
+            description: t(
+              'Tracks how many Azure channels have completed automated model/tier/region probing, plus how many are identified as PTU capacity.'
+            ),
+          },
+        ]}
+      />
+
       {/* Toolbar */}
       <div className='flex flex-wrap items-center justify-between gap-2'>
         <div className='flex flex-wrap items-center gap-2'>
@@ -251,6 +278,9 @@ export function SupplyAnalyticsDashboard() {
           <div className='bg-card rounded-2xl border p-4 shadow-xs'>
             <StatCard
               title={t('Channels active')}
+              tooltip={t(
+                'Live count of currently enabled channels over total channels in the visible scope.'
+              )}
               value={`${formatNumber(summary.enabled, locale)} / ${formatNumber(summary.total, locale)}`}
               description={t('{{pct}}% of total channels enabled', {
                 pct: formatNumber(enabledPct, locale),
@@ -264,6 +294,9 @@ export function SupplyAnalyticsDashboard() {
           <div className='bg-card rounded-2xl border p-4 shadow-xs'>
             <StatCard
               title={t('Pending & dead channels')}
+              tooltip={t(
+                'Combined count of channels waiting for dispatch grouping (staging) and channels permanently marked dead.'
+              )}
               value={formatNumber(summary.staging + summary.dead, locale)}
               description={t('Awaiting dispatch grouping or finalized as dead')}
               icon={AlertTriangle}
@@ -275,6 +308,9 @@ export function SupplyAnalyticsDashboard() {
           <div className='bg-card rounded-2xl border p-4 shadow-xs'>
             <StatCard
               title={t('Azure probe coverage')}
+              tooltip={t(
+                'Number of Azure channels that have tier or region metadata collected by the background probe job.'
+              )}
               value={`${formatNumber(summary.azure_probed, locale)} / ${formatNumber(summary.azure_total, locale)}`}
               description={t('Azure channels with tier or region metadata')}
               icon={Cloud}
@@ -286,6 +322,9 @@ export function SupplyAnalyticsDashboard() {
           <div className='bg-card rounded-2xl border p-4 shadow-xs'>
             <StatCard
               title={t('Net channel change')}
+              tooltip={t(
+                'Newly uploaded channels minus channels marked dead during the selected 7/14/30-day window.'
+              )}
               value={netDeltaDisplay}
               description={t(
                 'Added minus marked dead ({{dead}}) in the last {{days}} days',

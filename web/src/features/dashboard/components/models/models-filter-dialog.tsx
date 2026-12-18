@@ -61,6 +61,8 @@ interface ModelsFilterProps {
   titleKey?: string
   descriptionKey?: string
   timeOnly?: boolean
+  /** Maximum allowed span in days for timeOnly mode; 0 removes the upper bound. Defaults to 30. */
+  maxRangeDays?: number
 }
 
 // Quick-range presets imply a sensible granularity (matching the app's
@@ -172,11 +174,14 @@ export function ModelsFilter(props: ModelsFilterProps) {
 
   const start = filters.start_timestamp?.getTime() ?? Number.NaN
   const end = filters.end_timestamp?.getTime() ?? Number.NaN
+  const maxRangeDays = props.maxRangeDays ?? 30
+  const withinMaxRange =
+    maxRangeDays <= 0 || end - start <= maxRangeDays * 86_400_000
   const validTimeRange =
     Number.isFinite(start) &&
     Number.isFinite(end) &&
     end > start &&
-    end - start <= 30 * 86_400_000
+    withinMaxRange
 
   return (
     <Dialog
@@ -270,7 +275,9 @@ export function ModelsFilter(props: ModelsFilterProps) {
 
           {props.timeOnly && !validTimeRange && (
             <p role='alert' className='text-destructive text-sm'>
-              {t('Select a valid time range of up to 30 days')}
+              {maxRangeDays > 0
+                ? t('Select a valid time range of up to 30 days')
+                : t('Select a valid time range')}
             </p>
           )}
           {!props.timeOnly && (

@@ -84,6 +84,8 @@ export interface ChannelUsageTotals {
   sources: ChannelUsageGroup[]
   users: ChannelUsageGroup[]
   timeline?: ChannelUsageTimelinePoint[]
+  daily_timeline?: ChannelUsageTimelinePoint[]
+  account_start_at?: number
   all_users: boolean
   metric: string
   updated_at: number
@@ -270,6 +272,7 @@ export interface DailyStatementUserOption {
   username: string
   display_name: string
   month_quota: number
+  total_quota?: number
 }
 
 export type DailyStatementDayStatus =
@@ -293,6 +296,7 @@ export interface DailyStatementDay {
 
 export interface DailyStatementSummary {
   month_quota: number
+  total_quota?: number
   settled_quota: number
   live_quota: number
   settled_days: number
@@ -303,7 +307,11 @@ export interface DailyStatementSummary {
 }
 
 export interface DailyStatementsData {
+  scope?: 'all' | 'month'
   month: string
+  account_start_date?: string
+  period_start?: string
+  period_end?: string
   timezone: string
   settlement_time: string
   today: string
@@ -316,7 +324,7 @@ export interface DailyStatementsData {
 }
 
 export async function getDailyStatements(
-  params?: { month?: string; user_id?: number },
+  params?: { scope?: 'all' | 'month'; month?: string; user_id?: number },
   signal?: AbortSignal
 ) {
   const response = await api.get<{

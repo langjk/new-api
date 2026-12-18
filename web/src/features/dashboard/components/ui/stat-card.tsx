@@ -23,6 +23,8 @@ import { IconBadge, type IconBadgeTone } from '@/components/ui/icon-badge'
 import { Skeleton } from '@/components/ui/skeleton'
 import { cn } from '@/lib/utils'
 
+import { InfoTooltip } from './dashboard-guide'
+
 type StatCardTone = 'accent-1' | 'accent-2' | 'accent-3'
 type StatCardSparklineVariant = 'bars' | 'line'
 type StatCardDetailTone =
@@ -36,6 +38,7 @@ export interface StatCardDetail {
   label: string
   value: string
   tone?: StatCardDetailTone
+  tooltip?: string
 }
 
 interface StatCardProps {
@@ -43,6 +46,7 @@ interface StatCardProps {
   value: string | number
   description: string
   icon: LucideIcon
+  tooltip?: string
   sparkline?: number[]
   sparklineVariant?: StatCardSparklineVariant
   details?: StatCardDetail[]
@@ -213,8 +217,11 @@ function StatCardDetails(props: { details: StatCardDetail[] }) {
           key={detail.label}
           className='bg-muted/40 rounded-lg border border-transparent px-2.5 py-2'
         >
-          <div className='text-muted-foreground truncate text-[11px] leading-none font-medium'>
-            {detail.label}
+          <div className='text-muted-foreground flex items-center gap-1 text-[11px] leading-none font-medium'>
+            <span className='truncate'>{detail.label}</span>
+            {detail.tooltip && (
+              <InfoTooltip content={detail.tooltip} label={detail.label} />
+            )}
           </div>
           <div
             className={cn(
@@ -319,6 +326,9 @@ export function StatCard(props: StatCardProps) {
           <span className='line-clamp-1 leading-snug sm:line-clamp-2'>
             {props.title}
           </span>
+          {props.tooltip && (
+            <InfoTooltip content={props.tooltip} label={props.title} />
+          )}
         </div>
         {props.action && <div className='shrink-0'>{props.action}</div>}
       </div>

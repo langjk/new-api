@@ -61,6 +61,7 @@ import {
 } from '../../constants'
 import type { DashboardFilters } from '../../types'
 import { ModelsFilter } from '../models/models-filter-dialog'
+import { DashboardGuide } from '../ui/dashboard-guide'
 import { StatCard } from '../ui/stat-card'
 import { SettlementFormDialog } from './settlement-form-dialog'
 import { SettlementVoidDialog } from './settlement-void-dialog'
@@ -204,12 +205,33 @@ export function SettlementRecordsDashboard(
 
   return (
     <div className='min-w-0 space-y-4'>
-      <div className='flex flex-wrap items-center justify-between gap-2'>
-        <p className='text-muted-foreground text-sm'>
-          {t(
-            'Track when and how much each account has been settled against cumulative channel consumption. Original channel consumption counters are never altered.'
+      <div className='flex flex-wrap items-start justify-between gap-2'>
+        <DashboardGuide
+          className='flex-1'
+          summary={t(
+            'Manual payout ledger reconciled against all-time cumulative channel consumption. Original consumption counters are never altered.'
           )}
-        </p>
+          items={[
+            {
+              title: t('Cumulative consumption'),
+              description: t(
+                'Read directly from the all-time channel usage ledger for the selected account (or all visible accounts). Always starts from account creation.'
+              ),
+            },
+            {
+              title: t('Active vs Voided records'),
+              description: t(
+                'Only active records count toward Settled balance. Voided records remain visible for audit trail but are excluded from totals.'
+              ),
+            },
+            {
+              title: t('Unsettled formula'),
+              description: t(
+                'Unsettled = Cumulative consumption minus active settled payouts. A negative balance indicates payouts exceed current synced consumption.'
+              ),
+            },
+          ]}
+        />
         {data.can_manage && (
           <Button
             onClick={() => {
@@ -224,36 +246,51 @@ export function SettlementRecordsDashboard(
       </div>
 
       <div className='grid gap-3 sm:grid-cols-3'>
-        <StatCard
-          title={t('Cumulative consumption')}
-          icon={Coins}
-          value={money(data.summary.total_consumed_quota)}
-          description={
-            selectedAccount
-              ? formatAccountOptionLabel(selectedAccount)
-              : t('All visible accounts')
-          }
-        />
-        <StatCard
-          title={t('Settled balance')}
-          icon={CheckCircle2}
-          tone='accent-2'
-          value={money(data.summary.total_settled_quota)}
-          description={t('{{count}} active records in current view', {
-            count: data.summary.filtered_active_count,
-          })}
-        />
-        <StatCard
-          title={t('Unsettled')}
-          icon={Wallet}
-          tone='accent-3'
-          value={money(data.summary.total_unsettled_quota)}
-          description={
-            data.summary.total_unsettled_quota < 0
-              ? t('Settled amount exceeds cumulative consumption')
-              : t('Cumulative consumption minus active settlements')
-          }
-        />
+        <div className='bg-card rounded-2xl border p-4 shadow-xs'>
+          <StatCard
+            title={t('Cumulative consumption')}
+            tooltip={t(
+              'All-time synchronized channel consumption from account start for the selected account scope.'
+            )}
+            icon={Coins}
+            value={money(data.summary.total_consumed_quota)}
+            description={
+              selectedAccount
+                ? formatAccountOptionLabel(selectedAccount)
+                : t('All visible accounts')
+            }
+          />
+        </div>
+        <div className='bg-card rounded-2xl border p-4 shadow-xs'>
+          <StatCard
+            title={t('Settled balance')}
+            tooltip={t(
+              'Total amount of active manual settlement records for the selected account scope (voided records excluded).'
+            )}
+            icon={CheckCircle2}
+            tone='accent-2'
+            value={money(data.summary.total_settled_quota)}
+            description={t('{{count}} active records in current view', {
+              count: data.summary.filtered_active_count,
+            })}
+          />
+        </div>
+        <div className='bg-card rounded-2xl border p-4 shadow-xs'>
+          <StatCard
+            title={t('Unsettled')}
+            tooltip={t(
+              'Cumulative consumption minus active settled balance. Updates automatically as new channel consumption syncs or payouts are recorded.'
+            )}
+            icon={Wallet}
+            tone='accent-3'
+            value={money(data.summary.total_unsettled_quota)}
+            description={
+              data.summary.total_unsettled_quota < 0
+                ? t('Settled amount exceeds cumulative consumption')
+                : t('Cumulative consumption minus active settlements')
+            }
+          />
+        </div>
       </div>
 
       <div className='flex flex-wrap items-center gap-2'>
@@ -327,6 +364,7 @@ export function SettlementRecordsDashboard(
             setPage(1)
           }}
           timeOnly
+          maxRangeDays={0}
           titleKey='Settlement time range'
           descriptionKey='Filter settlement records by settlement time.'
         />
