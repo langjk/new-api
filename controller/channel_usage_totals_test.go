@@ -736,3 +736,237 @@ func TestDailyStatementsAllTimeFromAccountStartAndExtendedTotalsRange(t *testing
 	}
 	assert.Equal(t, int64(3800), periodSum)
 }
+
+func TestUsageHistoryVisibleSinceCutoff(t *testing.T) {
+	db := setupOverviewTestDB(t)
+	require.NoError(t, db.AutoMigrate(
+		&model.DispatchMeta{},
+		&model.DispatchMapping{},
+		&model.DispatchHistory{},
+		&model.DispatchUsageTotal{},
+		&model.DispatchUsageHourly{},
+		&model.DispatchChannelSyncLog{},
+		&model.DispatchDailyStatementRun{},
+		&model.DispatchDailyStatement{},
+		&model.AccountSettlement{},
+	))
+
+	now := time.Now().Unix()
+	todayStr := model.DailyStatementDateForUnix(now)
+	yesterdayStr := model.DailyStatementDateForUnix(now - 86400)
+	monthStr := model.DailyStatementMonthForUnix(now)
+	todayStart, todayEnd, err := model.DailyStatementDayBounds(todayStr)
+	require.NoError(t, err)
+	yesterdayStart, yesterdayEnd, err := model.DailyStatementDayBounds(yesterdayStr)
+	require.NoError(t, err)
+
+	require.NoError(t, model.DB.Create(&model.User{
+		Id:          1,
+		Username:    "supplier",
+		DisplayName: "Supplier",
+		Role:        common.RoleAdminUser,
+		CreatedAt:   yesterdayStart - 86400,
+	}).Error)
+	require.NoError(t, model.DB.Create(&model.Channel{
+		Id:        101,
+		Name:      "ch-101",
+		Type:      1,
+		CreatorId: 1,
+		UsedQuota: 1500,
+	}).Error)
+	require.NoError(t, model.EnsureDispatchUsageLedgerInitialized(false))
+
+	// Record dirty pre-cutoff (yesterday) and clean post-cutoff (today) usage.
+	require.NoError(t, model.CreateDispatchChannelSyncLogsBatch([]model.DispatchChannelSyncLog{
+		{
+			SyncedAt:        yesterdayStart + 3600 + 10,
+			ChannelId:       101,
+			CreatorId:       1,
+			ChannelSource:   "gpt-openai",
+			Downstream:      "ds-a",
+			RemoteChannelId: 10,
+			Status:          model.DispatchSyncStatusSuccess,
+			Event:           model.DispatchChannelEventQuotaChanged,
+			DeltaQuota:      900,
+		},
+		{
+			SyncedAt:        yesterdayStart + 7200,
+			ChannelId:       101,
+			CreatorId:       1,
+			ChannelSource:   "gpt-openai",
+			Downstream:      "ds-a",
+			RemoteChannelId: 10,
+			Status:          model.DispatchSyncStatusSuccess,
+			Event:           model.DispatchChannelEventMarkedDead,
+			DeltaQuota:      0,
+		},
+		{
+			SyncedAt:        todayStart + 120,
+			ChannelId:       101,
+			CreatorId:       1,
+			ChannelSource:   "gpt-openai",
+			Downstream:      "ds-a",
+			RemoteChannelId: 10,
+			Status:          model.DispatchSyncStatusSuccess,
+			Event:           model.DispatchChannelEventQuotaChanged,
+			DeltaQuota:      600,
+		},
+	}))
+	require.NoError(t, model.RecordDispatchUsageLedgerDeltas([]model.DispatchUsageLedgerDelta{
+		{SyncedAt: yesterdayStart + 3600, UserId: 1, Source: "gpt-openai", Downstream: "ds-a", DeltaQuota: 900},
+		{SyncedAt: todayStart + 120, UserId: 1, Source: "gpt-openai", Downstream: "ds-a", DeltaQuota: 600},
+	}))
+	require.NoError(t, model.SettleDailyStatementForDate(yesterdayStr, todayStart+600, true))
+
+	// Hide everything strictly before todayStart (00:00:00 UTC+8).
+	require.NoError(t, model.SetDispatchMeta(model.DispatchMetaUsageHistoryVisibleSince, strconv.FormatInt(todayStart, 10)))
+
+	// 1. Sync logs query hides pre-cutoff rows and excludes them from summary.
+	logs, total, summary, err := model.GetDispatchChannelSyncLogs(model.DispatchChannelSyncLogFilter{
+		StartTime: yesterdayStart,
+		EndTime:   todayEnd,
+		OwnerId:   1,
+	}, 0, 50)
+	require.NoError(t, err)
+	assert.Equal(t, int64(1), total)
+	require.Len(t, logs, 1)
+	assert.Equal(t, int64(600), summary.TotalDeltaQuota)
+	assert.Equal(t, int64(0), summary.DeadCount)
+
+	// 2. Channel usage totals: cumulative total stays intact (1500+900+600=3000),
+	//    while timelines & available_from exclude pre-cutoff hours.
+	allRec := httptest.NewRecorder()
+	allCtx, _ := gin.CreateTestContext(allRec)
+	allCtx.Set("id", 1)
+	allCtx.Set("role", common.RoleAdminUser)
+	allCtx.Request = httptest.NewRequest(http.MethodGet, "/api/data/channel-totals", nil)
+	GetChannelUsageTotals(allCtx)
+
+	var allBody struct {
+		Success bool `json:"success"`
+		Data    struct {
+			Users         []channelUsageGroup         `json:"users"`
+			Timeline      []channelUsageTimelinePoint `json:"timeline"`
+			DailyTimeline []channelUsageTimelinePoint `json:"daily_timeline"`
+			Range         channelUsageRange           `json:"range"`
+		} `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(allRec.Body.Bytes(), &allBody))
+	require.True(t, allBody.Success, allRec.Body.String())
+	require.Len(t, allBody.Data.Users, 1)
+	assert.Equal(t, int64(3000), allBody.Data.Users[0].Quota, "cumulative total must remain intact")
+	assert.Equal(t, todayStart, allBody.Data.Range.AvailableFrom)
+	var timelineSum, dailyTimelineSum int64
+	for _, pt := range allBody.Data.Timeline {
+		assert.GreaterOrEqual(t, pt.CreatedAt, todayStart)
+		timelineSum += pt.Quota
+	}
+	for _, pt := range allBody.Data.DailyTimeline {
+		assert.GreaterOrEqual(t, pt.CreatedAt, todayStart)
+		dailyTimelineSum += pt.Quota
+	}
+	assert.Equal(t, int64(600), timelineSum)
+	assert.Equal(t, int64(600), dailyTimelineSum)
+
+	// 3a. Custom period strictly before cutoff is unavailable.
+	preRec := httptest.NewRecorder()
+	preCtx, _ := gin.CreateTestContext(preRec)
+	preCtx.Set("id", 1)
+	preCtx.Set("role", common.RoleAdminUser)
+	preCtx.Request = httptest.NewRequest(
+		http.MethodGet,
+		"/api/data/channel-totals?start_timestamp="+strconv.FormatInt(yesterdayStart, 10)+"&end_timestamp="+strconv.FormatInt(yesterdayEnd, 10),
+		nil,
+	)
+	GetChannelUsageTotals(preCtx)
+	var preBody struct {
+		Success bool `json:"success"`
+		Data    struct {
+			Sources []channelUsageGroup `json:"sources"`
+			Range   channelUsageRange   `json:"range"`
+		} `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(preRec.Body.Bytes(), &preBody))
+	require.True(t, preBody.Success)
+	assert.Equal(t, "unavailable", preBody.Data.Range.Status)
+	for _, s := range preBody.Data.Sources {
+		assert.Equal(t, int64(0), s.PeriodQuota)
+	}
+
+	// 3b. Custom period spanning across cutoff returns only post-cutoff usage.
+	spanRec := httptest.NewRecorder()
+	spanCtx, _ := gin.CreateTestContext(spanRec)
+	spanCtx.Set("id", 1)
+	spanCtx.Set("role", common.RoleAdminUser)
+	spanCtx.Request = httptest.NewRequest(
+		http.MethodGet,
+		"/api/data/channel-totals?start_timestamp="+strconv.FormatInt(yesterdayStart, 10)+"&end_timestamp="+strconv.FormatInt(todayEnd, 10),
+		nil,
+	)
+	GetChannelUsageTotals(spanCtx)
+	var spanBody struct {
+		Success bool `json:"success"`
+		Data    struct {
+			Sources []channelUsageGroup `json:"sources"`
+			Range   channelUsageRange   `json:"range"`
+		} `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(spanRec.Body.Bytes(), &spanBody))
+	require.True(t, spanBody.Success)
+	assert.Equal(t, "partial", spanBody.Data.Range.Status)
+	assert.Equal(t, todayStart, spanBody.Data.Range.ActualStart)
+	var spanSum int64
+	for _, s := range spanBody.Data.Sources {
+		spanSum += s.PeriodQuota
+	}
+	assert.Equal(t, int64(600), spanSum)
+
+	// 4a. Daily statements (all-time) starts at todayStr and excludes yesterday.
+	stmtRec := httptest.NewRecorder()
+	stmtCtx, _ := gin.CreateTestContext(stmtRec)
+	stmtCtx.Set("id", 1)
+	stmtCtx.Set("role", common.RoleAdminUser)
+	stmtCtx.Request = httptest.NewRequest(http.MethodGet, "/api/data/daily-statements?scope=all", nil)
+	GetDailyStatements(stmtCtx)
+	var stmtBody struct {
+		Success bool `json:"success"`
+		Data    struct {
+			PeriodStart   string                `json:"period_start"`
+			AvailableFrom string                `json:"available_from"`
+			Summary       dailyStatementSummary `json:"summary"`
+			Days          []dailyStatementDay   `json:"days"`
+		} `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(stmtRec.Body.Bytes(), &stmtBody))
+	require.True(t, stmtBody.Success, stmtRec.Body.String())
+	assert.Equal(t, todayStr, stmtBody.Data.PeriodStart)
+	assert.Equal(t, todayStr, stmtBody.Data.AvailableFrom)
+	assert.Equal(t, int64(600), stmtBody.Data.Summary.TotalQuota)
+	assert.Equal(t, 0, stmtBody.Data.Summary.SettledDays)
+	require.Len(t, stmtBody.Data.Days, 1)
+	assert.Equal(t, todayStr, stmtBody.Data.Days[0].Date)
+
+	// 4b. Daily statements (month view) marks yesterday as unrecorded (not pending/settled) and excludes its quota.
+	monthRec := httptest.NewRecorder()
+	monthCtx, _ := gin.CreateTestContext(monthRec)
+	monthCtx.Set("id", 1)
+	monthCtx.Set("role", common.RoleAdminUser)
+	monthCtx.Request = httptest.NewRequest(http.MethodGet, "/api/data/daily-statements?scope=month&month="+monthStr, nil)
+	GetDailyStatements(monthCtx)
+	var monthBody struct {
+		Success bool `json:"success"`
+		Data    struct {
+			Summary dailyStatementSummary `json:"summary"`
+			Days    []dailyStatementDay   `json:"days"`
+		} `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(monthRec.Body.Bytes(), &monthBody))
+	require.True(t, monthBody.Success, monthRec.Body.String())
+	assert.Equal(t, int64(600), monthBody.Data.Summary.MonthQuota)
+	for _, d := range monthBody.Data.Days {
+		if d.Date == yesterdayStr {
+			assert.Equal(t, "unrecorded", d.Status)
+			assert.Equal(t, int64(0), d.Quota)
+		}
+	}
+}

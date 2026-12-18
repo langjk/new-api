@@ -2459,6 +2459,9 @@ func applyDispatchChannelSyncLogFilter(tx *gorm.DB, filter DispatchChannelSyncLo
 	if filter.OnlyDelta {
 		tx = tx.Where("delta_quota <> 0")
 	}
+	if visibleSince := GetDispatchUsageHistoryVisibleSince(); visibleSince > 0 {
+		tx = tx.Where("synced_at >= ?", visibleSince)
+	}
 	if filter.StartTime > 0 {
 		tx = tx.Where("synced_at >= ?", filter.StartTime)
 	}

@@ -884,9 +884,10 @@ func GetHubSupplyAnalytics(c *gin.Context) {
 
 	// Fetch marked_dead events and non-empty ban reasons within the selected window.
 	if isRoot || len(visibleChannelIDs) > 0 {
+		effectiveWindowStart := max(windowStart, model.GetDispatchUsageHistoryVisibleSince())
 		eventsQuery := model.DB.Model(&model.DispatchChannelSyncLog{}).
 			Select("channel_id", "synced_at", "event", "ban_reason").
-			Where("synced_at >= ? AND (event = ? OR ban_reason != ?)", windowStart, model.DispatchChannelEventMarkedDead, "")
+			Where("synced_at >= ? AND (event = ? OR ban_reason != ?)", effectiveWindowStart, model.DispatchChannelEventMarkedDead, "")
 		if !isRoot {
 			eventsQuery = eventsQuery.Where("channel_id IN ?", visibleChannelIDs)
 		}

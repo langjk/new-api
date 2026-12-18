@@ -15,8 +15,9 @@ import (
 )
 
 const (
-	DispatchMetaUsageLedgerV1    = "usage_ledger_v1"
-	DispatchMetaUsageLedgerSince = "usage_ledger_since"
+	DispatchMetaUsageLedgerV1            = "usage_ledger_v1"
+	DispatchMetaUsageLedgerSince         = "usage_ledger_since"
+	DispatchMetaUsageHistoryVisibleSince = "usage_history_visible_since"
 
 	dispatchUnattributedDownstream = "__unattributed__"
 	dispatchUnknownSource          = "unknown"
@@ -638,10 +639,42 @@ func LoadDispatchChannelCounts(visibleOwners []int) ([]DispatchChannelCountRow, 
 	return out, nil
 }
 
+// GetDispatchUsageHistoryVisibleSince returns the optional Unix timestamp floor
+// configured in dispatch_meta below which historical sync logs, hourly usage
+// buckets, and daily statements are hidden from queries and derived statistics.
+// Returns 0 when unset.
+func GetDispatchUsageHistoryVisibleSince() int64 {
+	if DB == nil {
+		return 0
+	}
+	raw, ok, err := GetDispatchMeta(DispatchMetaUsageHistoryVisibleSince)
+	if err != nil || !ok {
+		return 0
+	}
+	ts, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
+	if err != nil || ts <= 0 {
+		return 0
+	}
+	return ts
+}
+
+// GetDispatchUsageHistoryVisibleSinceDate returns the Asia/Shanghai YYYY-MM-DD
+// date floor corresponding to GetDispatchUsageHistoryVisibleSince, or "" when unset.
+func GetDispatchUsageHistoryVisibleSinceDate() string {
+	ts := GetDispatchUsageHistoryVisibleSince()
+	if ts <= 0 {
+		return ""
+	}
+	return DailyStatementDateForUnix(ts)
+}
+
 // LoadDispatchUsageHourly reads hourly consumption buckets in [startHour, endHour] (inclusive).
 func LoadDispatchUsageHourly(startHour, endHour int64, visibleOwners []int) ([]DispatchUsageHourly, error) {
 	if DB == nil {
 		return nil, errors.New("database not initialized")
+	}
+	if visibleSince := GetDispatchUsageHistoryVisibleSince(); visibleSince > startHour {
+		startHour = visibleSince
 	}
 	if endHour < startHour || (visibleOwners != nil && len(visibleOwners) == 0) {
 		return []DispatchUsageHourly{}, nil
@@ -664,6 +697,9 @@ func LoadDispatchUsageHourly(startHour, endHour int64, visibleOwners []int) ([]D
 func LoadDispatchUsageSyncLogDeltas(startTs, endTs int64, visibleOwners []int) ([]DispatchUsageSyncDeltaRow, error) {
 	if DB == nil {
 		return nil, errors.New("database not initialized")
+	}
+	if visibleSince := GetDispatchUsageHistoryVisibleSince(); visibleSince > startTs {
+		startTs = visibleSince
 	}
 	if endTs < startTs || (visibleOwners != nil && len(visibleOwners) == 0) {
 		return []DispatchUsageSyncDeltaRow{}, nil
@@ -745,14 +781,19 @@ func GetDispatchUsageLedgerAvailableFrom() int64 {
 	if DB == nil {
 		return 0
 	}
+	visibleSince := GetDispatchUsageHistoryVisibleSince()
 	var minHour *int64
-	if err := silentDB().Model(&DispatchUsageHourly{}).Select("MIN(hour_start)").Scan(&minHour).Error; err == nil && minHour != nil && *minHour > 0 {
+	q := silentDB().Model(&DispatchUsageHourly{}).Select("MIN(hour_start)")
+	if visibleSince > 0 {
+		q = q.Where("hour_start >= ?", visibleSince)
+	}
+	if err := q.Scan(&minHour).Error; err == nil && minHour != nil && *minHour > 0 {
 		return *minHour
 	}
 	if raw, ok, err := GetDispatchMeta(DispatchMetaUsageLedgerSince); err == nil && ok {
 		if ts, parseErr := strconv.ParseInt(strings.TrimSpace(raw), 10, 64); parseErr == nil && ts > 0 {
-			return ts
+			return max(ts, visibleSince)
 		}
 	}
-	return 0
+	return visibleSince
 }

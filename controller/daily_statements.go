@@ -187,6 +187,7 @@ func GetDailyStatements(c *gin.Context) {
 		accountStartDate = todayStr
 	}
 
+	visibleDate := model.GetDispatchUsageHistoryVisibleSinceDate()
 	availableFrom := model.GetEarliestDailyStatementDate()
 	var scopeFilter []int
 	if !allUsers {
@@ -298,10 +299,12 @@ func GetDailyStatements(c *gin.Context) {
 			common.ApiError(c, err)
 			return
 		}
-		if _, ok := runByDate[yesterdayStr]; !ok {
-			if err := loadLiveDate(yesterdayStr); err != nil {
-				common.ApiError(c, err)
-				return
+		if visibleDate == "" || yesterdayStr >= visibleDate {
+			if _, ok := runByDate[yesterdayStr]; !ok {
+				if err := loadLiveDate(yesterdayStr); err != nil {
+					common.ApiError(c, err)
+					return
+				}
 			}
 		}
 	} else {
@@ -311,7 +314,7 @@ func GetDailyStatements(c *gin.Context) {
 				return
 			}
 		}
-		if slices.Contains(monthDays, yesterdayStr) {
+		if slices.Contains(monthDays, yesterdayStr) && (visibleDate == "" || yesterdayStr >= visibleDate) {
 			if _, ok := runByDate[yesterdayStr]; !ok {
 				if err := loadLiveDate(yesterdayStr); err != nil {
 					common.ApiError(c, err)
@@ -330,6 +333,9 @@ func GetDailyStatements(c *gin.Context) {
 		}
 		if periodStart == "" {
 			periodStart = earliestDataDate
+		}
+		if visibleDate != "" && (periodStart == "" || periodStart < visibleDate) {
+			periodStart = visibleDate
 		}
 		if periodStart == "" || periodStart > todayStr {
 			periodStart = todayStr
@@ -350,7 +356,7 @@ func GetDailyStatements(c *gin.Context) {
 			targetDates = make([]string, 0, 120)
 			for _, d := range allDates {
 				_, hasRun := runByDate[d]
-				if hasRun || len(rowsByDate[d]) > 0 || d == todayStr || d == yesterdayStr || (availableFrom != "" && d >= availableFrom) {
+				if hasRun || len(rowsByDate[d]) > 0 || d == todayStr || (d == yesterdayStr && (visibleDate == "" || d >= visibleDate)) || (availableFrom != "" && d >= availableFrom) {
 					targetDates = append(targetDates, d)
 				}
 			}
@@ -381,7 +387,7 @@ func GetDailyStatements(c *gin.Context) {
 			status = "live"
 		case dateStr > todayStr:
 			status = "future"
-		case dateStr == yesterdayStr:
+		case dateStr == yesterdayStr && (visibleDate == "" || dateStr >= visibleDate):
 			status = "pending"
 		}
 

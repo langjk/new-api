@@ -274,6 +274,12 @@ func LoadDailyStatementRunsInRange(startDate, endDate string) ([]DispatchDailySt
 	if DB == nil {
 		return nil, errors.New("database not initialized")
 	}
+	if visibleDate := GetDispatchUsageHistoryVisibleSinceDate(); visibleDate != "" && visibleDate > startDate {
+		startDate = visibleDate
+	}
+	if endDate < startDate {
+		return []DispatchDailyStatementRun{}, nil
+	}
 	if !silentDB().Migrator().HasTable(&DispatchDailyStatementRun{}) {
 		return []DispatchDailyStatementRun{}, nil
 	}
@@ -291,7 +297,10 @@ func LoadDailyStatementsInRange(startDate, endDate string, visibleOwners []int) 
 	if DB == nil {
 		return nil, errors.New("database not initialized")
 	}
-	if visibleOwners != nil && len(visibleOwners) == 0 {
+	if visibleDate := GetDispatchUsageHistoryVisibleSinceDate(); visibleDate != "" && visibleDate > startDate {
+		startDate = visibleDate
+	}
+	if endDate < startDate || (visibleOwners != nil && len(visibleOwners) == 0) {
 		return []DispatchDailyStatement{}, nil
 	}
 	if !silentDB().Migrator().HasTable(&DispatchDailyStatement{}) {
@@ -313,10 +322,15 @@ func GetEarliestDailyStatementDate() string {
 	if DB == nil {
 		return ""
 	}
+	visibleDate := GetDispatchUsageHistoryVisibleSinceDate()
 	var earliest string
 	if silentDB().Migrator().HasTable(&DispatchDailyStatementRun{}) {
 		var minDate *string
-		if err := silentDB().Model(&DispatchDailyStatementRun{}).Select("MIN(statement_date)").Scan(&minDate).Error; err == nil && minDate != nil && *minDate != "" {
+		q := silentDB().Model(&DispatchDailyStatementRun{}).Select("MIN(statement_date)")
+		if visibleDate != "" {
+			q = q.Where("statement_date >= ?", visibleDate)
+		}
+		if err := q.Scan(&minDate).Error; err == nil && minDate != nil && *minDate != "" {
 			earliest = *minDate
 		}
 	}
@@ -325,6 +339,9 @@ func GetEarliestDailyStatementDate() string {
 		if earliest == "" || ledgerDate < earliest {
 			earliest = ledgerDate
 		}
+	}
+	if visibleDate != "" && (earliest == "" || earliest < visibleDate) {
+		return visibleDate
 	}
 	return earliest
 }
