@@ -1,6 +1,7 @@
 package model
 
 import (
+	"cmp"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
@@ -1663,46 +1664,87 @@ func DeadDispatchUsageRows(force bool, downstreams map[string]bool) ([]DispatchD
 	return filtered, nil
 }
 
+func isTransientDeadlockError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "deadlock") ||
+		strings.Contains(msg, "40p01") ||
+		strings.Contains(msg, "1213") ||
+		strings.Contains(msg, "database is locked")
+}
+
+func runWithDeadlockRetry(fn func() error) error {
+	var err error
+	for attempt := range 4 {
+		err = fn()
+		if err == nil || !isTransientDeadlockError(err) || attempt == 3 {
+			return err
+		}
+		time.Sleep(time.Duration(50<<attempt) * time.Millisecond)
+	}
+	return err
+}
+
 func RecordDispatchDownstreamHealth(observations []DispatchHealthObservation) error {
 	if len(observations) == 0 {
 		return nil
 	}
-	return silentDB().Transaction(func(tx *gorm.DB) error {
-		for _, obs := range observations {
-			var status *int
-			if obs.Status != nil && (*obs.Status == 1 || *obs.Status == 2 || *obs.Status == 3) {
-				v := *obs.Status
-				status = &v
-			}
-			var existing DispatchDownstreamHealth
-			err := tx.Where("downstream = ? AND remote_channel_id = ?", obs.Downstream, obs.RemoteChannelId).
-				First(&existing).Error
-			if errors.Is(err, gorm.ErrRecordNotFound) {
-				row := DispatchDownstreamHealth{
-					Downstream:      obs.Downstream,
-					RemoteChannelId: obs.RemoteChannelId,
-					Status:          status,
-					CheckedAtMs:     obs.CheckedAtMs,
-				}
-				if err := tx.Create(&row).Error; err != nil {
-					return err
-				}
-				continue
-			}
-			if err != nil {
-				return err
-			}
-			if obs.CheckedAtMs >= existing.CheckedAtMs {
-				if err := tx.Model(&DispatchDownstreamHealth{}).
-					Where("downstream = ? AND remote_channel_id = ? AND checked_at_ms <= ?",
-						obs.Downstream, obs.RemoteChannelId, obs.CheckedAtMs).
-					Updates(map[string]any{"status": status, "checked_at_ms": obs.CheckedAtMs}).Error; err != nil {
-					return err
-				}
-			}
+	sorted := make([]DispatchHealthObservation, len(observations))
+	copy(sorted, observations)
+	slices.SortFunc(sorted, func(a, b DispatchHealthObservation) int {
+		if a.Downstream != b.Downstream {
+			return strings.Compare(a.Downstream, b.Downstream)
 		}
-		return nil
+		return cmp.Compare(a.RemoteChannelId, b.RemoteChannelId)
 	})
+	const chunkSize = 200
+	for start := 0; start < len(sorted); start += chunkSize {
+		end := min(start+chunkSize, len(sorted))
+		chunk := sorted[start:end]
+		if err := runWithDeadlockRetry(func() error {
+			return silentDB().Transaction(func(tx *gorm.DB) error {
+				for _, obs := range chunk {
+					var status *int
+					if obs.Status != nil && (*obs.Status == 1 || *obs.Status == 2 || *obs.Status == 3) {
+						v := *obs.Status
+						status = &v
+					}
+					var existing DispatchDownstreamHealth
+					err := tx.Where("downstream = ? AND remote_channel_id = ?", obs.Downstream, obs.RemoteChannelId).
+						First(&existing).Error
+					if errors.Is(err, gorm.ErrRecordNotFound) {
+						row := DispatchDownstreamHealth{
+							Downstream:      obs.Downstream,
+							RemoteChannelId: obs.RemoteChannelId,
+							Status:          status,
+							CheckedAtMs:     obs.CheckedAtMs,
+						}
+						if err := tx.Create(&row).Error; err != nil {
+							return err
+						}
+						continue
+					}
+					if err != nil {
+						return err
+					}
+					if obs.CheckedAtMs >= existing.CheckedAtMs {
+						if err := tx.Model(&DispatchDownstreamHealth{}).
+							Where("downstream = ? AND remote_channel_id = ? AND checked_at_ms <= ?",
+								obs.Downstream, obs.RemoteChannelId, obs.CheckedAtMs).
+							Updates(map[string]any{"status": status, "checked_at_ms": obs.CheckedAtMs}).Error; err != nil {
+							return err
+						}
+					}
+				}
+				return nil
+			})
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func DispatchSettlementDue(downstream string, remoteID int, banTime *int64, now int64) (int64, error) {
@@ -1930,39 +1972,85 @@ func FinishDispatchBindingRequest(id int, status string, message string) error {
 		Updates(map[string]any{"status": status, "message": message}).Error
 }
 
-// UpdateChannelUsedQuotaBatch updates channels.used_quota only when changed.
+// UpdateChannelUsedQuotaBatch updates channels.used_quota in sorted ID order
+// and bounded transactions to prevent lock-order deadlocks across concurrent syncs.
 func UpdateChannelUsedQuotaBatch(updates map[int]int64) (int64, error) {
+	if len(updates) == 0 {
+		return 0, nil
+	}
+	cids := make([]int, 0, len(updates))
+	for cid := range updates {
+		cids = append(cids, cid)
+	}
+	slices.Sort(cids)
+	const chunkSize = 200
 	var changed int64
-	err := silentDB().Transaction(func(tx *gorm.DB) error {
-		for cid, val := range updates {
-			res := tx.Model(&Channel{}).Where("id = ? AND used_quota <> ?", cid, val).
-				Update("used_quota", val)
-			if res.Error != nil {
-				return res.Error
-			}
-			changed += res.RowsAffected
+	for start := 0; start < len(cids); start += chunkSize {
+		end := min(start+chunkSize, len(cids))
+		chunk := cids[start:end]
+		var chunkChanged int64
+		err := runWithDeadlockRetry(func() error {
+			chunkChanged = 0
+			return silentDB().Transaction(func(tx *gorm.DB) error {
+				for _, cid := range chunk {
+					val := updates[cid]
+					res := tx.Model(&Channel{}).Where("id = ? AND used_quota <> ?", cid, val).
+						Update("used_quota", val)
+					if res.Error != nil {
+						return res.Error
+					}
+					chunkChanged += res.RowsAffected
+				}
+				return nil
+			})
+		})
+		if err != nil {
+			return changed, err
 		}
-		return nil
-	})
-	return changed, err
+		changed += chunkChanged
+	}
+	return changed, nil
 }
 
-// UpdateChannelDispatchInfoBatch updates channels.dispatch_info only when changed.
+// UpdateChannelDispatchInfoBatch updates channels.dispatch_info in sorted ID
+// order and bounded transactions to prevent lock-order deadlocks.
 func UpdateChannelDispatchInfoBatch(updates map[int]string) (int64, error) {
+	if len(updates) == 0 {
+		return 0, nil
+	}
+	cids := make([]int, 0, len(updates))
+	for cid := range updates {
+		cids = append(cids, cid)
+	}
+	slices.Sort(cids)
+	const chunkSize = 200
 	var changed int64
-	err := silentDB().Transaction(func(tx *gorm.DB) error {
-		for cid, text := range updates {
-			res := tx.Model(&Channel{}).
-				Where("id = ? AND (dispatch_info IS NULL OR dispatch_info <> ?)", cid, text).
-				Update("dispatch_info", text)
-			if res.Error != nil {
-				return res.Error
-			}
-			changed += res.RowsAffected
+	for start := 0; start < len(cids); start += chunkSize {
+		end := min(start+chunkSize, len(cids))
+		chunk := cids[start:end]
+		var chunkChanged int64
+		err := runWithDeadlockRetry(func() error {
+			chunkChanged = 0
+			return silentDB().Transaction(func(tx *gorm.DB) error {
+				for _, cid := range chunk {
+					text := updates[cid]
+					res := tx.Model(&Channel{}).
+						Where("id = ? AND (dispatch_info IS NULL OR dispatch_info <> ?)", cid, text).
+						Update("dispatch_info", text)
+					if res.Error != nil {
+						return res.Error
+					}
+					chunkChanged += res.RowsAffected
+				}
+				return nil
+			})
+		})
+		if err != nil {
+			return changed, err
 		}
-		return nil
-	})
-	return changed, err
+		changed += chunkChanged
+	}
+	return changed, nil
 }
 
 // UpdateChannelLastSyncTimeBatch monotonically advances channels.last_sync_time
@@ -1986,22 +2074,27 @@ func UpdateChannelLastSyncTimeBatch(updates map[int]int64) (int64, error) {
 	for start := 0; start < len(cids); start += chunkSize {
 		end := min(start+chunkSize, len(cids))
 		chunk := cids[start:end]
-		err := silentDB().Transaction(func(tx *gorm.DB) error {
-			for _, cid := range chunk {
-				ts := updates[cid]
-				res := tx.Model(&Channel{}).
-					Where("id = ? AND (last_sync_time IS NULL OR last_sync_time < ?)", cid, ts).
-					Update("last_sync_time", ts)
-				if res.Error != nil {
-					return res.Error
+		var chunkChanged int64
+		err := runWithDeadlockRetry(func() error {
+			chunkChanged = 0
+			return silentDB().Transaction(func(tx *gorm.DB) error {
+				for _, cid := range chunk {
+					ts := updates[cid]
+					res := tx.Model(&Channel{}).
+						Where("id = ? AND (last_sync_time IS NULL OR last_sync_time < ?)", cid, ts).
+						Update("last_sync_time", ts)
+					if res.Error != nil {
+						return res.Error
+					}
+					chunkChanged += res.RowsAffected
 				}
-				changed += res.RowsAffected
-			}
-			return nil
+				return nil
+			})
 		})
 		if err != nil {
 			return changed, err
 		}
+		changed += chunkChanged
 	}
 	return changed, nil
 }

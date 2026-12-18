@@ -1,6 +1,7 @@
 package model
 
 import (
+	"cmp"
 	"errors"
 	"net/url"
 	"slices"
@@ -152,8 +153,10 @@ func RecordDispatchUsageLedgerDeltas(deltas []DispatchUsageLedgerDelta) error {
 	if !silentDB().Migrator().HasTable(&DispatchUsageTotal{}) || !silentDB().Migrator().HasTable(&DispatchUsageHourly{}) {
 		return nil
 	}
-	return silentDB().Transaction(func(tx *gorm.DB) error {
-		return recordDispatchUsageLedgerDeltasTx(tx, deltas)
+	return runWithDeadlockRetry(func() error {
+		return silentDB().Transaction(func(tx *gorm.DB) error {
+			return recordDispatchUsageLedgerDeltasTx(tx, deltas)
+		})
 	})
 }
 
@@ -194,10 +197,23 @@ func recordDispatchUsageLedgerDeltasTx(tx *gorm.DB, deltas []DispatchUsageLedger
 		return nil
 	}
 
+	totalKeys := make([]totalKey, 0, len(totalAgg))
 	for key, delta := range totalAgg {
-		if delta == 0 {
-			continue
+		if delta != 0 {
+			totalKeys = append(totalKeys, key)
 		}
+	}
+	slices.SortFunc(totalKeys, func(a, b totalKey) int {
+		if a.userId != b.userId {
+			return cmp.Compare(a.userId, b.userId)
+		}
+		if a.source != b.source {
+			return strings.Compare(a.source, b.source)
+		}
+		return strings.Compare(a.downstream, b.downstream)
+	})
+	for _, key := range totalKeys {
+		delta := totalAgg[key]
 		row := DispatchUsageTotal{
 			UserId:     key.userId,
 			Source:     key.source,
@@ -216,10 +232,26 @@ func recordDispatchUsageLedgerDeltasTx(tx *gorm.DB, deltas []DispatchUsageLedger
 		}
 	}
 
+	hourlyKeys := make([]hourlyKey, 0, len(hourlyAgg))
 	for key, delta := range hourlyAgg {
-		if delta == 0 {
-			continue
+		if delta != 0 {
+			hourlyKeys = append(hourlyKeys, key)
 		}
+	}
+	slices.SortFunc(hourlyKeys, func(a, b hourlyKey) int {
+		if a.hourStart != b.hourStart {
+			return cmp.Compare(a.hourStart, b.hourStart)
+		}
+		if a.userId != b.userId {
+			return cmp.Compare(a.userId, b.userId)
+		}
+		if a.source != b.source {
+			return strings.Compare(a.source, b.source)
+		}
+		return strings.Compare(a.downstream, b.downstream)
+	})
+	for _, key := range hourlyKeys {
+		delta := hourlyAgg[key]
 		row := DispatchUsageHourly{
 			HourStart:  key.hourStart,
 			UserId:     key.userId,
@@ -324,6 +356,7 @@ func EnsureDispatchUsageLedgerInitialized(forceRebuildTotals bool) error {
 		source    string
 	}, len(channels))
 
+	laggingChannels := make(map[int]int64)
 	for _, ch := range channels {
 		activeChannelIDs[ch.Id] = true
 		baseURL := ""
@@ -344,8 +377,18 @@ func EnsureDispatchUsageLedgerInitialized(forceRebuildTotals bool) error {
 			totalAgg[totalKey{userId: ch.CreatorId, source: src, downstream: normalizeLedgerDownstream(ds)}] += val
 			partSum += val
 		}
-		if rem := ch.UsedQuota - partSum; rem != 0 {
+		effectiveQuota := ch.UsedQuota
+		if forceRebuildTotals && partSum > ch.UsedQuota {
+			laggingChannels[ch.Id] = partSum
+			effectiveQuota = partSum
+		}
+		if rem := effectiveQuota - partSum; rem != 0 {
 			totalAgg[totalKey{userId: ch.CreatorId, source: src, downstream: dispatchUnattributedDownstream}] += rem
+		}
+	}
+	if len(laggingChannels) > 0 {
+		if _, err := UpdateChannelUsedQuotaBatch(laggingChannels); err != nil {
+			return err
 		}
 	}
 
