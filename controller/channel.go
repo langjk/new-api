@@ -2425,6 +2425,7 @@ func CopyChannel(c *gin.Context) {
 	clone.BalanceDetail = nil
 	clone.OtherInfo = ""
 	clone.DispatchInfo = ""
+	clone.LastSyncTime = 0
 	if c.GetInt("role") < common.RoleRootUser {
 		zeroPriority := int64(0)
 		zeroWeight := uint(0)

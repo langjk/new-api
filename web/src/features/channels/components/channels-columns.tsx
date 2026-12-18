@@ -985,6 +985,46 @@ export function useChannelsColumns(
         minSize: 180,
       },
 
+      // Last Synced column (most recent successful downstream usage/status sync)
+      {
+        accessorKey: 'last_sync_time',
+        header: t('Last Synced'),
+        meta: { mobileHidden: true },
+        cell: ({ row }) => {
+          if (isTagAggregateRow(row.original)) return null
+          const lastSyncTime = row.original.last_sync_time ?? 0
+          if (!lastSyncTime || lastSyncTime <= 0) {
+            return <span className='text-muted-foreground text-xs'>-</span>
+          }
+
+          const timeText = formatRelativeTime(lastSyncTime, locale)
+          const fullDate = formatTimestampToDate(lastSyncTime)
+
+          return (
+            <TooltipProvider>
+              <Tooltip>
+                <TooltipTrigger
+                  render={
+                    <StatusBadge
+                      label={timeText}
+                      variant='neutral'
+                      size='sm'
+                      copyable={false}
+                      className='-ml-1.5 cursor-pointer'
+                    />
+                  }
+                />
+                <TooltipContent side='top'>
+                  <p className='font-mono text-sm'>{fullDate}</p>
+                </TooltipContent>
+              </Tooltip>
+            </TooltipProvider>
+          )
+        },
+        size: 130,
+        minSize: 110,
+      },
+
       // Type column
       {
         accessorKey: 'type',

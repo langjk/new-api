@@ -357,6 +357,9 @@ func (r *Runner) ensureInitialized() error {
 	if err := model.EnsureDispatchUsageLedgerInitialized(false); err != nil {
 		return err
 	}
+	if err := model.EnsureChannelLastSyncTimeBackfilled(); err != nil {
+		return err
+	}
 	r.mu.Lock()
 	if r.lastDashboardSync.IsZero() {
 		if ts := LastChannelTotalsUpdatedAt(); ts > 0 {
@@ -2447,6 +2450,7 @@ func (r *Runner) UsageSync(ctx context.Context, cfg model.DispatchConfig, force 
 	}
 
 	recomputeCIDs := make(map[int]bool)
+	channelSyncTimes := make(map[int]int64)
 	type keywordAutoDisableCandidate struct {
 		downstream string
 		remoteID   int
@@ -2509,6 +2513,7 @@ func (r *Runner) UsageSync(ctx context.Context, cfg model.DispatchConfig, force 
 			if stats == nil && fetch.NotFound {
 				delStats := deletedChannelDisabledStats(h.UsedQuota, h.BanReason, h.BanTime, fetch.Error, syncedAt)
 				observations[key] = delStats
+				channelSyncTimes[masterID] = max(channelSyncTimes[masterID], syncedAt)
 				_ = model.UpdateDispatchHistoryStats(h.Id, delStats.UsedQuota, delStats.BanReason, delStats.BanTime, "dead")
 				if fErr := model.FinalizeDispatchSettlement(h.Downstream, h.RemoteChannelId, syncedAt); fErr == nil {
 					report.Finalized++
@@ -2527,6 +2532,11 @@ func (r *Runner) UsageSync(ctx context.Context, cfg model.DispatchConfig, force 
 				}
 				continue
 			}
+			histSyncSec := stats.FetchedAtMs / 1000
+			if histSyncSec <= 0 {
+				histSyncSec = syncedAt
+			}
+			channelSyncTimes[masterID] = max(channelSyncTimes[masterID], histSyncSec)
 			stDead := stats.Status != nil && (*stats.Status == 2 || *stats.Status == 3) && !stats.ActivationPending
 			nextStatus := "ok"
 			eventOverride := ""
@@ -2599,6 +2609,7 @@ func (r *Runner) UsageSync(ctx context.Context, cfg model.DispatchConfig, force 
 			if stats == nil && fetch.NotFound {
 				delStats := deletedChannelDisabledStats(leg.UsedQuota, leg.BanReason, leg.BanTime, fetch.Error, syncedAt)
 				observations[key] = delStats
+				channelSyncTimes[masterID] = max(channelSyncTimes[masterID], syncedAt)
 				_ = model.SetDispatchStats(masterID, leg.Downstream, leg.DownstreamGroup, delStats.UsedQuota, delStats.BanReason, delStats.BanTime)
 				_ = model.MarkDispatchDead(masterID, leg.Downstream, leg.DownstreamGroup)
 				if fErr := model.FinalizeDispatchSettlement(leg.Downstream, *rid, syncedAt); fErr == nil {
@@ -2618,6 +2629,11 @@ func (r *Runner) UsageSync(ctx context.Context, cfg model.DispatchConfig, force 
 				}
 				continue
 			}
+			legSyncSec := stats.FetchedAtMs / 1000
+			if legSyncSec <= 0 {
+				legSyncSec = syncedAt
+			}
+			channelSyncTimes[masterID] = max(channelSyncTimes[masterID], legSyncSec)
 			statsChanged := dispatchStatsChanged(leg.UsedQuota, leg.BanReason, leg.BanTime, stats)
 			if statsChanged {
 				_ = model.SetDispatchStats(masterID, leg.Downstream, leg.DownstreamGroup, stats.UsedQuota, stats.BanReason, stats.BanTime)
@@ -2689,6 +2705,7 @@ func (r *Runner) UsageSync(ctx context.Context, cfg model.DispatchConfig, force 
 		if stats == nil && fetch.NotFound {
 			delStats := deletedChannelDisabledStats(h.UsedQuota, h.BanReason, h.BanTime, fetch.Error, nowSec)
 			observations[key] = delStats
+			channelSyncTimes[h.ChannelId] = max(channelSyncTimes[h.ChannelId], nowSec)
 			if dispatchStatsChanged(h.UsedQuota, h.BanReason, h.BanTime, delStats) {
 				if h.SourceTable == "dispatch_history" {
 					_ = model.UpdateDispatchHistoryStats(h.HistoryId, delStats.UsedQuota, delStats.BanReason, delStats.BanTime, "dead")
@@ -2720,6 +2737,7 @@ func (r *Runner) UsageSync(ctx context.Context, cfg model.DispatchConfig, force 
 		if fetchedSec <= 0 {
 			fetchedSec = nowSec
 		}
+		channelSyncTimes[h.ChannelId] = max(channelSyncTimes[h.ChannelId], fetchedSec)
 		remoteDisabled := stats.Status != nil && (*stats.Status == 2 || *stats.Status == 3) && !stats.ActivationPending
 		remoteActive := stats.Status != nil && *stats.Status == 1 && !stats.ActivationPending
 		if !remoteDisabled {
@@ -2841,6 +2859,11 @@ func (r *Runner) UsageSync(ctx context.Context, cfg model.DispatchConfig, force 
 	}
 	if err := model.RecordDispatchDownstreamHealth(healthObs); err != nil {
 		return report, err
+	}
+	if len(channelSyncTimes) > 0 {
+		if _, err := model.UpdateChannelLastSyncTimeBatch(channelSyncTimes); err != nil {
+			return report, err
+		}
 	}
 
 	if cfg.UsageDeadHandling && len(keywordAutoDisable) > 0 {

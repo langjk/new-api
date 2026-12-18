@@ -19,10 +19,11 @@ import (
 )
 
 const (
-	DispatchMetaWatermark         = "discover_watermark"
-	DispatchMetaManualV1          = "manual_dispatch_v1"
-	DispatchMetaLastRepushRequest = "last_repush_request"
-	DispatchMetaInstance          = "dispatch_instance"
+	DispatchMetaWatermark          = "discover_watermark"
+	DispatchMetaManualV1           = "manual_dispatch_v1"
+	DispatchMetaLastRepushRequest  = "last_repush_request"
+	DispatchMetaInstance           = "dispatch_instance"
+	DispatchMetaLastSyncBackfillV1 = "channel_last_sync_backfill_v1"
 
 	DispatchSnapshotSites         = "downstream_sites"
 	DispatchSnapshotChannelTotals = "channel_totals"
@@ -1962,6 +1963,121 @@ func UpdateChannelDispatchInfoBatch(updates map[int]string) (int64, error) {
 		return nil
 	})
 	return changed, err
+}
+
+// UpdateChannelLastSyncTimeBatch monotonically advances channels.last_sync_time
+// in sorted ID order and bounded transactions to avoid lock-order conflicts.
+func UpdateChannelLastSyncTimeBatch(updates map[int]int64) (int64, error) {
+	if len(updates) == 0 {
+		return 0, nil
+	}
+	cids := make([]int, 0, len(updates))
+	for cid, ts := range updates {
+		if cid > 0 && ts > 0 {
+			cids = append(cids, cid)
+		}
+	}
+	if len(cids) == 0 {
+		return 0, nil
+	}
+	slices.Sort(cids)
+	const chunkSize = 500
+	var changed int64
+	for start := 0; start < len(cids); start += chunkSize {
+		end := min(start+chunkSize, len(cids))
+		chunk := cids[start:end]
+		err := silentDB().Transaction(func(tx *gorm.DB) error {
+			for _, cid := range chunk {
+				ts := updates[cid]
+				res := tx.Model(&Channel{}).
+					Where("id = ? AND (last_sync_time IS NULL OR last_sync_time < ?)", cid, ts).
+					Update("last_sync_time", ts)
+				if res.Error != nil {
+					return res.Error
+				}
+				changed += res.RowsAffected
+			}
+			return nil
+		})
+		if err != nil {
+			return changed, err
+		}
+	}
+	return changed, nil
+}
+
+// EnsureChannelLastSyncTimeBackfilled performs a one-time idempotent backfill
+// of channels.last_sync_time from verified dispatch_downstream_healths records.
+func EnsureChannelLastSyncTimeBackfilled() error {
+	_, exists, err := GetDispatchMeta(DispatchMetaLastSyncBackfillV1)
+	if err != nil || exists {
+		return err
+	}
+	type healthKey struct {
+		ds  string
+		rid int
+	}
+	var healthRows []struct {
+		Downstream      string
+		RemoteChannelId int
+		CheckedAtMs     int64
+	}
+	if err := silentDB().Model(&DispatchDownstreamHealth{}).
+		Select("downstream", "remote_channel_id", "checked_at_ms").
+		Where("status IS NOT NULL AND checked_at_ms > 0").
+		Find(&healthRows).Error; err != nil {
+		return err
+	}
+	healthSec := make(map[healthKey]int64, len(healthRows))
+	for _, h := range healthRows {
+		if sec := h.CheckedAtMs / 1000; sec > 0 {
+			healthSec[healthKey{ds: h.Downstream, rid: h.RemoteChannelId}] = sec
+		}
+	}
+	maxSync := make(map[int]int64)
+	if len(healthSec) > 0 {
+		var mappings []struct {
+			ChannelId       int
+			Downstream      string
+			RemoteChannelId *int
+		}
+		if err := silentDB().Model(&DispatchMapping{}).
+			Select("channel_id", "downstream", "remote_channel_id").
+			Where("remote_channel_id IS NOT NULL AND downstream <> ?", "-").
+			Find(&mappings).Error; err != nil {
+			return err
+		}
+		for _, m := range mappings {
+			if m.RemoteChannelId == nil {
+				continue
+			}
+			if sec := healthSec[healthKey{ds: m.Downstream, rid: *m.RemoteChannelId}]; sec > maxSync[m.ChannelId] {
+				maxSync[m.ChannelId] = sec
+			}
+		}
+		var histories []struct {
+			ChannelId       int
+			Downstream      string
+			RemoteChannelId int
+		}
+		if err := silentDB().Model(&DispatchHistory{}).
+			Select("channel_id", "downstream", "remote_channel_id").
+			Where("downstream <> ?", "-").
+			Find(&histories).Error; err != nil {
+			return err
+		}
+		for _, h := range histories {
+			if sec := healthSec[healthKey{ds: h.Downstream, rid: h.RemoteChannelId}]; sec > maxSync[h.ChannelId] {
+				maxSync[h.ChannelId] = sec
+			}
+		}
+	}
+	if len(maxSync) > 0 {
+		if _, err := UpdateChannelLastSyncTimeBatch(maxSync); err != nil {
+			return err
+		}
+	}
+	return SetDispatchMeta(DispatchMetaLastSyncBackfillV1, "1")
 }
 
 // AutoDisableMasterChannel transitions an enabled channel (status=1) to auto-disabled (status=3).

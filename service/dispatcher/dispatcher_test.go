@@ -2721,3 +2721,80 @@ func TestUsageSyncLedgerIncrementSlimDetailsAnd60DayRetention(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, total+1, remaining)
 }
+
+func TestChannelLastSyncTimeUpdateAndBackfill(t *testing.T) {
+	setupDispatcherTestDB(t)
+
+	now := time.Now().Unix()
+	require.NoError(t, model.DB.Create(&model.Channel{Id: 901, Name: "sync-ok", Key: "k1", Group: "ds-sync-g", Status: common.ChannelStatusEnabled}).Error)
+	require.NoError(t, model.DB.Create(&model.Channel{Id: 902, Name: "sync-fail", Key: "k2", Group: "ds-sync-g", Status: common.ChannelStatusEnabled, LastSyncTime: now - 1000}).Error)
+	require.NoError(t, model.DB.Create(&model.Channel{Id: 903, Name: "sync-backfill", Key: "k3", Group: "ds-sync-g", Status: common.ChannelStatusEnabled}).Error)
+
+	rid1, rid2, rid3 := 1001, 1002, 1003
+	require.NoError(t, model.DB.Create(&model.DispatchMapping{
+		ChannelId: 901, Downstream: "ds-sync", DownstreamGroup: "g", Status: "ok", RemoteChannelId: &rid1, CreatedAt: now - 500, UpdatedAt: now - 500,
+	}).Error)
+	require.NoError(t, model.DB.Create(&model.DispatchMapping{
+		ChannelId: 902, Downstream: "ds-sync", DownstreamGroup: "g", Status: "ok", RemoteChannelId: &rid2, CreatedAt: now - 500, UpdatedAt: now - 500,
+	}).Error)
+	require.NoError(t, model.DB.Create(&model.DispatchMapping{
+		ChannelId: 903, Downstream: "ds-sync", DownstreamGroup: "g", Status: "dead", RemoteChannelId: &rid3, CreatedAt: now - 500, UpdatedAt: now - 500,
+	}).Error)
+	require.NoError(t, model.DB.Create(&model.DispatchHistory{
+		ChannelId: 903, Downstream: "ds-sync", DownstreamGroup: "g", Status: "dead", RemoteChannelId: 1004, RetiredAt: now - 400,
+	}).Error)
+
+	st1 := 1
+	require.NoError(t, model.DB.Create(&model.DispatchDownstreamHealth{
+		Downstream: "ds-sync", RemoteChannelId: rid3, Status: &st1, CheckedAtMs: (now - 300) * 1000,
+	}).Error)
+	require.NoError(t, model.DB.Create(&model.DispatchDownstreamHealth{
+		Downstream: "ds-sync", RemoteChannelId: 1004, Status: &st1, CheckedAtMs: (now - 120) * 1000,
+	}).Error)
+	// Failed health check (status=nil) must not backfill a sync timestamp.
+	require.NoError(t, model.DB.Create(&model.DispatchDownstreamHealth{
+		Downstream: "ds-sync", RemoteChannelId: rid1, Status: nil, CheckedAtMs: (now - 50) * 1000,
+	}).Error)
+
+	require.NoError(t, model.EnsureChannelLastSyncTimeBackfilled())
+	var ch901, ch903 model.Channel
+	require.NoError(t, model.DB.First(&ch901, 901).Error)
+	require.NoError(t, model.DB.First(&ch903, 903).Error)
+	assert.Equal(t, int64(0), ch901.LastSyncTime, "failed health row should not backfill last_sync_time")
+	assert.Equal(t, now-120, ch903.LastSyncTime, "backfill should pick max verified sync across mappings and histories")
+
+	// Repeat call must be idempotent.
+	require.NoError(t, model.EnsureChannelLastSyncTimeBackfilled())
+
+	// UsageSync advances last_sync_time on success and leaves it unchanged on fetch failure.
+	cfg := model.DefaultDispatchConfig()
+	cfg.Downstreams = []model.DispatchDownstreamConfig{{Name: "ds-sync", BaseURL: "http://127.0.0.1:1", Enabled: true}}
+	runner := NewRunner()
+	fetchedMs := (now - 10) * 1000
+	used := int64(250)
+	snap := map[usageTarget]ChannelStatsFetch{
+		{downstream: "ds-sync", remoteID: rid1}: {Stats: &ChannelStats{Status: &st1, UsedQuota: &used, FetchedAtMs: fetchedMs}},
+		{downstream: "ds-sync", remoteID: rid2}: {Error: "timeout"},
+	}
+	_, err := runner.UsageSync(context.Background(), cfg, false, snap)
+	require.NoError(t, err)
+
+	var ch902 model.Channel
+	require.NoError(t, model.DB.First(&ch901, 901).Error)
+	require.NoError(t, model.DB.First(&ch902, 902).Error)
+	assert.Equal(t, now-10, ch901.LastSyncTime)
+	assert.Equal(t, now-1000, ch902.LastSyncTime, "failed fetch must not advance last_sync_time")
+
+	// Older sync timestamp must not regress channel last_sync_time.
+	changed, err := model.UpdateChannelLastSyncTimeBatch(map[int]int64{901: now - 500})
+	require.NoError(t, err)
+	assert.Equal(t, int64(0), changed)
+	require.NoError(t, model.DB.First(&ch901, 901).Error)
+	assert.Equal(t, now-10, ch901.LastSyncTime)
+
+	// Sorting by last_sync_time asc puts oldest-synced channel first.
+	var ordered []model.Channel
+	require.NoError(t, model.NewChannelSortOptions("last_sync_time", "asc", false).Apply(model.DB.Model(&model.Channel{})).Find(&ordered).Error)
+	require.Len(t, ordered, 3)
+	assert.Equal(t, []int{902, 903, 901}, []int{ordered[0].Id, ordered[1].Id, ordered[2].Id})
+}

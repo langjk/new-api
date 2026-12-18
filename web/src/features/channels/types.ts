@@ -118,6 +118,7 @@ export const channelSchema = z.object({
   }),
   settings: z.string().default('{}'), // other_settings JSON
   dispatch_info: z.string().nullish(), // 外部 dispatcher 写入的中转/派发状态
+  last_sync_time: z.number().optional(), // 最近一次下游用量/状态成功同步时间（Unix 秒）
   azure_meta: z.string().nullish(), // 外部 dispatcher 写入的 Azure 等级/区域检测
 })
 
@@ -341,6 +342,7 @@ export type ChannelSortBy =
   | 'balance'
   | 'response_time'
   | 'test_time'
+  | 'last_sync_time'
 
 export type ChannelSortOrder = 'asc' | 'desc'
 

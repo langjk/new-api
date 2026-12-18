@@ -266,6 +266,7 @@ var channelReadOnlyFields = map[string]struct{}{
 	"balance_detail":          {},
 	"other_info":              {}, // server-managed status_reason, status_time, and balance_detail
 	"dispatch_info":           {}, // written by the external dispatcher, never by client
+	"last_sync_time":          {}, // written by dispatcher usage sync, never by client
 	"azure_meta":              {}, // written by manual channel tests, never by client
 	"creator_id":              {}, // set at creation time, immutable
 	"creator_username":        {}, // computed from the uploader's user record
@@ -351,6 +352,7 @@ func clearChannelReadOnlyFields(channel *PatchChannel) {
 	channel.BalanceDetail = nil
 	channel.OtherInfo = ""
 	channel.DispatchInfo = ""
+	channel.LastSyncTime = 0
 	channel.AzureMeta = nil
 	channel.CreatorId = 0
 }
@@ -372,6 +374,7 @@ func clearNewChannelServerFields(channel *model.Channel) {
 	channel.BalanceDetail = nil
 	channel.OtherInfo = ""
 	channel.DispatchInfo = ""
+	channel.LastSyncTime = 0
 	channel.AzureMeta = nil
 	channel.CreatorUsername = ""
 	channel.CreatorParentUsername = ""

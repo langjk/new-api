@@ -72,6 +72,9 @@ type Channel struct {
 	// 外部 dispatcher 写入的中转/派发状态（形如 "下游·状态"，如 noahgrape·ok）。new-api 不写它，仅展示。
 	DispatchInfo string `json:"dispatch_info" gorm:"type:text"`
 
+	// LastSyncTime is the Unix timestamp (seconds) of the channel's most recent successful downstream usage/status sync.
+	LastSyncTime int64 `json:"last_sync_time" gorm:"bigint;default:0;index"`
+
 	// AzureMeta stores per-model quota metadata from Azure probes (initial + 24h
 	// full-model refresh) and successful manual tests.
 	// Example: [{"model":"gpt-4o","tier":1,"tpm":250000,"rpm":250,"region":"eastus2","probed_at":1234567890}]
@@ -170,12 +173,13 @@ type ChannelSortOptions struct {
 }
 
 var channelSortColumns = map[string]string{
-	"id":            "id",
-	"name":          "name",
-	"priority":      "priority",
-	"balance":       "balance",
-	"response_time": "response_time",
-	"test_time":     "test_time",
+	"id":             "id",
+	"name":           "name",
+	"priority":       "priority",
+	"balance":        "balance",
+	"response_time":  "response_time",
+	"test_time":      "test_time",
+	"last_sync_time": "last_sync_time",
 }
 
 func NewChannelSortOptions(sortBy string, sortOrder string, idSort bool) ChannelSortOptions {

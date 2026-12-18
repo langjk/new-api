@@ -114,12 +114,12 @@ func TestUpdateChannelPreservesReadOnlyFieldsRegardlessOfJSONSpelling(t *testing
 					Type: 1, Name: "before", Key: "private-test-key", CreatorId: 2,
 					CreatedTime: 11, TestTime: 22, ResponseTime: 33, Balance: 44.5,
 					BalanceUpdatedTime: 55, UsedQuota: 66, Models: "gpt-4o", Group: "default",
-					DispatchInfo: `[{"ds":"saved","st":"ok","rid":7}]`, AzureMeta: common.GetPointer(`{"region":"saved"}`),
+					DispatchInfo: `[{"ds":"saved","st":"ok","rid":7}]`, LastSyncTime: 77, AzureMeta: common.GetPointer(`{"region":"saved"}`),
 				}
 				require.NoError(t, model.DB.Create(&channel).Error)
 				fields := map[string]any{
 					"creator_id": 999, "created_time": 901, "test_time": 902, "response_time": 903,
-					"balance": 904.5, "balance_updated_time": 905, "used_quota": 906,
+					"balance": 904.5, "balance_updated_time": 905, "used_quota": 906, "last_sync_time": 907,
 					"dispatch_info": "forged-dispatch", "azure_meta": "forged-azure", "creator_username": "forged-owner",
 					"creator_parent_username": "forged-parent",
 					"balance_detail":          map[string]any{"error": "forged-detail"}, "key_duplicate": true, "key_duplicate_ids": []int{999},
@@ -150,6 +150,7 @@ func TestUpdateChannelPreservesReadOnlyFieldsRegardlessOfJSONSpelling(t *testing
 				assert.Equal(t, channel.BalanceUpdatedTime, stored.BalanceUpdatedTime)
 				assert.Equal(t, channel.UsedQuota, stored.UsedQuota)
 				assert.Equal(t, channel.DispatchInfo, stored.DispatchInfo)
+				assert.Equal(t, channel.LastSyncTime, stored.LastSyncTime)
 				assert.Equal(t, channel.AzureMeta, stored.AzureMeta)
 				assert.Equal(t, channel.Key, stored.Key)
 				assert.Equal(t, "after", stored.Name)

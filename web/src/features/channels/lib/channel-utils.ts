@@ -673,6 +673,7 @@ export function aggregateChannelsByTag(
         weight: -1 as unknown as number | null,
         balance: 0,
         test_time: 0,
+        last_sync_time: 0,
         created_time: 0,
         balance_updated_time: 0,
         models: '',

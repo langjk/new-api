@@ -164,6 +164,14 @@ test('vendor is rendered in its own column after name while duplicate numbers st
   expect(columnIds.indexOf('dispatch_info')).toBe(
     columnIds.indexOf('creator_username') + 1
   )
+  expect(columnIds.indexOf('last_sync_time')).toBe(
+    columnIds.indexOf('dispatch_info') + 1
+  )
+
+  const lastSyncHeader = screen.getByRole('columnheader', {
+    name: 'Last Synced',
+  })
+  expect(lastSyncHeader).toHaveAttribute('data-sortable', 'true')
 
   const vendorHeader = screen.getByRole('columnheader', { name: 'Vendor' })
   expect(vendorHeader).toHaveAttribute('data-sortable', 'false')
