@@ -78,6 +78,8 @@ func setupDispatcherTestDB(t *testing.T) {
 			&model.DispatchSyncLog{},
 			&model.DispatchChannelSyncLog{},
 			&model.DispatchPushLog{},
+			&model.DispatchUsageTotal{},
+			&model.DispatchUsageHourly{},
 		), "AutoMigrate pass %d", pass+1)
 	}
 }
@@ -2608,4 +2610,114 @@ func TestAzureNewProbeAutoDisablePolicy(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestUsageSyncLedgerIncrementSlimDetailsAnd60DayRetention(t *testing.T) {
+	setupDispatcherTestDB(t)
+
+	assert.Equal(t, int64(60*86400), model.DispatchChannelSyncLogRetentionSeconds)
+	assert.Equal(t, 0, model.DispatchChannelSyncLogMaxRows)
+	assert.Equal(t, int64(60*86400), model.DispatchSyncLogRetentionSeconds)
+	assert.Equal(t, 0, model.DispatchSyncLogMaxRows)
+	assert.Equal(t, int64(60*86400), model.DispatchPushLogRetentionSeconds)
+	assert.Equal(t, 0, model.DispatchPushLogMaxRows)
+
+	now := time.Now().Unix()
+	require.NoError(t, model.DB.Create(&model.Channel{
+		Id: 801, Name: "vertex-ch", Type: 41, Status: common.ChannelStatusEnabled,
+		Key: "sk-secret-801", Group: "ds-g", UsedQuota: 1000, CreatorId: 56,
+	}).Error)
+	rid := 901
+	initialQuota := int64(1000)
+	require.NoError(t, model.DB.Create(&model.DispatchMapping{
+		ChannelId: 801, Downstream: "ds-ledger", DownstreamGroup: "g",
+		Status: "ok", RemoteChannelId: &rid, UsedQuota: &initialQuota,
+		CreatedAt: now - 600, UpdatedAt: now - 600,
+	}).Error)
+
+	require.NoError(t, model.EnsureDispatchUsageLedgerInitialized(false))
+
+	// First usage sync increases remote quota from 1000 -> 1450 (+450, routine quota_changed).
+	// Second usage sync marks remote channel disabled with quota 1450 -> 1500 (+50, marked_dead).
+	callCount := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		callCount++
+		w.Header().Set("Content-Type", "application/json")
+		if callCount == 1 {
+			_, _ = w.Write([]byte(`{"success":true,"data":{"id":901,"status":1,"used_quota":1450,"name":"remote-901","group":"g","response_time":120}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"success":true,"data":{"id":901,"status":3,"used_quota":1500,"name":"remote-901","group":"g","other_info":"{\"status_reason\":\"quota exhausted\"}"}}`))
+	}))
+	defer srv.Close()
+
+	cfg := model.DefaultDispatchConfig()
+	cfg.Enabled = true
+	cfg.Downstreams = []model.DispatchDownstreamConfig{
+		{Name: "ds-ledger", BaseURL: srv.URL, AuthMode: "token", Token: "tok", UserID: "1", Enabled: true},
+	}
+	cfg.RoutePrefixes = map[string]string{"ds-ledger": "ds"}
+
+	runner := NewRunner()
+	defer runner.closeClients()
+
+	// Routine quota_changed sync.
+	rep1, err := runner.UsageSync(context.Background(), cfg, true, nil)
+	require.NoError(t, err)
+	runner.recordUsageSyncLog(model.DispatchSyncTypeUsage, model.DispatchSyncTriggerManual, time.Now(), rep1, nil)
+
+	// Marked disabled sync.
+	rep2, err := runner.UsageSync(context.Background(), cfg, true, nil)
+	require.NoError(t, err)
+	runner.recordUsageSyncLog(model.DispatchSyncTypeUsage, model.DispatchSyncTriggerManual, time.Now(), rep2, nil)
+
+	// Verify sync logs: routine quota_changed omits bulky remote_channel/master_channel, while marked_dead retains both.
+	logs, total, summary, err := model.GetDispatchChannelSyncLogs(model.DispatchChannelSyncLogFilter{ChannelId: 801}, 0, 10)
+	require.NoError(t, err)
+	require.GreaterOrEqual(t, total, int64(2))
+	assert.Equal(t, int64(500), summary.TotalDeltaQuota)
+
+	byEvent := make(map[string]*model.DispatchChannelSyncLog, len(logs))
+	for _, l := range logs {
+		byEvent[l.Event] = l
+		assert.Equal(t, 56, l.CreatorId)
+		assert.Equal(t, "gemini-google-vertex", l.ChannelSource)
+	}
+	require.Contains(t, byEvent, model.DispatchChannelEventQuotaChanged)
+	require.Contains(t, byEvent, model.DispatchChannelEventMarkedDead)
+	var routineDetails, deadDetails map[string]any
+	require.NoError(t, common.UnmarshalJsonStr(string(byEvent[model.DispatchChannelEventQuotaChanged].Details), &routineDetails))
+	assert.NotContains(t, routineDetails, "remote_channel")
+	assert.NotContains(t, routineDetails, "master_channel")
+
+	require.NoError(t, common.UnmarshalJsonStr(string(byEvent[model.DispatchChannelEventMarkedDead].Details), &deadDetails))
+	assert.Contains(t, deadDetails, "remote_channel")
+	assert.Contains(t, deadDetails, "master_channel")
+
+	// Verify cumulative ledger equals initial 1000 + 450 + 50 = 1500 and hourly ledger equals 500.
+	totals, _, err := model.LoadDispatchUsageTotals([]int{56})
+	require.NoError(t, err)
+	require.Len(t, totals, 1)
+	assert.Equal(t, int64(1500), totals[0].Quota)
+	assert.Equal(t, "gemini-google-vertex", totals[0].Source)
+	assert.Equal(t, "ds-ledger", totals[0].Downstream)
+
+	curHour := now - now%3600
+	hourly, err := model.LoadDispatchUsageHourly(curHour-3600, curHour+3600, []int{56})
+	require.NoError(t, err)
+	var hourlySum int64
+	for _, h := range hourly {
+		hourlySum += h.Quota
+	}
+	assert.Equal(t, int64(500), hourlySum)
+
+	// Verify 60-day retention prunes rows older than 60 days while keeping 45-day-old rows (no MaxRows cap).
+	require.NoError(t, model.CreateDispatchChannelSyncLogsBatch([]model.DispatchChannelSyncLog{
+		{SyncedAt: now - 45*86400, ChannelId: 801, Downstream: "ds-ledger", RemoteChannelId: 901, Status: model.DispatchSyncStatusSuccess, Event: model.DispatchChannelEventQuotaChanged, DeltaQuota: 10},
+		{SyncedAt: now - 61*86400, ChannelId: 801, Downstream: "ds-ledger", RemoteChannelId: 901, Status: model.DispatchSyncStatusSuccess, Event: model.DispatchChannelEventQuotaChanged, DeltaQuota: 20},
+	}))
+	require.NoError(t, model.PruneDispatchChannelSyncLogs(model.DispatchChannelSyncLogRetentionSeconds, model.DispatchChannelSyncLogMaxRows))
+	_, remaining, _, err := model.GetDispatchChannelSyncLogs(model.DispatchChannelSyncLogFilter{ChannelId: 801}, 0, 10)
+	require.NoError(t, err)
+	assert.Equal(t, total+1, remaining)
 }

@@ -44,14 +44,14 @@ const (
 	DispatchSyncStatusPartial = "partial"
 	DispatchSyncStatusFailed  = "failed"
 
-	DispatchSyncLogRetentionSeconds int64 = 30 * 86400
-	DispatchSyncLogMaxRows                = 10000
+	DispatchSyncLogRetentionSeconds int64 = 60 * 86400
+	DispatchSyncLogMaxRows                = 0
 
-	DispatchChannelSyncLogRetentionSeconds int64 = 30 * 86400
-	DispatchChannelSyncLogMaxRows                = 200000
+	DispatchChannelSyncLogRetentionSeconds int64 = 60 * 86400
+	DispatchChannelSyncLogMaxRows                = 0
 
-	DispatchPushLogRetentionSeconds int64 = 30 * 86400
-	DispatchPushLogMaxRows                = 100000
+	DispatchPushLogRetentionSeconds int64 = 60 * 86400
+	DispatchPushLogMaxRows                = 0
 
 	DispatchPushActionCreate      = "create"
 	DispatchPushActionUpdateGroup = "update_group"
@@ -217,6 +217,8 @@ type DispatchChannelSyncLog struct {
 	SyncedAt              int64    `json:"synced_at" gorm:"type:bigint;not null;index:idx_dcs_synced_at;index:idx_dcs_ds_time,priority:2;index:idx_dcs_channel_time,priority:2"`
 	ChannelId             int      `json:"channel_id" gorm:"not null;index:idx_dcs_channel_time,priority:1"`
 	ChannelName           string   `json:"channel_name" gorm:"type:varchar(191);not null;default:''"`
+	CreatorId             int      `json:"creator_id,omitempty" gorm:"not null;default:0"`
+	ChannelSource         string   `json:"channel_source,omitempty" gorm:"type:varchar(64);not null;default:''"`
 	CreatorUsername       string   `json:"creator_username,omitempty" gorm:"-"`
 	CreatorParentUsername string   `json:"creator_parent_username,omitempty" gorm:"-"`
 	Downstream            string   `json:"downstream" gorm:"type:varchar(64);not null;index:idx_dcs_ds_time,priority:1"`
@@ -240,6 +242,8 @@ type DispatchChannelSyncLog struct {
 type DispatchMasterChannelMeta struct {
 	Id           int     `json:"-"`
 	Name         string  `json:"-"`
+	CreatorId    int     `json:"-"`
+	BaseURL      *string `json:"-"`
 	Type         int     `json:"type"`
 	Status       int     `json:"status"`
 	Group        string  `json:"group,omitempty"`
@@ -858,7 +862,7 @@ func ReserveDispatchIdentity(channelID int, downstream string, group string, nam
 	var identity DispatchIdentity
 	err := silentDB().Transaction(func(tx *gorm.DB) error {
 		var ch Channel
-		if err := lockForUpdate(tx).Select("id").First(&ch, channelID).Error; err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+		if err := lockForUpdate(tx).Select("id", "creator_id", "type", "base_url").First(&ch, channelID).Error; err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
 			return err
 		}
 		var row DispatchMapping
@@ -1084,7 +1088,7 @@ func ClearDispatchWaiting(channelID int) error {
 func BindExistingDispatchChannel(channelID int, downstream string, group string, remoteID int, stats DispatchBindStats) error {
 	return silentDB().Transaction(func(tx *gorm.DB) error {
 		var ch Channel
-		if err := lockForUpdate(tx).Select("id").First(&ch, channelID).Error; err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+		if err := lockForUpdate(tx).Select("id", "creator_id", "type", "base_url").First(&ch, channelID).Error; err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
 			return err
 		}
 		var existing DispatchMapping
@@ -1180,6 +1184,25 @@ func BindExistingDispatchChannel(channelID int, downstream string, group string,
 				Columns:   []clause.Column{{Name: "downstream"}, {Name: "remote_channel_id"}},
 				DoUpdates: clause.AssignmentColumns([]string{"name"}),
 			}).Create(&rn).Error; err != nil {
+				return err
+			}
+		}
+		var prevUsedQuota int64
+		if hasExisting && existing.UsedQuota != nil {
+			prevUsedQuota = *existing.UsedQuota
+		}
+		if stats.UsedQuota != nil && *stats.UsedQuota != prevUsedQuota && isDispatchUsageLedgerReadyTx(tx) {
+			baseURL := ""
+			if ch.BaseURL != nil {
+				baseURL = *ch.BaseURL
+			}
+			if err := recordDispatchUsageLedgerDeltasTx(tx, []DispatchUsageLedgerDelta{{
+				SyncedAt:   now,
+				UserId:     ch.CreatorId,
+				Source:     DispatchChannelSourceLabel(ch.Type, baseURL),
+				Downstream: downstream,
+				DeltaQuota: *stats.UsedQuota - prevUsedQuota,
+			}}); err != nil {
 				return err
 			}
 		}
@@ -2082,7 +2105,7 @@ func LookupDispatchChannelMetaAndRemoteNames(channelIDs []int, remotePairs [][2]
 		var channels []Channel
 		err := silentDB().
 			Select([]string{
-				"id", "name", "type", "status", "group", "tag",
+				"id", "name", "creator_id", "base_url", "type", "status", "group", "tag",
 				"used_quota", "balance", "created_time", "test_time",
 				"response_time", "priority", "weight", "auto_ban",
 				"remark", "other_info", "azure_meta",
@@ -2094,6 +2117,8 @@ func LookupDispatchChannelMetaAndRemoteNames(channelIDs []int, remotePairs [][2]
 				chMeta[ch.Id] = DispatchMasterChannelMeta{
 					Id:           ch.Id,
 					Name:         ch.Name,
+					CreatorId:    ch.CreatorId,
+					BaseURL:      ch.BaseURL,
 					Type:         ch.Type,
 					Status:       ch.Status,
 					Group:        ch.Group,
@@ -2161,6 +2186,7 @@ func CreateDispatchChannelSyncLogsBatch(entries []DispatchChannelSyncLog) error 
 			entries[i].SourceTable = "dispatch"
 		}
 		entries[i].ChannelName = truncateString(entries[i].ChannelName, 191)
+		entries[i].ChannelSource = truncateString(entries[i].ChannelSource, 64)
 		entries[i].Downstream = truncateString(entries[i].Downstream, 64)
 		entries[i].DownstreamGroup = truncateString(entries[i].DownstreamGroup, 191)
 		entries[i].RemoteChannelName = truncateString(entries[i].RemoteChannelName, 191)

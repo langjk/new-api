@@ -7,6 +7,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
@@ -151,6 +152,24 @@ func GetChannelUsageTotals(c *gin.Context) {
 		selection.Active = true
 		selection.RequestedStart, selection.RequestedEnd = start, end
 		selection.Status = "complete"
+	}
+	if model.IsDispatchUsageLedgerReady() {
+		allUsers := c.GetInt("role") >= common.RoleRootUser
+		parentIDs, err := model.SubAccountParentIDs()
+		if err != nil {
+			common.ApiError(c, err)
+			return
+		}
+		var visibleOwners []int
+		if !allUsers {
+			visibleOwners, err = model.SupervisedUserIDs(c.GetInt("id"))
+			if err != nil {
+				common.ApiError(c, err)
+				return
+			}
+		}
+		serveChannelUsageTotalsFromLedger(c, allUsers, visibleOwners, parentIDs, selection)
+		return
 	}
 	type channelTotalsPayload struct {
 		Metric      string                 `json:"metric"`
@@ -360,5 +379,344 @@ func GetChannelUsageTotals(c *gin.Context) {
 		"sources": sourceRows, "users": userRows, "timeline": timeline, "all_users": allUsers, "metric": data.Metric,
 		"updated_at": data.UpdatedAt, "window_start": data.WindowStart, "window_end": data.WindowEnd,
 		"error": errorText, "recent_error": recentErrorText, "range": selection,
+	}})
+}
+
+func serveChannelUsageTotalsFromLedger(c *gin.Context, allUsers bool, visibleOwners []int, parentIDs map[int]int, selection channelUsageRange) {
+	now := time.Now().Unix()
+	var ownerFilter []int
+	if !allUsers {
+		ownerFilter = visibleOwners
+	}
+
+	var dbUsers []model.User
+	userQuery := model.DB.Model(&model.User{}).Select("id", "username", "display_name")
+	if !allUsers {
+		if len(visibleOwners) > 0 {
+			userQuery = userQuery.Where("id IN ?", visibleOwners)
+		} else {
+			userQuery = userQuery.Where("1 = 0")
+		}
+	}
+	if err := userQuery.Find(&dbUsers).Error; err != nil {
+		common.ApiError(c, err)
+		return
+	}
+
+	totalRows, maxUpdatedAt, err := model.LoadDispatchUsageTotals(ownerFilter)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	countRows, err := model.LoadDispatchChannelCounts(ownerFilter)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+
+	windowStart := now - 300
+	windowEnd := now
+	recentRows, err := model.LoadDispatchUsageSyncLogDeltas(windowStart, windowEnd, ownerFilter)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+
+	owners := make(map[int]*channelUsageGroup, len(dbUsers))
+	sources := make(map[string]*channelUsageGroup)
+	ownerDS := make(map[int]map[string]*channelUsageDownstream)
+	sourceDS := make(map[string]map[string]*channelUsageDownstream)
+
+	ensureOwner := func(uid int) *channelUsageGroup {
+		if g := owners[uid]; g != nil {
+			return g
+		}
+		g := &channelUsageGroup{
+			UserID:      uid,
+			ParentID:    parentIDs[uid],
+			Downstreams: []channelUsageDownstream{},
+		}
+		owners[uid] = g
+		ownerDS[uid] = make(map[string]*channelUsageDownstream)
+		return g
+	}
+	ensureSource := func(src string) *channelUsageGroup {
+		if src == "" {
+			src = "unknown"
+		}
+		if g := sources[src]; g != nil {
+			return g
+		}
+		g := &channelUsageGroup{
+			Source:      src,
+			Downstreams: []channelUsageDownstream{},
+		}
+		sources[src] = g
+		sourceDS[src] = make(map[string]*channelUsageDownstream)
+		return g
+	}
+	getDS := func(m map[string]*channelUsageDownstream, ds string) *channelUsageDownstream {
+		if ds == "" {
+			ds = "__unattributed__"
+		}
+		if item := m[ds]; item != nil {
+			return item
+		}
+		item := &channelUsageDownstream{Downstream: ds}
+		m[ds] = item
+		return item
+	}
+
+	for _, u := range dbUsers {
+		g := ensureOwner(u.Id)
+		g.Username = u.Username
+		g.DisplayName = u.DisplayName
+	}
+
+	for _, row := range totalRows {
+		og := ensureOwner(row.UserId)
+		sg := ensureSource(row.Source)
+		if !addChannelUsageAmount(&og.Quota, row.Quota) || !addChannelUsageAmount(&sg.Quota, row.Quota) {
+			common.ApiErrorT(c, "Downstream statistics are not available yet")
+			return
+		}
+		ods := getDS(ownerDS[row.UserId], row.Downstream)
+		sds := getDS(sourceDS[sg.Source], row.Downstream)
+		if !addChannelUsageAmount(&ods.Quota, row.Quota) || !addChannelUsageAmount(&sds.Quota, row.Quota) {
+			common.ApiErrorT(c, "Downstream statistics are not available yet")
+			return
+		}
+	}
+
+	for _, cnt := range countRows {
+		og := ensureOwner(cnt.UserId)
+		sg := ensureSource(cnt.Source)
+		og.ChannelCount += cnt.Count
+		sg.ChannelCount += cnt.Count
+	}
+
+	for _, row := range recentRows {
+		og := ensureOwner(row.UserId)
+		sg := ensureSource(row.Source)
+		if !addChannelUsageAmount(&og.RecentQuota, row.Quota) || !addChannelUsageAmount(&sg.RecentQuota, row.Quota) {
+			common.ApiErrorT(c, "Downstream statistics are not available yet")
+			return
+		}
+		ods := getDS(ownerDS[row.UserId], row.Downstream)
+		sds := getDS(sourceDS[sg.Source], row.Downstream)
+		if !addChannelUsageAmount(&ods.RecentQuota, row.Quota) || !addChannelUsageAmount(&sds.RecentQuota, row.Quota) {
+			common.ApiErrorT(c, "Downstream statistics are not available yet")
+			return
+		}
+	}
+
+	type timelineKey struct {
+		hour   int64
+		source string
+	}
+	timelineTotals := make(map[timelineKey]int64)
+	availableFrom := model.GetDispatchUsageLedgerAvailableFrom()
+	selection.AvailableFrom = availableFrom
+	selection.AvailableUntil = now
+
+	addPeriodDelta := func(hourStart int64, userID int, source string, downstream string, quota int64) bool {
+		if quota == 0 {
+			return true
+		}
+		og := ensureOwner(userID)
+		sg := ensureSource(source)
+		if !addChannelUsageAmount(&og.PeriodQuota, quota) || !addChannelUsageAmount(&sg.PeriodQuota, quota) {
+			return false
+		}
+		ods := getDS(ownerDS[userID], downstream)
+		sds := getDS(sourceDS[sg.Source], downstream)
+		if !addChannelUsageAmount(&ods.PeriodQuota, quota) || !addChannelUsageAmount(&sds.PeriodQuota, quota) {
+			return false
+		}
+		key := timelineKey{hour: hourStart, source: sg.Source}
+		total := timelineTotals[key]
+		if !addChannelUsageAmount(&total, quota) {
+			return false
+		}
+		timelineTotals[key] = total
+		return true
+	}
+
+	if selection.Active {
+		start, end := selection.RequestedStart, selection.RequestedEnd
+		if availableFrom > 0 && end < availableFrom {
+			selection.Status = "unavailable"
+			selection.Samples = 0
+		} else {
+			actualStart := start
+			if availableFrom > 0 && start < availableFrom {
+				selection.Status = "partial"
+				actualStart = availableFrom
+			}
+			actualEnd := min(end, now)
+			if actualEnd < actualStart {
+				actualEnd = actualStart
+			}
+			selection.ActualStart = actualStart
+			selection.ActualEnd = actualEnd
+			selection.Samples = max(1, int((actualEnd-actualStart)/3600)+1)
+
+			// Split [start, end] into full hourly buckets (from dispatch_usage_hourly)
+			// plus any sub-hour boundary edges (from dispatch_channel_sync_logs).
+			firstFullHour := start
+			if rem := start % 3600; rem != 0 {
+				firstFullHour = start - rem + 3600
+			}
+			lastFullHour := end - end%3600
+			if (end+1)%3600 != 0 {
+				lastFullHour -= 3600
+			}
+
+			if firstFullHour <= lastFullHour {
+				hourlyRows, hErr := model.LoadDispatchUsageHourly(firstFullHour, lastFullHour, ownerFilter)
+				if hErr != nil {
+					common.ApiError(c, hErr)
+					return
+				}
+				for _, hr := range hourlyRows {
+					if !addPeriodDelta(hr.HourStart, hr.UserId, hr.Source, hr.Downstream, hr.Quota) {
+						common.ApiErrorT(c, "Downstream statistics are not available yet")
+						return
+					}
+				}
+				if start < firstFullHour {
+					leftRows, lErr := model.LoadDispatchUsageSyncLogDeltas(start, firstFullHour-1, ownerFilter)
+					if lErr != nil {
+						common.ApiError(c, lErr)
+						return
+					}
+					for _, lr := range leftRows {
+						if !addPeriodDelta(lr.HourStart, lr.UserId, lr.Source, lr.Downstream, lr.Quota) {
+							common.ApiErrorT(c, "Downstream statistics are not available yet")
+							return
+						}
+					}
+				}
+				if lastFullHour+3599 < end {
+					rightRows, rErr := model.LoadDispatchUsageSyncLogDeltas(lastFullHour+3600, end, ownerFilter)
+					if rErr != nil {
+						common.ApiError(c, rErr)
+						return
+					}
+					for _, rr := range rightRows {
+						if !addPeriodDelta(rr.HourStart, rr.UserId, rr.Source, rr.Downstream, rr.Quota) {
+							common.ApiErrorT(c, "Downstream statistics are not available yet")
+							return
+						}
+					}
+				}
+			} else {
+				edgeRows, eErr := model.LoadDispatchUsageSyncLogDeltas(start, end, ownerFilter)
+				if eErr != nil {
+					common.ApiError(c, eErr)
+					return
+				}
+				for _, er := range edgeRows {
+					if !addPeriodDelta(er.HourStart, er.UserId, er.Source, er.Downstream, er.Quota) {
+						common.ApiErrorT(c, "Downstream statistics are not available yet")
+						return
+					}
+				}
+			}
+		}
+	} else {
+		sinceHour := (now - 30*86400) - (now-30*86400)%3600
+		endHour := now - now%3600
+		hourlyRows, hErr := model.LoadDispatchUsageHourly(sinceHour, endHour, ownerFilter)
+		if hErr != nil {
+			common.ApiError(c, hErr)
+			return
+		}
+		for _, hr := range hourlyRows {
+			if hr.Quota == 0 {
+				continue
+			}
+			src := hr.Source
+			if src == "" {
+				src = "unknown"
+			}
+			key := timelineKey{hour: hr.HourStart, source: src}
+			total := timelineTotals[key]
+			if !addChannelUsageAmount(&total, hr.Quota) {
+				common.ApiErrorT(c, "Downstream statistics are not available yet")
+				return
+			}
+			timelineTotals[key] = total
+		}
+	}
+
+	timeline := make([]channelUsageTimelinePoint, 0, len(timelineTotals))
+	for key, quota := range timelineTotals {
+		if quota == 0 {
+			continue
+		}
+		timeline = append(timeline, channelUsageTimelinePoint{
+			CreatedAt: key.hour,
+			Source:    key.source,
+			Quota:     quota,
+		})
+	}
+	slices.SortFunc(timeline, func(a, b channelUsageTimelinePoint) int {
+		if a.CreatedAt != b.CreatedAt {
+			return cmp.Compare(a.CreatedAt, b.CreatedAt)
+		}
+		return strings.Compare(a.Source, b.Source)
+	})
+
+	parentIDList := make([]int, 0)
+	for _, row := range owners {
+		if row.ParentID > 0 {
+			parentIDList = append(parentIDList, row.ParentID)
+		}
+	}
+	parentSummaries, err := model.ResolveUserParents(parentIDList)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+
+	materializeDS := func(m map[string]*channelUsageDownstream) []channelUsageDownstream {
+		out := make([]channelUsageDownstream, 0, len(m))
+		for _, item := range m {
+			out = append(out, *item)
+		}
+		slices.SortFunc(out, func(a, b channelUsageDownstream) int {
+			return strings.Compare(a.Downstream, b.Downstream)
+		})
+		return out
+	}
+
+	userRows := make([]channelUsageGroup, 0, len(owners))
+	for uid, row := range owners {
+		if row.ParentID > 0 {
+			row.ParentUsername = parentSummaries[row.ParentID].Username
+		}
+		row.Downstreams = materializeDS(ownerDS[uid])
+		userRows = append(userRows, *row)
+	}
+	sourceRows := make([]channelUsageGroup, 0, len(sources))
+	for src, row := range sources {
+		row.Downstreams = materializeDS(sourceDS[src])
+		sourceRows = append(sourceRows, *row)
+	}
+
+	sort.Slice(userRows, func(i, j int) bool {
+		if userRows[i].Quota == userRows[j].Quota {
+			return userRows[i].UserID < userRows[j].UserID
+		}
+		return userRows[i].Quota > userRows[j].Quota
+	})
+	sort.Slice(sourceRows, func(i, j int) bool { return sourceRows[i].Source < sourceRows[j].Source })
+
+	updatedAt := max(maxUpdatedAt, now)
+	c.JSON(http.StatusOK, gin.H{"success": true, "quota_per_unit": common.QuotaPerUnit, "data": gin.H{
+		"sources": sourceRows, "users": userRows, "timeline": timeline, "all_users": allUsers, "metric": "channel_sync_delta",
+		"updated_at": updatedAt, "window_start": windowStart, "window_end": windowEnd,
+		"error": "", "recent_error": "", "range": selection,
 	}})
 }

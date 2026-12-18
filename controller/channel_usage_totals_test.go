@@ -10,7 +10,9 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"testing"
+	"time"
 )
 
 func TestChannelUsageTotalsOwnerIsolationAndSanitization(t *testing.T) {
@@ -221,4 +223,246 @@ func TestChannelUsageTotalsTimelineAggregationAndOwnerIsolation(t *testing.T) {
 		{CreatedAt: 3600, Source: "claude-azure", Quota: 15},
 		{CreatedAt: 3600, Source: "gpt-azure", Quota: 35},
 	}, rangeBody.Data.Timeline)
+}
+
+func TestChannelUsageTotalsLedgerAndOverviewEndToEnd(t *testing.T) {
+	db := setupOverviewTestDB(t)
+	require.NoError(t, db.AutoMigrate(
+		&model.DispatchMapping{},
+		&model.DispatchHistory{},
+		&model.DispatchMeta{},
+		&model.DispatchChannelSyncLog{},
+		&model.DispatchUsageTotal{},
+		&model.DispatchUsageHourly{},
+	))
+
+	require.NoError(t, db.Create(&model.User{Id: 1, Username: "alice", DisplayName: "Alice", Role: common.RoleAdminUser, AffCode: "ALICE1"}).Error)
+	require.NoError(t, db.Create(&model.User{Id: 2, Username: "bob", DisplayName: "Bob", Role: common.RoleAdminUser, AffCode: "BOB2"}).Error)
+	require.NoError(t, db.Create(&model.User{Id: 4, Username: "carol", DisplayName: "Carol", Role: common.RoleAdminUser, ParentId: 1, AffCode: "CAROL4"}).Error)
+
+	now := time.Now().Unix()
+	baseHour := now - now%3600
+	prevHour := baseHour - 3600
+	oldHour := baseHour - 3*3600
+
+	// Seed active channels with cumulative used_quota across mappings, history, and unattributed remainder.
+	require.NoError(t, db.Create(&model.Channel{Id: 101, Name: "alice-vertex", Type: 41, UsedQuota: 1000, CreatorId: 1}).Error)
+	require.NoError(t, db.Create(&model.Channel{Id: 102, Name: "carol-vertex", Type: 41, UsedQuota: 500, CreatorId: 4}).Error)
+	require.NoError(t, db.Create(&model.Channel{Id: 103, Name: "bob-openai", Type: 1, UsedQuota: 2000, CreatorId: 2}).Error)
+
+	q700, q200, q500, q2000 := int64(700), int64(200), int64(500), int64(2000)
+	rid1, rid2, rid3, rid4 := 11, 12, 13, 14
+	require.NoError(t, db.Create(&model.DispatchMapping{ChannelId: 101, Downstream: "noah", DownstreamGroup: "g1", Status: "ok", RemoteChannelId: &rid1, UsedQuota: &q700}).Error)
+	require.NoError(t, db.Create(&model.DispatchHistory{ChannelId: 101, Downstream: "shangliu", DownstreamGroup: "g1", Status: "dead", RemoteChannelId: rid2, UsedQuota: &q200}).Error)
+	// Channel 101 has 1000 - (700 + 200) = 100 unattributed remainder.
+	require.NoError(t, db.Create(&model.DispatchMapping{ChannelId: 102, Downstream: "noah", DownstreamGroup: "g1", Status: "ok", RemoteChannelId: &rid3, UsedQuota: &q500}).Error)
+	require.NoError(t, db.Create(&model.DispatchMapping{ChannelId: 103, Downstream: "private-ds", DownstreamGroup: "g2", Status: "ok", RemoteChannelId: &rid4, UsedQuota: &q2000}).Error)
+
+	// Legacy snapshot includes one retained deleted channel (ID 999 for alice, quota 300)
+	// plus historical interval in oldHour (before any sync logs exist).
+	snapRaw, err := common.Marshal(map[string]any{
+		"updated_at": oldHour + 300,
+		"channels": map[string]any{
+			"999": map[string]any{
+				"user_id":     1,
+				"source":      "gemini-google-vertex",
+				"quota":       300,
+				"retained":    true,
+				"downstreams": map[string]int64{"shangliu": 300},
+			},
+		},
+		"history": []map[string]any{
+			{
+				"start": oldHour,
+				"end":   oldHour + 300,
+				"error": "",
+				"rows": []map[string]any{
+					{
+						"user_id": 1,
+						"source":  "gemini-google-vertex",
+						"quota":   120,
+						"downstreams": []map[string]any{
+							{"downstream": "noah", "quota": 120},
+						},
+					},
+				},
+			},
+		},
+	})
+	require.NoError(t, err)
+	require.NoError(t, model.SaveDispatchSnapshot(model.DispatchSnapshotChannelTotals, string(snapRaw), oldHour+300))
+
+	// Existing sync logs in prevHour (including logs that would have fallen in a sampling_gap).
+	require.NoError(t, model.CreateDispatchChannelSyncLogsBatch([]model.DispatchChannelSyncLog{
+		{
+			SyncedAt:        prevHour + 120,
+			ChannelId:       101,
+			Downstream:      "noah",
+			RemoteChannelId: 11,
+			Status:          model.DispatchSyncStatusSuccess,
+			Event:           model.DispatchChannelEventQuotaChanged,
+			DeltaQuota:      250,
+		},
+		{
+			SyncedAt:        prevHour + 1800,
+			ChannelId:       102,
+			Downstream:      "noah",
+			RemoteChannelId: 13,
+			Status:          model.DispatchSyncStatusSuccess,
+			Event:           model.DispatchChannelEventQuotaChanged,
+			DeltaQuota:      150,
+		},
+		{
+			SyncedAt:        prevHour + 2400,
+			ChannelId:       103,
+			Downstream:      "private-ds",
+			RemoteChannelId: 14,
+			Status:          model.DispatchSyncStatusSuccess,
+			Event:           model.DispatchChannelEventQuotaChanged,
+			DeltaQuota:      400,
+		},
+	}))
+
+	// Initialize ledger twice to prove idempotency.
+	require.NoError(t, model.EnsureDispatchUsageLedgerInitialized(false))
+	require.NoError(t, model.EnsureDispatchUsageLedgerInitialized(false))
+	require.True(t, model.IsDispatchUsageLedgerReady())
+
+	// Simulate fresh sync deltas arriving inside the last 5 minutes (recent window).
+	recentTs := now - 60
+	require.NoError(t, model.CreateDispatchChannelSyncLogsBatch([]model.DispatchChannelSyncLog{
+		{
+			SyncedAt:        recentTs,
+			ChannelId:       101,
+			CreatorId:       1,
+			ChannelSource:   "gemini-google-vertex",
+			Downstream:      "noah",
+			RemoteChannelId: 11,
+			Status:          model.DispatchSyncStatusSuccess,
+			Event:           model.DispatchChannelEventQuotaChanged,
+			DeltaQuota:      80,
+		},
+		{
+			SyncedAt:        recentTs,
+			ChannelId:       102,
+			CreatorId:       4,
+			ChannelSource:   "gemini-google-vertex",
+			Downstream:      "noah",
+			RemoteChannelId: 13,
+			Status:          model.DispatchSyncStatusSuccess,
+			Event:           model.DispatchChannelEventQuotaChanged,
+			DeltaQuota:      45,
+		},
+	}))
+	require.NoError(t, model.RecordDispatchUsageLedgerDeltas([]model.DispatchUsageLedgerDelta{
+		{SyncedAt: recentTs, UserId: 1, Source: "gemini-google-vertex", Downstream: "noah", DeltaQuota: 80},
+		{SyncedAt: recentTs, UserId: 4, Source: "gemini-google-vertex", Downstream: "noah", DeltaQuota: 45},
+	}))
+
+	type totalsResp struct {
+		Success bool `json:"success"`
+		Data    struct {
+			Sources     []channelUsageGroup         `json:"sources"`
+			Users       []channelUsageGroup         `json:"users"`
+			Timeline    []channelUsageTimelinePoint `json:"timeline"`
+			Metric      string                      `json:"metric"`
+			WindowStart int64                       `json:"window_start"`
+			WindowEnd   int64                       `json:"window_end"`
+			Error       string                      `json:"error"`
+			RecentError string                      `json:"recent_error"`
+			Range       channelUsageRange           `json:"range"`
+		} `json:"data"`
+	}
+
+	// 1. Root all-time query: cumulative = 1000+300+80 (alice) + 500+45 (carol) + 2000 (bob) = 3925; recent = 125.
+	rootRec := httptest.NewRecorder()
+	rootCtx, _ := gin.CreateTestContext(rootRec)
+	rootCtx.Set("id", 1)
+	rootCtx.Set("role", common.RoleRootUser)
+	rootCtx.Request = httptest.NewRequest(http.MethodGet, "/api/data/channel-totals", nil)
+	GetChannelUsageTotals(rootCtx)
+	var rootBody totalsResp
+	require.NoError(t, common.Unmarshal(rootRec.Body.Bytes(), &rootBody))
+	require.True(t, rootBody.Success, rootRec.Body.String())
+	assert.Equal(t, "channel_sync_delta", rootBody.Data.Metric)
+	assert.Equal(t, int64(300), rootBody.Data.WindowEnd-rootBody.Data.WindowStart)
+	assert.Empty(t, rootBody.Data.Error)
+	assert.Empty(t, rootBody.Data.RecentError)
+
+	var totalQuota, totalRecent int64
+	for _, s := range rootBody.Data.Sources {
+		totalQuota += s.Quota
+		totalRecent += s.RecentQuota
+	}
+	assert.Equal(t, int64(3925), totalQuota)
+	assert.Equal(t, int64(125), totalRecent)
+
+	// 2. Supplier alice (ID 1) sees own + sub-account carol (ID 4), never bob (ID 2) or private-ds.
+	// Query hour-aligned range [oldHour, prevHour+3599]: alice=120+250=370, carol=150, total=520.
+	aliceRec := httptest.NewRecorder()
+	aliceCtx, _ := gin.CreateTestContext(aliceRec)
+	aliceCtx.Set("id", 1)
+	aliceCtx.Set("role", common.RoleAdminUser)
+	aliceCtx.Request = httptest.NewRequest(
+		http.MethodGet,
+		"/api/data/channel-totals?start_timestamp="+strconv.FormatInt(oldHour, 10)+"&end_timestamp="+strconv.FormatInt(prevHour+3599, 10),
+		nil,
+	)
+	GetChannelUsageTotals(aliceCtx)
+	var aliceBody totalsResp
+	require.NoError(t, common.Unmarshal(aliceRec.Body.Bytes(), &aliceBody))
+	require.True(t, aliceBody.Success, aliceRec.Body.String())
+	assert.Equal(t, "complete", aliceBody.Data.Range.Status)
+	assert.NotContains(t, aliceRec.Body.String(), "private-ds")
+	assert.NotContains(t, aliceRec.Body.String(), `"bob"`)
+
+	aliceUsers := make(map[int]channelUsageGroup)
+	for _, u := range aliceBody.Data.Users {
+		aliceUsers[u.UserID] = u
+	}
+	assert.Equal(t, int64(1380), aliceUsers[1].Quota)
+	assert.Equal(t, int64(370), aliceUsers[1].PeriodQuota)
+	assert.Equal(t, int64(80), aliceUsers[1].RecentQuota)
+	assert.Equal(t, int64(545), aliceUsers[4].Quota)
+	assert.Equal(t, int64(150), aliceUsers[4].PeriodQuota)
+	assert.Equal(t, int64(45), aliceUsers[4].RecentQuota)
+
+	// 3. Sub-hour non-aligned query [prevHour+1000, prevHour+2000]: only carol's 150 at prevHour+1800 matches.
+	subHourRec := httptest.NewRecorder()
+	subHourCtx, _ := gin.CreateTestContext(subHourRec)
+	subHourCtx.Set("id", 1)
+	subHourCtx.Set("role", common.RoleAdminUser)
+	subHourCtx.Request = httptest.NewRequest(
+		http.MethodGet,
+		"/api/data/channel-totals?start_timestamp="+strconv.FormatInt(prevHour+1000, 10)+"&end_timestamp="+strconv.FormatInt(prevHour+2000, 10),
+		nil,
+	)
+	GetChannelUsageTotals(subHourCtx)
+	var subHourBody totalsResp
+	require.NoError(t, common.Unmarshal(subHourRec.Body.Bytes(), &subHourBody))
+	require.True(t, subHourBody.Success, subHourRec.Body.String())
+	var subHourTotal int64
+	for _, s := range subHourBody.Data.Sources {
+		subHourTotal += s.PeriodQuota
+	}
+	assert.Equal(t, int64(150), subHourTotal)
+
+	// 4. Overview consumption reads the exact same cumulative total and 5-minute recent quota.
+	rootOverview := loadOverviewConsumption(true, nil, now)
+	assert.True(t, rootOverview.Available)
+	assert.True(t, rootOverview.RecentAvailable)
+	assert.Equal(t, int64(3925), rootOverview.TotalQuota)
+	assert.Equal(t, int64(125), rootOverview.RecentQuota)
+
+	aliceOverview := loadOverviewConsumption(false, []int{1, 4}, now)
+	assert.True(t, aliceOverview.Available)
+	assert.True(t, aliceOverview.RecentAvailable)
+	assert.Equal(t, int64(1925), aliceOverview.TotalQuota)
+	assert.Equal(t, int64(125), aliceOverview.RecentQuota)
+
+	// 5. Force rebuild recomputes dispatch_usage_totals from authoritative tables without wiping hourly buckets.
+	require.NoError(t, model.EnsureDispatchUsageLedgerInitialized(true))
+	hourlyAfterRebuild, err := model.LoadDispatchUsageHourly(oldHour, prevHour, nil)
+	require.NoError(t, err)
+	assert.NotEmpty(t, hourlyAfterRebuild)
 }

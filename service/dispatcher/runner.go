@@ -354,6 +354,9 @@ func (r *Runner) ensureInitialized() error {
 	if err := model.EnsureDispatchInstanceMeta(); err != nil {
 		return err
 	}
+	if err := model.EnsureDispatchUsageLedgerInitialized(false); err != nil {
+		return err
+	}
 	r.mu.Lock()
 	if r.lastDashboardSync.IsZero() {
 		if ts := LastChannelTotalsUpdatedAt(); ts > 0 {
@@ -512,6 +515,8 @@ func (r *Runner) Trigger(ctx context.Context, action string) error {
 		return r.GroupSync(ctx, cfg)
 	case "azure_probe":
 		return r.AzureNewProbe(ctx, cfg)
+	case "rebuild_usage_totals":
+		return model.EnsureDispatchUsageLedgerInitialized(true)
 	default:
 		return errors.New("unsupported dispatcher action")
 	}
@@ -2187,6 +2192,7 @@ func buildChannelSyncDetails(
 	stats *ChannelStats,
 	local channelSyncLogLocalContext,
 	settlement *channelSyncLogSettlementContext,
+	includeRawChannel bool,
 ) model.LongText {
 	details := make(map[string]any, 7)
 	if local.Phase != "" {
@@ -2265,7 +2271,7 @@ func buildChannelSyncDetails(
 	if settlement != nil {
 		details["settlement"] = settlement
 	}
-	if stats != nil && len(stats.RawChannel) > 0 {
+	if includeRawChannel && stats != nil && len(stats.RawChannel) > 0 {
 		details["remote_channel"] = stats.RawChannel
 	}
 	if stats != nil && stats.GatewaySummary != nil {
@@ -2306,7 +2312,7 @@ func buildChannelSyncLog(
 				BanReason:       ptrStringValue(prevBanReason),
 				BanTime:         cloneInt64Ptr(prevBanTime),
 				ErrorMessage:    fetch.Error,
-				Details:         buildChannelSyncDetails(fetch, nil, local, settlement),
+				Details:         buildChannelSyncDetails(fetch, nil, local, settlement, true),
 			}, true
 		}
 		errMsg := strings.TrimSpace(fetch.Error)
@@ -2324,7 +2330,7 @@ func buildChannelSyncLog(
 			Event:           model.DispatchChannelEventFetchFailed,
 			PrevUsedQuota:   cloneInt64Ptr(prevQuota),
 			ErrorMessage:    errMsg,
-			Details:         buildChannelSyncDetails(fetch, nil, local, settlement),
+			Details:         buildChannelSyncDetails(fetch, nil, local, settlement, true),
 		}, true
 	}
 	delta := computeUsageSyncDelta(prevQuota, stats.UsedQuota)
@@ -2363,7 +2369,7 @@ func buildChannelSyncLog(
 		RemoteStatus:      cloneIntPtr(stats.Status),
 		BanReason:         ptrStringValue(stats.BanReason),
 		BanTime:           cloneInt64Ptr(stats.BanTime),
-		Details:           buildChannelSyncDetails(fetch, stats, local, settlement),
+		Details:           buildChannelSyncDetails(fetch, stats, local, settlement, event != model.DispatchChannelEventQuotaChanged),
 	}, true
 }
 
@@ -3253,70 +3259,88 @@ func (r *Runner) persistSyncLog(entry *model.DispatchSyncLog, channelLogs []mode
 			}
 		}
 		chMeta, remoteNames := model.LookupDispatchChannelMetaAndRemoteNames(chIDs, remotePairs)
+		ledgerDeltas := make([]model.DispatchUsageLedgerDelta, 0, len(channelLogs))
 		for i := range channelLogs {
 			if meta, ok := chMeta[channelLogs[i].ChannelId]; ok {
 				if meta.Name != "" {
 					channelLogs[i].ChannelName = meta.Name
 				}
-				masterInfo := map[string]any{
-					"type":       meta.Type,
-					"status":     meta.Status,
-					"used_quota": meta.UsedQuota,
+				channelLogs[i].CreatorId = meta.CreatorId
+				channelLogs[i].ChannelSource = model.DispatchChannelSourceLabel(meta.Type, ptrStringValue(meta.BaseURL))
+				if channelLogs[i].Event != model.DispatchChannelEventQuotaChanged {
+					masterInfo := map[string]any{
+						"type":       meta.Type,
+						"status":     meta.Status,
+						"used_quota": meta.UsedQuota,
+					}
+					if meta.Group != "" {
+						masterInfo["group"] = meta.Group
+					}
+					if meta.Tag != nil && strings.TrimSpace(*meta.Tag) != "" {
+						masterInfo["tag"] = *meta.Tag
+					}
+					if meta.Balance != 0 {
+						masterInfo["balance"] = meta.Balance
+					}
+					if meta.CreatedTime > 0 {
+						masterInfo["created_time"] = meta.CreatedTime
+					}
+					if meta.TestTime > 0 {
+						masterInfo["test_time"] = meta.TestTime
+					}
+					if meta.ResponseTime > 0 {
+						masterInfo["response_time"] = meta.ResponseTime
+					}
+					if meta.Priority != nil {
+						masterInfo["priority"] = *meta.Priority
+					}
+					if meta.Weight != nil {
+						masterInfo["weight"] = *meta.Weight
+					}
+					if meta.AutoBan != nil {
+						masterInfo["auto_ban"] = *meta.AutoBan
+					}
+					if meta.Remark != nil && strings.TrimSpace(*meta.Remark) != "" {
+						masterInfo["remark"] = *meta.Remark
+					}
+					if strings.TrimSpace(meta.OtherInfo) != "" {
+						masterInfo["other_info"] = sanitizeDownstreamValue(meta.OtherInfo, "other_info", 0)
+					}
+					if meta.AzureMeta != nil && strings.TrimSpace(*meta.AzureMeta) != "" {
+						masterInfo["azure_meta"] = sanitizeDownstreamValue(*meta.AzureMeta, "azure_meta", 0)
+					}
+					var detailsMap map[string]any
+					if channelLogs[i].Details != "" {
+						_ = common.UnmarshalJsonStr(string(channelLogs[i].Details), &detailsMap)
+					}
+					if detailsMap == nil {
+						detailsMap = make(map[string]any, 1)
+					}
+					detailsMap["master_channel"] = masterInfo
+					channelLogs[i].Details = encodeChannelSyncDetails(detailsMap)
 				}
-				if meta.Group != "" {
-					masterInfo["group"] = meta.Group
-				}
-				if meta.Tag != nil && strings.TrimSpace(*meta.Tag) != "" {
-					masterInfo["tag"] = *meta.Tag
-				}
-				if meta.Balance != 0 {
-					masterInfo["balance"] = meta.Balance
-				}
-				if meta.CreatedTime > 0 {
-					masterInfo["created_time"] = meta.CreatedTime
-				}
-				if meta.TestTime > 0 {
-					masterInfo["test_time"] = meta.TestTime
-				}
-				if meta.ResponseTime > 0 {
-					masterInfo["response_time"] = meta.ResponseTime
-				}
-				if meta.Priority != nil {
-					masterInfo["priority"] = *meta.Priority
-				}
-				if meta.Weight != nil {
-					masterInfo["weight"] = *meta.Weight
-				}
-				if meta.AutoBan != nil {
-					masterInfo["auto_ban"] = *meta.AutoBan
-				}
-				if meta.Remark != nil && strings.TrimSpace(*meta.Remark) != "" {
-					masterInfo["remark"] = *meta.Remark
-				}
-				if strings.TrimSpace(meta.OtherInfo) != "" {
-					masterInfo["other_info"] = sanitizeDownstreamValue(meta.OtherInfo, "other_info", 0)
-				}
-				if meta.AzureMeta != nil && strings.TrimSpace(*meta.AzureMeta) != "" {
-					masterInfo["azure_meta"] = sanitizeDownstreamValue(*meta.AzureMeta, "azure_meta", 0)
-				}
-				var detailsMap map[string]any
-				if channelLogs[i].Details != "" {
-					_ = common.UnmarshalJsonStr(string(channelLogs[i].Details), &detailsMap)
-				}
-				if detailsMap == nil {
-					detailsMap = make(map[string]any, 1)
-				}
-				detailsMap["master_channel"] = masterInfo
-				channelLogs[i].Details = encodeChannelSyncDetails(detailsMap)
 			}
 			if channelLogs[i].RemoteChannelName == "" {
 				if rn := remoteNames[channelLogs[i].Downstream+"\x00"+strconv.Itoa(channelLogs[i].RemoteChannelId)]; rn != "" {
 					channelLogs[i].RemoteChannelName = rn
 				}
 			}
+			if channelLogs[i].DeltaQuota != 0 {
+				ledgerDeltas = append(ledgerDeltas, model.DispatchUsageLedgerDelta{
+					SyncedAt:   channelLogs[i].SyncedAt,
+					UserId:     channelLogs[i].CreatorId,
+					Source:     channelLogs[i].ChannelSource,
+					Downstream: channelLogs[i].Downstream,
+					DeltaQuota: channelLogs[i].DeltaQuota,
+				})
+			}
 		}
 		if err := model.CreateDispatchChannelSyncLogsBatch(channelLogs); err != nil {
 			common.SysError(common.LogText("failed to record dispatcher channel sync logs: %s", err.Error()))
+		} else if len(ledgerDeltas) > 0 {
+			if err := model.RecordDispatchUsageLedgerDeltas(ledgerDeltas); err != nil {
+				common.SysError(common.LogText("failed to update dispatcher usage ledger: %s", err.Error()))
+			}
 		}
 	}
 	r.maybePruneSyncLogs(time.Now())

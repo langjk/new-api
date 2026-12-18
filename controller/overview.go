@@ -347,6 +347,64 @@ func loadOverviewChannels(isRoot bool, userID int, deadGroup string, todayStart,
 // loadOverviewConsumption sums every owner's usage for root and only the
 // usage of visibleOwners for everyone else.
 func loadOverviewConsumption(isRoot bool, visibleOwners []int, now int64) hubOverviewConsumption {
+	if model.IsDispatchUsageLedgerReady() {
+		var ownerFilter []int
+		if !isRoot {
+			ownerFilter = visibleOwners
+		}
+		totalRows, maxUpdatedAt, err := model.LoadDispatchUsageTotals(ownerFilter)
+		if err != nil {
+			return hubOverviewConsumption{Available: false}
+		}
+		windowStart := now - 300
+		windowEnd := now
+		recentRows, err := model.LoadDispatchUsageSyncLogDeltas(windowStart, windowEnd, ownerFilter)
+		if err != nil {
+			return hubOverviewConsumption{Available: false}
+		}
+		var totalQuota, recentQuota int64
+		sources := make(map[string]struct{})
+		suppliers := make(map[int]struct{})
+		for _, row := range totalRows {
+			if !addChannelUsageAmount(&totalQuota, row.Quota) {
+				return hubOverviewConsumption{Available: false}
+			}
+			if row.Source != "" {
+				sources[row.Source] = struct{}{}
+			}
+			if isRoot && row.UserId > 0 {
+				suppliers[row.UserId] = struct{}{}
+			}
+		}
+		for _, row := range recentRows {
+			if !addChannelUsageAmount(&recentQuota, row.Quota) {
+				return hubOverviewConsumption{Available: false}
+			}
+			if row.Source != "" {
+				sources[row.Source] = struct{}{}
+			}
+			if isRoot && row.UserId > 0 {
+				suppliers[row.UserId] = struct{}{}
+			}
+		}
+		result := hubOverviewConsumption{
+			Available:       true,
+			TotalQuota:      totalQuota,
+			RecentQuota:     recentQuota,
+			RecentAvailable: true,
+			RecentStatus:    "",
+			UpdatedAt:       max(maxUpdatedAt, now),
+			WindowStart:     windowStart,
+			WindowEnd:       windowEnd,
+			SourceCount:     len(sources),
+			Error:           "",
+		}
+		if isRoot {
+			result.SupplierCount = len(suppliers)
+		}
+		return result
+	}
+
 	type snapshotPayload struct {
 		Metric      string              `json:"metric"`
 		UpdatedAt   int64               `json:"updated_at"`

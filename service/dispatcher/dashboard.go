@@ -3,7 +3,6 @@ package dispatcher
 import (
 	"context"
 	"fmt"
-	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -137,29 +136,7 @@ func absInt64(v int64) int64 {
 }
 
 func ChannelSourceLabel(kind int, baseURL string) string {
-	if kind == 14 {
-		if parsed, err := url.Parse(baseURL); err == nil {
-			host := strings.ToLower(parsed.Hostname())
-			if strings.HasSuffix(host, ".azure.com") || strings.HasSuffix(host, ".azure.cn") {
-				return "claude-azure"
-			}
-		}
-		return "claude-anthropic"
-	}
-	switch kind {
-	case 1:
-		return "gpt-openai"
-	case 3:
-		return "gpt-azure"
-	case 24:
-		return "gemini-google"
-	case 33:
-		return "claude-aws-bedrock"
-	case 41:
-		return "gemini-google-vertex"
-	default:
-		return "channel-type-" + strconv.Itoa(kind)
-	}
+	return model.DispatchChannelSourceLabel(kind, baseURL)
 }
 
 func AggregateChannelTotals(rows []ChannelUsageInputRow, users []ChannelTotalsUser, previous *ChannelTotalsSnapshot, now int64, contributions map[int]map[string]int64) (*ChannelTotalsSnapshot, error) {
@@ -628,7 +605,8 @@ func RunDashboardSyncWithReport(ctx context.Context, cfg model.DispatchConfig) (
 	now := time.Now().Unix()
 
 	var nextTotals *ChannelTotalsSnapshot
-	keepPrevTotals := prevTotals != nil && prevTotals.UpdatedAt > 0 && now-prevTotals.UpdatedAt >= 0 && now-prevTotals.UpdatedAt < 240
+	useLedger := model.IsDispatchUsageLedgerReady()
+	keepPrevTotals := useLedger || (prevTotals != nil && prevTotals.UpdatedAt > 0 && now-prevTotals.UpdatedAt >= 0 && now-prevTotals.UpdatedAt < 240)
 	if keepPrevTotals {
 		// Avoid overwriting a fresh 5-minute baseline with a sampling_gap when triggered early
 		// (e.g. manual dashboard sync or container restart).
