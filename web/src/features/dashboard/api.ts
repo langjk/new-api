@@ -60,6 +60,10 @@ export interface ChannelUsageGroup {
   channel_count: number
   retained_count: number
   period_quota?: number
+  settled_quota?: number
+  unsettled_quota?: number
+  settlement_count?: number
+  last_settled_at?: number
   downstreams?: ChannelUsageDownstream[]
 }
 
@@ -110,6 +114,131 @@ export async function getChannelUsageTotals(
     data?: ChannelUsageTotals
     quota_per_unit: number
   }>('/api/data/channel-totals', { signal, params })
+  return response.data
+}
+
+export type AccountSettlementStatus = 'active' | 'voided'
+
+export interface AccountSettlementRecord {
+  id: number
+  user_id: number
+  username: string
+  display_name: string
+  parent_id?: number
+  parent_username?: string
+  quota: number
+  settled_at: number
+  remark: string
+  status: AccountSettlementStatus
+  operator_id: number
+  operator_username: string
+  voided_at: number
+  voided_by: number
+  voided_by_username: string
+  void_reason: string
+  created_at: number
+  updated_at: number
+}
+
+export interface AccountSettlementAccountOption {
+  user_id: number
+  username: string
+  display_name: string
+  parent_id?: number
+  parent_username?: string
+  consumed_quota: number
+  settled_quota: number
+  unsettled_quota: number
+  settlement_count: number
+  last_settled_at?: number
+}
+
+export interface AccountSettlementSummary {
+  total_consumed_quota: number
+  total_settled_quota: number
+  total_unsettled_quota: number
+  filtered_active_quota: number
+  filtered_active_count: number
+  filtered_voided_count: number
+}
+
+export interface AccountSettlementListData {
+  items: AccountSettlementRecord[]
+  total: number
+  page: number
+  page_size: number
+  can_manage: boolean
+  summary: AccountSettlementSummary
+  accounts: AccountSettlementAccountOption[]
+}
+
+export interface AccountSettlementQueryParams {
+  user_id?: number
+  status?: 'all' | AccountSettlementStatus
+  start_timestamp?: number
+  end_timestamp?: number
+  keyword?: string
+  page?: number
+  page_size?: number
+}
+
+export async function getAccountSettlements(
+  params?: AccountSettlementQueryParams,
+  signal?: AbortSignal
+) {
+  const response = await api.get<{
+    success: boolean
+    message?: string
+    data?: AccountSettlementListData
+    quota_per_unit: number
+  }>('/api/data/settlements', { params, signal })
+  return response.data
+}
+
+export async function createAccountSettlement(payload: {
+  user_id: number
+  quota?: number
+  amount_usd?: number
+  settled_at: number
+  remark: string
+}) {
+  const response = await api.post<{
+    success: boolean
+    message?: string
+    data?: AccountSettlementRecord
+    quota_per_unit?: number
+  }>('/api/data/settlements', payload)
+  return response.data
+}
+
+export async function updateAccountSettlement(
+  id: number,
+  payload: {
+    quota?: number
+    amount_usd?: number
+    settled_at: number
+    remark: string
+  }
+) {
+  const response = await api.put<{
+    success: boolean
+    message?: string
+    data?: AccountSettlementRecord
+    quota_per_unit?: number
+  }>(`/api/data/settlements/${id}`, payload)
+  return response.data
+}
+
+export async function voidAccountSettlement(
+  id: number,
+  payload: { reason: string }
+) {
+  const response = await api.post<{
+    success: boolean
+    message?: string
+    data?: AccountSettlementRecord
+    quota_per_unit?: number
+  }>(`/api/data/settlements/${id}/void`, payload)
   return response.data
 }
 

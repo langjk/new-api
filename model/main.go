@@ -394,6 +394,7 @@ func migrateDB() error {
 		&DispatchUsageHourly{},
 		&DispatchDailyStatementRun{},
 		&DispatchDailyStatement{},
+		&AccountSettlement{},
 	)
 	if err != nil {
 		return err

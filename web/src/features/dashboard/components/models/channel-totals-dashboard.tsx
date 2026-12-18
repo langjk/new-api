@@ -17,7 +17,8 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { useQuery } from '@tanstack/react-query'
-import { Clock3, Coins } from 'lucide-react'
+import { useNavigate } from '@tanstack/react-router'
+import { CheckCircle2, Clock3, Coins, Receipt, Wallet } from 'lucide-react'
 import { useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
@@ -35,6 +36,7 @@ import { useAuthStore } from '@/stores/auth-store'
 
 import {
   getChannelUsageTotals,
+  type AccountSettlementAccountOption,
   type ChannelUsageGroup,
   type ChannelUsageTimelinePoint,
   type ChannelUsageTotals,
@@ -44,6 +46,7 @@ import {
   EMPTY_DASHBOARD_FILTERS,
 } from '../../constants'
 import type { DashboardFilters, QuotaDataItem } from '../../types'
+import { SettlementFormDialog } from '../settlements/settlement-form-dialog'
 import { StatCard } from '../ui/stat-card'
 import { ConsumptionDistributionChart } from './consumption-distribution-chart'
 import { ModelsFilter } from './models-filter-dialog'
@@ -144,9 +147,12 @@ function buildChannelSourceTimeline(
 function UsageTable(props: {
   rows: ChannelUsageGroup[]
   users?: boolean
+  canManageSettlements?: boolean
   available: boolean
   money: (quota: number) => string
   onUserClick?: (userId: number) => void
+  onSettleClick?: (row: ChannelUsageGroup) => void
+  onViewSettlementsClick?: (userId: number) => void
   period?: boolean
   periodAvailable?: boolean
 }) {
@@ -160,7 +166,7 @@ function UsageTable(props: {
           props.users ? 'Consumption by user' : 'Consumption by channel source'
         ),
       }}
-      tableClassName='min-w-[640px]'
+      tableClassName={props.users ? 'min-w-[920px]' : 'min-w-[640px]'}
       emptyContent={<EmptyState title={t('No data available')} />}
       columns={[
         {
@@ -230,6 +236,49 @@ function UsageTable(props: {
           cellClassName: 'text-right whitespace-nowrap tabular-nums',
           cell: (row) => props.money(row.quota),
         },
+        ...(props.users
+          ? [
+              {
+                id: 'settled',
+                header: t('Settled balance'),
+                className: 'text-right',
+                cellClassName: 'text-right whitespace-nowrap tabular-nums',
+                cell: (row: ChannelUsageGroup) => {
+                  const settled = row.settled_quota ?? 0
+                  const count = row.settlement_count ?? 0
+                  return (
+                    <div>
+                      <p>{props.money(settled)}</p>
+                      {count > 0 && (
+                        <p className='text-muted-foreground text-xs'>
+                          {t('{{count}} records', { count })}
+                        </p>
+                      )}
+                    </div>
+                  )
+                },
+              },
+              {
+                id: 'unsettled',
+                header: t('Unsettled'),
+                className: 'text-right',
+                cellClassName: 'text-right whitespace-nowrap tabular-nums',
+                cell: (row: ChannelUsageGroup) => {
+                  const settled = row.settled_quota ?? 0
+                  const unsettled = row.unsettled_quota ?? row.quota - settled
+                  let toneClass = 'text-muted-foreground'
+                  if (unsettled > 0) {
+                    toneClass = 'font-medium text-amber-600 dark:text-amber-400'
+                  } else if (unsettled === 0 && settled > 0) {
+                    toneClass = 'text-emerald-600 dark:text-emerald-400'
+                  }
+                  return (
+                    <span className={toneClass}>{props.money(unsettled)}</span>
+                  )
+                },
+              },
+            ]
+          : []),
         {
           id: 'recent',
           header: t('New consumption synced in five minutes'),
@@ -238,6 +287,39 @@ function UsageTable(props: {
           cell: (row) =>
             props.available ? props.money(row.recent_quota) : '—',
         },
+        ...(props.users
+          ? [
+              {
+                id: 'actions',
+                header: t('Actions'),
+                className: 'text-right',
+                cellClassName: 'text-right whitespace-nowrap',
+                cell: (row: ChannelUsageGroup) => (
+                  <div className='inline-flex items-center justify-end gap-1'>
+                    <Button
+                      type='button'
+                      variant='ghost'
+                      size='sm'
+                      onClick={() => props.onViewSettlementsClick?.(row.user_id)}
+                    >
+                      <Receipt className='mr-1 size-3.5' aria-hidden='true' />
+                      {t('View records')}
+                    </Button>
+                    {props.canManageSettlements && (
+                      <Button
+                        type='button'
+                        variant='outline'
+                        size='sm'
+                        onClick={() => props.onSettleClick?.(row)}
+                      >
+                        {t('Settle')}
+                      </Button>
+                    )}
+                  </div>
+                ),
+              },
+            ]
+          : []),
       ]}
     />
   )
@@ -245,14 +327,19 @@ function UsageTable(props: {
 
 export function ChannelTotalsDashboard() {
   const { t, i18n } = useTranslation()
+  const navigate = useNavigate()
   const viewerId = useAuthStore((s) => s.auth.user?.id)
   const [search, setSearch] = useState('')
-  const [sort, setSort] = useState<'quota' | 'recent_quota'>('quota')
+  const [sort, setSort] = useState<'quota' | 'recent_quota' | 'unsettled'>(
+    'quota'
+  )
   const [chartRangeDays, setChartRangeDays] = useState<ChartRangeDays>(1)
   const [filters, setFilters] = useState<DashboardFilters>(
     EMPTY_DASHBOARD_FILTERS
   )
   const [selectedUser, setSelectedUser] = useState<number | null>(null)
+  const [settlingAccount, setSettlingAccount] =
+    useState<AccountSettlementAccountOption | null>(null)
   const rangeParams =
     filters.start_timestamp && filters.end_timestamp
       ? {
@@ -322,6 +409,19 @@ export function ChannelTotalsDashboard() {
     now - data.window_end <= 900
   const total = data.sources.reduce((sum, row) => sum + row.quota, 0)
   const recent = data.sources.reduce((sum, row) => sum + row.recent_quota, 0)
+  const settledTotal = data.users.reduce(
+    (sum, row) => sum + (row.settled_quota ?? 0),
+    0
+  )
+  const unsettledTotal = data.users.reduce(
+    (sum, row) =>
+      sum + (row.unsettled_quota ?? row.quota - (row.settled_quota ?? 0)),
+    0
+  )
+  const settlementCountTotal = data.users.reduce(
+    (sum, row) => sum + (row.settlement_count ?? 0),
+    0
+  )
   const period = Boolean(data.range?.active)
   const periodAvailable = period && data.range?.status !== 'unavailable'
   const periodTotal = data.sources.reduce(
@@ -347,21 +447,30 @@ export function ChannelTotalsDashboard() {
     primaryValue = periodAvailable ? money(periodTotal) : '—'
     primaryDescription = `${t('Actual sampled range')}: ${stamp(data.range?.actual_start ?? 0)} – ${stamp(data.range?.actual_end ?? 0)}`
   }
-  const filtered = (rows: ChannelUsageGroup[]) =>
+  const filtered = (rows: ChannelUsageGroup[], usersTable?: boolean) =>
     rows
       .filter((row) =>
         `${row.source} ${row.username} ${row.display_name} ${row.user_id} ${row.parent_username ?? ''}`
           .toLowerCase()
           .includes(search.trim().toLowerCase())
       )
-      .sort(
-        (a, b) =>
-          (period && sort === 'quota'
-            ? (b.period_quota ?? 0) - (a.period_quota ?? 0)
-            : b[sort] - a[sort]) ||
-          a.source.localeCompare(b.source) ||
-          a.user_id - b.user_id
-      )
+      .sort((a, b) => {
+        if (sort === 'unsettled' && usersTable) {
+          const aUnsettled = a.unsettled_quota ?? a.quota - (a.settled_quota ?? 0)
+          const bUnsettled = b.unsettled_quota ?? b.quota - (b.settled_quota ?? 0)
+          if (aUnsettled !== bUnsettled) return bUnsettled - aUnsettled
+        } else if (period && sort === 'quota') {
+          const diff = (b.period_quota ?? 0) - (a.period_quota ?? 0)
+          if (diff !== 0) return diff
+        } else if (sort === 'recent_quota') {
+          const diff = b.recent_quota - a.recent_quota
+          if (diff !== 0) return diff
+        } else {
+          const diff = b.quota - a.quota
+          if (diff !== 0) return diff
+        }
+        return a.source.localeCompare(b.source) || a.user_id - b.user_id
+      })
   let status = t('Unavailable or stale')
   if (data.recent_error === 'awaiting_baseline') {
     status = t('Awaiting next sample')
@@ -379,7 +488,7 @@ export function ChannelTotalsDashboard() {
           'Channel counters include all available synchronized history. Recent usage is the increase between samples about five minutes apart, subject to downstream billing delays.'
         )}
       </p>
-      <div className='grid gap-3 sm:grid-cols-2'>
+      <div className='grid gap-3 sm:grid-cols-2 xl:grid-cols-4'>
         <StatCard
           title={t(
             period ? 'Consumption in selected period' : 'Cumulative consumption'
@@ -387,6 +496,26 @@ export function ChannelTotalsDashboard() {
           icon={Coins}
           value={primaryValue}
           description={primaryDescription}
+        />
+        <StatCard
+          title={t('Settled balance')}
+          icon={CheckCircle2}
+          tone='accent-2'
+          value={money(settledTotal)}
+          description={t('{{count}} active records', {
+            count: settlementCountTotal,
+          })}
+        />
+        <StatCard
+          title={t('Unsettled')}
+          icon={Wallet}
+          tone='accent-3'
+          value={money(unsettledTotal)}
+          description={
+            unsettledTotal < 0
+              ? t('Settled amount exceeds cumulative consumption')
+              : t('Cumulative consumption minus active settlements')
+          }
         />
         <StatCard
           title={t('New consumption synced in five minutes')}
@@ -449,6 +578,13 @@ export function ChannelTotalsDashboard() {
           onClick={() => setSort('recent_quota')}
         >
           {t('Sort by synced increase')}
+        </Button>
+        <Button
+          variant='outline'
+          aria-pressed={sort === 'unsettled'}
+          onClick={() => setSort('unsettled')}
+        >
+          {t('Sort by unsettled')}
         </Button>
         <Button
           variant='ghost'
@@ -529,13 +665,36 @@ export function ChannelTotalsDashboard() {
       <section className='space-y-2'>
         <h3 className='font-medium'>{t('Consumption by user')}</h3>
         <UsageTable
-          rows={filtered(data.users)}
+          rows={filtered(data.users, true)}
           users
+          canManageSettlements={data.all_users}
           available={available}
           money={money}
           period={period}
           periodAvailable={periodAvailable}
           onUserClick={setSelectedUser}
+          onViewSettlementsClick={(userId) => {
+            void navigate({
+              to: '/dashboard/$section',
+              params: { section: 'settlements' },
+              search: { user_id: userId },
+            })
+          }}
+          onSettleClick={(row) => {
+            const settled = row.settled_quota ?? 0
+            setSettlingAccount({
+              user_id: row.user_id,
+              username: row.username,
+              display_name: row.display_name,
+              parent_id: row.parent_id,
+              parent_username: row.parent_username,
+              consumed_quota: row.quota,
+              settled_quota: settled,
+              unsettled_quota: row.unsettled_quota ?? row.quota - settled,
+              settlement_count: row.settlement_count ?? 0,
+              last_settled_at: row.last_settled_at,
+            })
+          }}
         />
       </section>
       <UserDownstreamDialog
@@ -546,6 +705,17 @@ export function ChannelTotalsDashboard() {
         period={period}
         periodAvailable={periodAvailable}
       />
+      {data.all_users && (
+        <SettlementFormDialog
+          open={Boolean(settlingAccount)}
+          onOpenChange={(open) => {
+            if (!open) setSettlingAccount(null)
+          }}
+          quotaPerUnit={query.data.quota_per_unit || 500000}
+          presetAccount={settlingAccount}
+          lockAccount
+        />
+      )}
       <p className='text-muted-foreground text-xs'>
         {t(
           'User consumption belongs to channels they created. Deleted channels observed after this dashboard starts retain their last cumulative amount; earlier deleted history cannot be reconstructed.'

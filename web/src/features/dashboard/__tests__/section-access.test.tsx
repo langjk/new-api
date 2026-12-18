@@ -114,7 +114,12 @@ describe('dashboard section tabs visibility', () => {
       await screen.findByRole('heading', { name: 'Consumption totals' })
     ).toBeInTheDocument()
     const tabs = screen.getAllByRole('tab').map((tab) => tab.textContent)
-    expect(tabs).toEqual(['Consumption totals', 'Channel supply'])
+    expect(tabs).toEqual([
+      'Consumption totals',
+      'Settlement records',
+      'Daily statements',
+      'Channel supply',
+    ])
     expect(
       screen.queryByRole('tab', { name: 'Downstream analytics' })
     ).not.toBeInTheDocument()
@@ -132,6 +137,8 @@ describe('dashboard section tabs visibility', () => {
     const tabs = screen.getAllByRole('tab').map((tab) => tab.textContent)
     expect(tabs).toEqual([
       'Consumption totals',
+      'Settlement records',
+      'Daily statements',
       'Channel supply',
       'Downstream analytics',
       'Dispatch & sync',
@@ -146,6 +153,8 @@ describe('dashboard section route guard', () => {
     ['operations', ROLE.USER],
     ['operations', ROLE.ADMIN],
     ['totals', ROLE.USER],
+    ['settlements', ROLE.USER],
+    ['statements', ROLE.USER],
     ['supply', ROLE.USER],
   ])(
     'redirects unauthorized access on %s for role %d to /403',

@@ -35,6 +35,11 @@ const DASHBOARD_SECTIONS = [
     build: () => null,
   },
   {
+    id: 'settlements',
+    titleKey: 'Settlement records',
+    build: () => null,
+  },
+  {
     id: 'statements',
     titleKey: 'Daily statements',
     build: () => null,

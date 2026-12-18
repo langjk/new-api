@@ -17,6 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { createFileRoute, redirect } from '@tanstack/react-router'
+import { z } from 'zod'
 
 import { Dashboard } from '@/features/dashboard'
 import {
@@ -26,7 +27,12 @@ import {
 import { ROLE } from '@/lib/roles'
 import { useAuthStore } from '@/stores/auth-store'
 
+const dashboardSectionSearchSchema = z.object({
+  user_id: z.coerce.number().int().positive().optional().catch(undefined),
+})
+
 export const Route = createFileRoute('/_authenticated/dashboard/$section')({
+  validateSearch: dashboardSectionSearchSchema,
   beforeLoad: ({ params }) => {
     const validSections = DASHBOARD_SECTION_IDS as unknown as string[]
     if (!validSections.includes(params.section)) {
@@ -43,6 +49,7 @@ export const Route = createFileRoute('/_authenticated/dashboard/$section')({
     }
     if (
       params.section === 'totals' ||
+      params.section === 'settlements' ||
       params.section === 'statements' ||
       params.section === 'supply'
     ) {

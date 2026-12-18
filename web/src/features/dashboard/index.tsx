@@ -42,6 +42,12 @@ const LazyChannelTotalsDashboard = lazy(() =>
   }))
 )
 
+const LazySettlementRecordsDashboard = lazy(() =>
+  import('./components/settlements/settlement-records-dashboard').then((m) => ({
+    default: m.SettlementRecordsDashboard,
+  }))
+)
+
 const LazyDailyStatementsDashboard = lazy(() =>
   import('./components/statements/daily-statements-dashboard').then((m) => ({
     default: m.DailyStatementsDashboard,
@@ -92,6 +98,7 @@ function AnalyticsSectionFallback() {
 const SECTION_META: Record<DashboardSectionId, { titleKey: string }> = {
   overview: { titleKey: 'Overview' },
   totals: { titleKey: 'Consumption totals' },
+  settlements: { titleKey: 'Settlement records' },
   statements: { titleKey: 'Daily statements' },
   supply: { titleKey: 'Channel supply' },
   downstreams: { titleKey: 'Downstream analytics' },
@@ -102,6 +109,7 @@ export function Dashboard() {
   const { t } = useTranslation()
   const navigate = useNavigate()
   const params = route.useParams()
+  const search = route.useSearch() as { user_id?: number } | undefined
   const userRole = useAuthStore((state) => state.auth.user?.role)
   const activeSection = (params.section ??
     DASHBOARD_DEFAULT_SECTION) as DashboardSectionId
@@ -116,6 +124,7 @@ export function Dashboard() {
         if (section === 'overview') return false
         if (
           section === 'totals' ||
+          section === 'settlements' ||
           section === 'statements' ||
           section === 'supply'
         ) {
@@ -166,6 +175,16 @@ export function Dashboard() {
             <FadeIn>
               <Suspense fallback={<AnalyticsSectionFallback />}>
                 <LazyChannelTotalsDashboard />
+              </Suspense>
+            </FadeIn>
+          )}
+
+          {activeSection === 'settlements' && (
+            <FadeIn>
+              <Suspense fallback={<AnalyticsSectionFallback />}>
+                <LazySettlementRecordsDashboard
+                  initialUserId={search?.user_id}
+                />
               </Suspense>
             </FadeIn>
           )}

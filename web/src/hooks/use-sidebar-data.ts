@@ -94,11 +94,12 @@ export function useSidebarData(badges: SidebarBadges = {}): SidebarData {
             url: '/dashboard/totals',
             activeUrls: isSuperAdmin
               ? [
+                  '/dashboard/settlements',
                   '/dashboard/supply',
                   '/dashboard/downstreams',
                   '/dashboard/operations',
                 ]
-              : ['/dashboard/supply'],
+              : ['/dashboard/settlements', '/dashboard/supply'],
             icon: LayoutDashboard,
             requiredRole: ROLE.ADMIN,
           },

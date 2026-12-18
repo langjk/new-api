@@ -24,6 +24,7 @@ import {
   Globe,
   LayoutDashboard,
   RadioTower,
+  Receipt,
   RefreshCw,
   RotateCw,
   Send,
@@ -76,6 +77,14 @@ const ROOT_SHORTCUTS: HubShortcut[] = [
     icon: Coins,
     renderLink: () => (
       <Link to='/dashboard/$section' params={{ section: 'totals' }} />
+    ),
+  },
+  {
+    key: 'settlements',
+    labelKey: 'Settlement records',
+    icon: Receipt,
+    renderLink: () => (
+      <Link to='/dashboard/$section' params={{ section: 'settlements' }} />
     ),
   },
   {

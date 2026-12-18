@@ -43,6 +43,7 @@ func setupOverviewTestDB(t *testing.T) *gorm.DB {
 		&model.DispatchSyncLog{},
 		&model.DispatchPushLog{},
 		&model.AuditLog{},
+		&model.AccountSettlement{},
 	))
 	return db
 }

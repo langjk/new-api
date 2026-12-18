@@ -83,6 +83,7 @@ const ACCESS_TOKEN_ROUTE_LABELS: Record<string, string> = {
   'GET /api/data/self': 'Query usage statistics',
   'GET /api/data/channel-totals': 'Query usage statistics',
   'GET /api/data/daily-statements': 'Query usage statistics',
+  'GET /api/data/settlements': 'Query usage statistics',
   'GET /api/data/users': 'Query usage statistics',
   'GET /api/data/flow': 'Query usage statistics',
   'GET /api/data/flow/self': 'Query usage statistics',

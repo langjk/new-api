@@ -25,17 +25,21 @@ type channelUsageGroup struct {
 	UserID int `json:"user_id"`
 	// ParentID is set on owner rows of supplier sub-accounts: the id of the
 	// top-level supplier the sub-account's usage rolls up to.
-	ParentID       int                      `json:"parent_id,omitempty"`
-	ParentUsername string                   `json:"parent_username,omitempty"`
-	Username       string                   `json:"username"`
-	DisplayName    string                   `json:"display_name"`
-	Source         string                   `json:"source"`
-	Quota          int64                    `json:"quota"`
-	RecentQuota    int64                    `json:"recent_quota"`
-	PeriodQuota    int64                    `json:"period_quota"`
-	ChannelCount   int64                    `json:"channel_count"`
-	RetainedCount  int64                    `json:"retained_count"`
-	Downstreams    []channelUsageDownstream `json:"downstreams"`
+	ParentID        int                      `json:"parent_id,omitempty"`
+	ParentUsername  string                   `json:"parent_username,omitempty"`
+	Username        string                   `json:"username"`
+	DisplayName     string                   `json:"display_name"`
+	Source          string                   `json:"source"`
+	Quota           int64                    `json:"quota"`
+	RecentQuota     int64                    `json:"recent_quota"`
+	PeriodQuota     int64                    `json:"period_quota"`
+	ChannelCount    int64                    `json:"channel_count"`
+	RetainedCount   int64                    `json:"retained_count"`
+	SettledQuota    int64                    `json:"settled_quota"`
+	UnsettledQuota  int64                    `json:"unsettled_quota"`
+	SettlementCount int64                    `json:"settlement_count"`
+	LastSettledAt   int64                    `json:"last_settled_at,omitempty"`
+	Downstreams     []channelUsageDownstream `json:"downstreams"`
 }
 
 type channelUsageUser struct {
@@ -336,6 +340,10 @@ func GetChannelUsageTotals(c *gin.Context) {
 				}
 			}
 		}
+	}
+	if err := applyAccountSettlementTotals(owners, allUsers, visibleOwners, parentIDs); err != nil {
+		common.ApiError(c, err)
+		return
 	}
 	parentIDList := make([]int, 0)
 	for _, row := range owners {
@@ -668,6 +676,10 @@ func serveChannelUsageTotalsFromLedger(c *gin.Context, allUsers bool, visibleOwn
 		return strings.Compare(a.Source, b.Source)
 	})
 
+	if err := applyAccountSettlementTotals(owners, allUsers, visibleOwners, parentIDs); err != nil {
+		common.ApiError(c, err)
+		return
+	}
 	parentIDList := make([]int, 0)
 	for _, row := range owners {
 		if row.ParentID > 0 {
@@ -719,4 +731,46 @@ func serveChannelUsageTotalsFromLedger(c *gin.Context, allUsers bool, visibleOwn
 		"updated_at": updatedAt, "window_start": windowStart, "window_end": windowEnd,
 		"error": "", "recent_error": "", "range": selection,
 	}})
+}
+
+func applyAccountSettlementTotals(owners map[int]*channelUsageGroup, allUsers bool, visibleOwners []int, parentIDs map[int]int) error {
+	var ownerFilter []int
+	if !allUsers {
+		ownerFilter = visibleOwners
+	}
+	settledTotals, err := model.LoadActiveAccountSettlementTotals(ownerFilter)
+	if err != nil {
+		return err
+	}
+	missingUIDs := make([]int, 0)
+	for uid := range settledTotals {
+		if owners[uid] == nil && uid > 0 {
+			owners[uid] = &channelUsageGroup{
+				UserID:      uid,
+				ParentID:    parentIDs[uid],
+				Downstreams: []channelUsageDownstream{},
+			}
+			missingUIDs = append(missingUIDs, uid)
+		}
+	}
+	if len(missingUIDs) > 0 && model.DB != nil {
+		var missingUsers []model.User
+		if err := model.DB.Unscoped().Select("id", "username", "display_name").Where("id IN ?", missingUIDs).Find(&missingUsers).Error; err != nil {
+			return err
+		}
+		for _, u := range missingUsers {
+			if row := owners[u.Id]; row != nil {
+				row.Username = u.Username
+				row.DisplayName = u.DisplayName
+			}
+		}
+	}
+	for uid, row := range owners {
+		st := settledTotals[uid]
+		row.SettledQuota = st.SettledQuota
+		row.UnsettledQuota = row.Quota - st.SettledQuota
+		row.SettlementCount = st.SettlementCount
+		row.LastSettledAt = st.LastSettledAt
+	}
+	return nil
 }
