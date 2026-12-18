@@ -466,3 +466,114 @@ func TestChannelUsageTotalsLedgerAndOverviewEndToEnd(t *testing.T) {
 	require.NoError(t, err)
 	assert.NotEmpty(t, hourlyAfterRebuild)
 }
+
+func TestDailyStatementsCalendarAndOwnerIsolation(t *testing.T) {
+	db := setupOverviewTestDB(t)
+	require.NoError(t, db.AutoMigrate(
+		&model.DispatchMeta{},
+		&model.DispatchUsageTotal{},
+		&model.DispatchUsageHourly{},
+		&model.DispatchDailyStatementRun{},
+		&model.DispatchDailyStatement{},
+	))
+
+	require.NoError(t, db.Create(&model.User{Id: 1, Username: "alice", DisplayName: "Alice", Role: common.RoleAdminUser, AffCode: "ALICE1"}).Error)
+	require.NoError(t, db.Create(&model.User{Id: 2, Username: "bob", DisplayName: "Bob", Role: common.RoleAdminUser, AffCode: "BOB2"}).Error)
+	require.NoError(t, db.Create(&model.User{Id: 4, Username: "carol", DisplayName: "Carol", Role: common.RoleAdminUser, ParentId: 1, AffCode: "CAROL4"}).Error)
+
+	now := time.Now().Unix()
+	todayStr := model.DailyStatementDateForUnix(now)
+	monthStr := model.DailyStatementMonthForUnix(now)
+	todayStart, _, err := model.DailyStatementDayBounds(todayStr)
+	require.NoError(t, err)
+
+	// Pick a settled day strictly before today inside the same month when possible;
+	// on the 1st of the month, test the previous month for settled days too.
+	settledDate := model.DailyStatementDateForUnix(todayStart - 86400)
+	settledStart, _, err := model.DailyStatementDayBounds(settledDate)
+	require.NoError(t, err)
+
+	require.NoError(t, model.RecordDispatchUsageLedgerDeltas([]model.DispatchUsageLedgerDelta{
+		{SyncedAt: settledStart + 3600, UserId: 1, Source: "gemini-google-vertex", Downstream: "noah", DeltaQuota: 500},
+		{SyncedAt: settledStart + 7200, UserId: 4, Source: "gemini-google-vertex", Downstream: "shangliu", DeltaQuota: 300},
+		{SyncedAt: settledStart + 7200, UserId: 2, Source: "gpt-openai", Downstream: "private-ds", DeltaQuota: 900},
+		{SyncedAt: todayStart + 1800, UserId: 4, Source: "gemini-google-vertex", Downstream: "noah", DeltaQuota: 120},
+	}))
+	require.NoError(t, model.SettleDailyStatementForDate(settledDate, todayStart+600, false))
+
+	type stmtResp struct {
+		Success bool `json:"success"`
+		Data    struct {
+			Month   string                `json:"month"`
+			Summary dailyStatementSummary `json:"summary"`
+			Days    []dailyStatementDay   `json:"days"`
+		} `json:"data"`
+	}
+
+	settledMonth := settledDate[:7]
+
+	// 1. Root sees all accounts for settledDate's month and can filter to user 4.
+	rootRec := httptest.NewRecorder()
+	rootCtx, _ := gin.CreateTestContext(rootRec)
+	rootCtx.Set("id", 1)
+	rootCtx.Set("role", common.RoleRootUser)
+	rootCtx.Request = httptest.NewRequest(http.MethodGet, "/api/data/daily-statements?month="+settledMonth, nil)
+	GetDailyStatements(rootCtx)
+	var rootBody stmtResp
+	require.NoError(t, common.Unmarshal(rootRec.Body.Bytes(), &rootBody))
+	require.True(t, rootBody.Success, rootRec.Body.String())
+
+	var settledDayRow *dailyStatementDay
+	for i := range rootBody.Data.Days {
+		if rootBody.Data.Days[i].Date == settledDate {
+			settledDayRow = &rootBody.Data.Days[i]
+			break
+		}
+	}
+	require.NotNil(t, settledDayRow)
+	assert.Equal(t, "settled", settledDayRow.Status)
+	assert.Equal(t, int64(1700), settledDayRow.Quota)
+
+	// 2. Supplier alice (ID 1) sees own + sub-account carol (ID 4), never bob (ID 2) or private-ds.
+	aliceRec := httptest.NewRecorder()
+	aliceCtx, _ := gin.CreateTestContext(aliceRec)
+	aliceCtx.Set("id", 1)
+	aliceCtx.Set("role", common.RoleAdminUser)
+	aliceCtx.Request = httptest.NewRequest(http.MethodGet, "/api/data/daily-statements?month="+settledMonth, nil)
+	GetDailyStatements(aliceCtx)
+	var aliceBody stmtResp
+	require.NoError(t, common.Unmarshal(aliceRec.Body.Bytes(), &aliceBody))
+	require.True(t, aliceBody.Success)
+	assert.NotContains(t, aliceRec.Body.String(), "private-ds")
+	assert.NotContains(t, aliceRec.Body.String(), `"bob"`)
+	for _, d := range aliceBody.Data.Days {
+		if d.Date == settledDate {
+			assert.Equal(t, int64(800), d.Quota)
+		}
+	}
+
+	// 3. Supplier alice can filter to her sub-account carol (ID 4), and gets 403 for bob (ID 2).
+	carolFilterRec := httptest.NewRecorder()
+	carolFilterCtx, _ := gin.CreateTestContext(carolFilterRec)
+	carolFilterCtx.Set("id", 1)
+	carolFilterCtx.Set("role", common.RoleAdminUser)
+	carolFilterCtx.Request = httptest.NewRequest(http.MethodGet, "/api/data/daily-statements?month="+monthStr+"&user_id=4", nil)
+	GetDailyStatements(carolFilterCtx)
+	var carolBody stmtResp
+	require.NoError(t, common.Unmarshal(carolFilterRec.Body.Bytes(), &carolBody))
+	require.True(t, carolBody.Success)
+	for _, d := range carolBody.Data.Days {
+		if d.Date == todayStr {
+			assert.Equal(t, "live", d.Status)
+			assert.Equal(t, int64(120), d.Quota)
+		}
+	}
+
+	forbiddenRec := httptest.NewRecorder()
+	forbiddenCtx, _ := gin.CreateTestContext(forbiddenRec)
+	forbiddenCtx.Set("id", 1)
+	forbiddenCtx.Set("role", common.RoleAdminUser)
+	forbiddenCtx.Request = httptest.NewRequest(http.MethodGet, "/api/data/daily-statements?month="+monthStr+"&user_id=2", nil)
+	GetDailyStatements(forbiddenCtx)
+	assert.Equal(t, http.StatusForbidden, forbiddenRec.Code)
+}

@@ -35,6 +35,11 @@ const DASHBOARD_SECTIONS = [
     build: () => null,
   },
   {
+    id: 'statements',
+    titleKey: 'Daily statements',
+    build: () => null,
+  },
+  {
     id: 'supply',
     titleKey: 'Channel supply',
     build: () => null,

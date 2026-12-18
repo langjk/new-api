@@ -120,6 +120,8 @@ func runDispatchUsageLedgerSuite(t *testing.T, db *gorm.DB, dbType common.Databa
 			&DispatchChannelSyncLog{},
 			&DispatchUsageTotal{},
 			&DispatchUsageHourly{},
+			&DispatchDailyStatementRun{},
+			&DispatchDailyStatement{},
 		), "AutoMigrate pass %d", pass+1)
 	}
 
@@ -205,6 +207,34 @@ func runDispatchUsageLedgerSuite(t *testing.T, db *gorm.DB, dbType common.Databa
 	_, remaining, _, err := GetDispatchChannelSyncLogs(DispatchChannelSyncLogFilter{ChannelId: 11}, 0, 10)
 	require.NoError(t, err)
 	assert.Equal(t, int64(2), remaining)
+
+	// 9. Verify daily statement settlement (UTC+8) and idempotency across all 3 dialects.
+	yesterdayDate := DailyStatementDateForUnix(now - 86400)
+	yStart, _, err := DailyStatementDayBounds(yesterdayDate)
+	require.NoError(t, err)
+	require.NoError(t, RecordDispatchUsageLedgerDeltas([]DispatchUsageLedgerDelta{
+		{SyncedAt: yStart + 3600, UserId: 56, Source: "gemini-google-vertex", Downstream: "noah", DeltaQuota: 700},
+		{SyncedAt: yStart + 7200, UserId: 56, Source: "gemini-google-vertex", Downstream: "shangliu", DeltaQuota: 300},
+	}))
+	settleNow := yStart + 86400 + DailyStatementSettleDelaySecs + 10
+	require.NoError(t, SettleDailyStatementForDate(yesterdayDate, settleNow, false))
+	require.NoError(t, SettleDailyStatementForDate(yesterdayDate, settleNow+60, false))
+
+	runs, err := LoadDailyStatementRunsInRange(yesterdayDate, yesterdayDate)
+	require.NoError(t, err)
+	require.Len(t, runs, 1)
+	assert.Equal(t, yesterdayDate, runs[0].StatementDate)
+	assert.Equal(t, settleNow, runs[0].SettledAt)
+	assert.GreaterOrEqual(t, runs[0].TotalQuota, int64(1000))
+
+	stmtRows, err := LoadDailyStatementsInRange(yesterdayDate, yesterdayDate, []int{56})
+	require.NoError(t, err)
+	stmtByDS := make(map[string]int64, len(stmtRows))
+	for _, r := range stmtRows {
+		stmtByDS[r.Downstream] += r.Quota
+	}
+	assert.GreaterOrEqual(t, stmtByDS["noah"], int64(700))
+	assert.GreaterOrEqual(t, stmtByDS["shangliu"], int64(300))
 }
 
 func TestDispatchUsageLedgerThreeDatabases(t *testing.T) {

@@ -113,6 +113,92 @@ export async function getChannelUsageTotals(
   return response.data
 }
 
+export interface DailyStatementSourceAmount {
+  source: string
+  quota: number
+}
+
+export interface DailyStatementDownstreamAmount {
+  downstream: string
+  quota: number
+}
+
+export interface DailyStatementUserRow {
+  user_id: number
+  parent_id?: number
+  parent_username?: string
+  username: string
+  display_name: string
+  quota: number
+  sources: DailyStatementSourceAmount[]
+  downstreams: DailyStatementDownstreamAmount[]
+}
+
+export interface DailyStatementUserOption {
+  user_id: number
+  parent_id?: number
+  parent_username?: string
+  username: string
+  display_name: string
+  month_quota: number
+}
+
+export type DailyStatementDayStatus =
+  | 'settled'
+  | 'live'
+  | 'pending'
+  | 'future'
+  | 'unrecorded'
+
+export interface DailyStatementDay {
+  date: string
+  day_start: number
+  day_end: number
+  status: DailyStatementDayStatus
+  settled_at: number
+  quota: number
+  users: DailyStatementUserRow[]
+  sources: DailyStatementSourceAmount[]
+  downstreams: DailyStatementDownstreamAmount[]
+}
+
+export interface DailyStatementSummary {
+  month_quota: number
+  settled_quota: number
+  live_quota: number
+  settled_days: number
+  active_days: number
+  average_daily_quota: number
+  peak_date: string
+  peak_quota: number
+}
+
+export interface DailyStatementsData {
+  month: string
+  timezone: string
+  settlement_time: string
+  today: string
+  all_users: boolean
+  selected_user_id: number
+  available_from: string
+  users: DailyStatementUserOption[]
+  summary: DailyStatementSummary
+  days: DailyStatementDay[]
+}
+
+export async function getDailyStatements(
+  params?: { month?: string; user_id?: number },
+  signal?: AbortSignal
+) {
+  const response = await api.get<{
+    success: boolean
+    message?: string
+    data?: DailyStatementsData
+    quota_per_unit: number
+  }>('/api/data/daily-statements', { params, signal })
+  return response.data
+}
+
 function getLocalTimezoneOffsetSeconds(): number {
   return -new Date().getTimezoneOffset() * 60
 }

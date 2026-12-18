@@ -154,13 +154,14 @@ type Runner struct {
 	azureRunning    bool
 	dashRunning     bool
 
-	manUsageAttempted map[int]int64
-	lastUsageSync     time.Time
-	lastManUsageStart time.Time
-	lastGroupSync     time.Time
-	lastAzureNew      time.Time
-	lastDashboardSync time.Time
-	lastSyncLogPrune  time.Time
+	manUsageAttempted  map[int]int64
+	lastUsageSync      time.Time
+	lastManUsageStart  time.Time
+	lastGroupSync      time.Time
+	lastStatementCheck time.Time
+	lastAzureNew       time.Time
+	lastDashboardSync  time.Time
+	lastSyncLogPrune   time.Time
 
 	statusMu sync.RWMutex
 	status   RuntimeStatus
@@ -357,6 +358,9 @@ func (r *Runner) ensureInitialized() error {
 	if err := model.EnsureDispatchUsageLedgerInitialized(false); err != nil {
 		return err
 	}
+	if err := model.EnsureDailyStatementsSettled(time.Now().Unix(), false); err != nil {
+		common.SysError(common.LogText("dispatcher daily statement catch-up error: %s", err.Error()))
+	}
 	if err := model.EnsureChannelLastSyncTimeBackfilled(); err != nil {
 		return err
 	}
@@ -450,6 +454,15 @@ func (r *Runner) runCycle(ctx context.Context, cfg model.DispatchConfig) {
 		r.lastDashboardSync = now
 		r.startDashboardSync(ctx, cfg)
 	}
+	if r.lastStatementCheck.IsZero() || now.Sub(r.lastStatementCheck) >= 5*time.Minute {
+		r.lastStatementCheck = now
+		checkTs := now.Unix()
+		r.wg.Go(func() {
+			if err := model.EnsureDailyStatementsSettled(checkTs, false); err != nil {
+				common.SysError(common.LogText("dispatcher daily statement settle error: %s", err.Error()))
+			}
+		})
+	}
 }
 
 // Trigger executes a specific dispatcher action on demand for Root operators.
@@ -520,6 +533,8 @@ func (r *Runner) Trigger(ctx context.Context, action string) error {
 		return r.AzureNewProbe(ctx, cfg)
 	case "rebuild_usage_totals":
 		return model.EnsureDispatchUsageLedgerInitialized(true)
+	case "settle_daily_statements":
+		return model.EnsureDailyStatementsSettled(time.Now().Unix(), true)
 	default:
 		return errors.New("unsupported dispatcher action")
 	}

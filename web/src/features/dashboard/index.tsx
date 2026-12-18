@@ -42,6 +42,12 @@ const LazyChannelTotalsDashboard = lazy(() =>
   }))
 )
 
+const LazyDailyStatementsDashboard = lazy(() =>
+  import('./components/statements/daily-statements-dashboard').then((m) => ({
+    default: m.DailyStatementsDashboard,
+  }))
+)
+
 const LazySupplyAnalyticsDashboard = lazy(() =>
   import('./components/supply/supply-analytics-dashboard').then((m) => ({
     default: m.SupplyAnalyticsDashboard,
@@ -86,6 +92,7 @@ function AnalyticsSectionFallback() {
 const SECTION_META: Record<DashboardSectionId, { titleKey: string }> = {
   overview: { titleKey: 'Overview' },
   totals: { titleKey: 'Consumption totals' },
+  statements: { titleKey: 'Daily statements' },
   supply: { titleKey: 'Channel supply' },
   downstreams: { titleKey: 'Downstream analytics' },
   operations: { titleKey: 'Dispatch & sync' },
@@ -107,7 +114,13 @@ export function Dashboard() {
     () =>
       DASHBOARD_SECTION_IDS.filter((section) => {
         if (section === 'overview') return false
-        if (section === 'totals' || section === 'supply') return isAdmin
+        if (
+          section === 'totals' ||
+          section === 'statements' ||
+          section === 'supply'
+        ) {
+          return isAdmin
+        }
         return isSuperAdmin
       }),
     [isAdmin, isSuperAdmin]
@@ -153,6 +166,14 @@ export function Dashboard() {
             <FadeIn>
               <Suspense fallback={<AnalyticsSectionFallback />}>
                 <LazyChannelTotalsDashboard />
+              </Suspense>
+            </FadeIn>
+          )}
+
+          {activeSection === 'statements' && (
+            <FadeIn>
+              <Suspense fallback={<AnalyticsSectionFallback />}>
+                <LazyDailyStatementsDashboard />
               </Suspense>
             </FadeIn>
           )}
