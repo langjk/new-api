@@ -20,6 +20,7 @@ import (
 	"github.com/QuantumNous/new-api/service/authz"
 	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
+	"github.com/QuantumNous/new-api/setting/system_setting"
 
 	"github.com/QuantumNous/new-api/constant"
 
@@ -763,9 +764,49 @@ func GetUserModels(c *gin.Context) {
 	})
 }
 
+type optionalIntInput struct {
+	Set   bool
+	Value *int
+}
+
+func (input *optionalIntInput) UnmarshalJSON(data []byte) error {
+	input.Set = true
+	if strings.TrimSpace(string(data)) == "null" {
+		input.Value = nil
+		return nil
+	}
+	var value int
+	if err := common.Unmarshal(data, &value); err != nil {
+		return err
+	}
+	input.Value = &value
+	return nil
+}
+
+type adminUserPayload struct {
+	model.User
+	MaxSubAccounts optionalIntInput `json:"max_sub_accounts"`
+}
+
+func validateSupplierMaxSubAccounts(c *gin.Context, input optionalIntInput, role int, parentID int) bool {
+	if !input.Set || input.Value == nil {
+		return true
+	}
+	if *input.Value < 0 || *input.Value > system_setting.MaxMaxSubAccounts {
+		common.ApiErrorT(c, "Sub-account limit must be an integer between 0 and {{max}}", map[string]any{"max": system_setting.MaxMaxSubAccounts})
+		return false
+	}
+	if role != common.RoleAdminUser || parentID != 0 {
+		common.ApiErrorT(c, "Only top-level supplier administrators can configure a sub-account limit")
+		return false
+	}
+	return true
+}
+
 func UpdateUser(c *gin.Context) {
-	var updatedUser model.User
-	err := common.DecodeJson(c.Request.Body, &updatedUser)
+	var req adminUserPayload
+	err := common.DecodeJson(c.Request.Body, &req)
+	updatedUser := req.User
 	if err != nil || updatedUser.Id == 0 {
 		common.ApiErrorT(c, "Invalid parameters")
 		return
@@ -794,10 +835,27 @@ func UpdateUser(c *gin.Context) {
 		common.ApiErrorT(c, "No permission to update users of same or higher permission level")
 		return
 	}
+	if !validateSupplierMaxSubAccounts(c, req.MaxSubAccounts, originUser.Role, originUser.ParentId) {
+		return
+	}
 	updatePassword := updatedUser.Password != ""
+	updateMaxSubAccounts := false
 	auditParams := map[string]any{
 		"username": originUser.Username,
 		"id":       updatedUser.Id,
+	}
+	if req.MaxSubAccounts.Set && originUser.Role == common.RoleAdminUser && originUser.ParentId == 0 {
+		prev := originUser.GetSetting().MaxSubAccounts
+		next := req.MaxSubAccounts.Value
+		changed := (prev == nil) != (next == nil) || (prev != nil && next != nil && *prev != *next)
+		if changed {
+			updateMaxSubAccounts = true
+			if next == nil {
+				auditParams["max_sub_accounts"] = "default"
+			} else {
+				auditParams["max_sub_accounts"] = *next
+			}
+		}
 	}
 	// Resetting a password or rewriting the admin permission matrix changes what
 	// the managed account can do or who can sign in to it.
@@ -820,6 +878,11 @@ func UpdateUser(c *gin.Context) {
 	if err := model.DB.Transaction(func(tx *gorm.DB) error {
 		if err := updatedUser.EditWithTx(tx, updatePassword); err != nil {
 			return err
+		}
+		if updateMaxSubAccounts {
+			if err := model.SetUserMaxSubAccountsWithTx(tx, updatedUser.Id, req.MaxSubAccounts.Value); err != nil {
+				return err
+			}
 		}
 		touched, err := updateAdminPermissionsForUserInTx(c, tx, updatedUser.Id, originUser.Role, updatedUser.AdminPermissions)
 		authzTouched = touched
@@ -1122,8 +1185,9 @@ func DeleteSelf(c *gin.Context) {
 }
 
 func CreateUser(c *gin.Context) {
-	var user model.User
-	err := common.DecodeJson(c.Request.Body, &user)
+	var req adminUserPayload
+	err := common.DecodeJson(c.Request.Body, &req)
+	user := req.User
 	user.Username = strings.TrimSpace(user.Username)
 	if err != nil || user.Username == "" || user.Password == "" {
 		common.ApiErrorT(c, "Invalid parameters")
@@ -1149,6 +1213,9 @@ func CreateUser(c *gin.Context) {
 		common.ApiErrorT(c, "Cannot create users with permission level equal to or higher than yourself")
 		return
 	}
+	if !validateSupplierMaxSubAccounts(c, req.MaxSubAccounts, user.Role, 0) {
+		return
+	}
 	auditParams := map[string]any{"role": user.Role}
 	// Creating an administrator grants privilege just like promoting one.
 	if user.Role >= common.RoleAdminUser {
@@ -1165,6 +1232,11 @@ func CreateUser(c *gin.Context) {
 		DisplayName:        user.DisplayName,
 		Role:               user.Role, // 保持管理员设置的角色
 		MustChangePassword: true,
+	}
+	if req.MaxSubAccounts.Set && req.MaxSubAccounts.Value != nil {
+		limit := *req.MaxSubAccounts.Value
+		cleanUser.SetSetting(dto.UserSetting{MaxSubAccounts: &limit})
+		auditParams["max_sub_accounts"] = limit
 	}
 	authzTouched := false
 	if err := model.DB.Transaction(func(tx *gorm.DB) error {

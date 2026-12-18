@@ -196,6 +196,8 @@ export function auditFieldLabel(key: string, t: TFunction): string {
       return t('Reset password')
     case 'admin_permissions_updated':
       return t('Admin permissions updated')
+    case 'max_sub_accounts':
+      return t('Max sub-accounts')
     case 'provider_id':
       return t('Provider ID')
     case 'attempted_username':

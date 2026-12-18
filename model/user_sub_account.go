@@ -110,8 +110,47 @@ func FillSubAccountRelations(users []*User) error {
 	}
 	for _, user := range users {
 		user.SubAccountCount = byParent[user.Id]
+		if user.Role == common.RoleAdminUser && user.ParentId == 0 {
+			if override := user.GetSetting().MaxSubAccounts; override != nil {
+				limit := max(*override, 0)
+				user.MaxSubAccounts = &limit
+			}
+		}
 	}
 	return nil
+}
+
+// ResolveSubAccountLimit returns a top-level supplier's effective sub-account
+// limit: its per-user override when set, otherwise defaultLimit.
+func ResolveSubAccountLimit(user *User, defaultLimit int) int {
+	limit := defaultLimit
+	if user != nil {
+		if override := user.GetSetting().MaxSubAccounts; override != nil {
+			limit = *override
+		}
+	}
+	return max(limit, 0)
+}
+
+// SetUserMaxSubAccountsWithTx sets or clears a top-level supplier's per-user
+// sub-account limit override inside tx, preserving every other field in Setting.
+func SetUserMaxSubAccountsWithTx(tx *gorm.DB, userID int, limit *int) error {
+	var user User
+	if err := lockForUpdate(tx).Select("id", "setting").First(&user, userID).Error; err != nil {
+		return err
+	}
+	settings := user.GetSetting()
+	if limit == nil {
+		settings.MaxSubAccounts = nil
+	} else {
+		v := max(*limit, 0)
+		settings.MaxSubAccounts = &v
+	}
+	settingBytes, err := common.Marshal(settings)
+	if err != nil {
+		return err
+	}
+	return tx.Model(&User{}).Where("id = ?", userID).Update("setting", string(settingBytes)).Error
 }
 
 // UserParentSummary holds a user's username and, if it is a supplier
@@ -492,19 +531,21 @@ func transferSubAccountChannelsWithTx(tx *gorm.DB, subID int, parentID int) erro
 }
 
 // CreateSubAccount inserts sub as a supplier sub-account of parentID. The
-// parent row is locked so concurrent creations cannot exceed limit, and the
-// parent must be an enabled, top-level non-root supplier admin. The caller
+// parent row is locked so concurrent creations cannot exceed the effective
+// limit (the parent's per-user override if set, otherwise defaultLimit), and
+// the parent must be an enabled, top-level non-root supplier admin. The caller
 // supplies Username, DisplayName, Remark and the plaintext Password; the
 // role, parent and forced password change are set here.
-func CreateSubAccount(parentID int, sub *User, limit int) error {
+func CreateSubAccount(parentID int, sub *User, defaultLimit int) error {
 	return DB.Transaction(func(tx *gorm.DB) error {
 		var parent User
-		if err := lockForUpdate(tx).Select("id", "role", "status", "parent_id").First(&parent, parentID).Error; err != nil {
+		if err := lockForUpdate(tx).Select("id", "role", "status", "parent_id", "setting").First(&parent, parentID).Error; err != nil {
 			return err
 		}
 		if parent.Role != common.RoleAdminUser || parent.Status != common.UserStatusEnabled || parent.ParentId != 0 {
 			return ErrSubAccountParentInvalid
 		}
+		limit := ResolveSubAccountLimit(&parent, defaultLimit)
 		var count int64
 		if err := tx.Model(&User{}).Where("parent_id = ?", parentID).Count(&count).Error; err != nil {
 			return err

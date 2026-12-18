@@ -1099,6 +1099,7 @@ export const STATIC_I18N_KEYS = [
   'Supplier changed a sub-account',
   'Supplier changed sub-account channel models',
   'Only top-level supplier administrators can manage sub-accounts',
+  'Only top-level supplier administrators can configure a sub-account limit',
   'Sub-account limit reached',
   'Sub-account does not exist',
   'Only channel models can be updated for sub-account channels',

@@ -30,6 +30,7 @@ export type ChannelProviderPolicy = {
 export type ChannelCreatePolicy = {
   restricted: boolean
   max_batch_size: number
+  max_sub_accounts?: number
   providers: ChannelProviderPolicy[]
 }
 

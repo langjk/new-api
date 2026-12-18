@@ -31,25 +31,25 @@ type subAccountRequest struct {
 // parent on a browser session: root manages users through the user admin
 // routes, a sub-account cannot own sub-accounts, and access tokens (including
 // legacy tokens) cannot administer sub-account logins.
-func requireTopLevelSupplier(c *gin.Context) bool {
+func requireTopLevelSupplier(c *gin.Context) (*model.User, bool) {
 	if c.GetBool("use_access_token") {
 		common.ApiErrorStatus(c, http.StatusForbidden, common.NewMessage("a dashboard login session is required"), gin.H{"code": "AUTH_SESSION_REQUIRED"})
-		return false
+		return nil, false
 	}
 	if c.GetInt("role") != common.RoleAdminUser {
 		common.ApiErrorT(c, "Only top-level supplier administrators can manage sub-accounts")
-		return false
+		return nil, false
 	}
 	caller, err := model.GetUserById(c.GetInt("id"), false)
 	if err != nil {
 		common.ApiError(c, err)
-		return false
+		return nil, false
 	}
 	if caller.ParentId != 0 {
 		common.ApiErrorT(c, "Only top-level supplier administrators can manage sub-accounts")
-		return false
+		return nil, false
 	}
-	return true
+	return caller, true
 }
 
 func writeSubAccountError(c *gin.Context, err error) {
@@ -82,22 +82,23 @@ func loadCallerSubAccount(c *gin.Context) *model.User {
 }
 
 func ListSubAccounts(c *gin.Context) {
-	if !requireTopLevelSupplier(c) {
+	caller, ok := requireTopLevelSupplier(c)
+	if !ok {
 		return
 	}
-	items, err := model.ListSubAccounts(c.GetInt("id"))
+	items, err := model.ListSubAccounts(caller.Id)
 	if err != nil {
 		common.ApiError(c, err)
 		return
 	}
 	common.ApiSuccess(c, gin.H{
 		"items": items,
-		"limit": system_setting.GetChannelCreatePolicySetting().MaxSubAccounts,
+		"limit": model.ResolveSubAccountLimit(caller, system_setting.GetChannelCreatePolicySetting().MaxSubAccounts),
 	})
 }
 
 func CreateSubAccount(c *gin.Context) {
-	if !requireTopLevelSupplier(c) {
+	if _, ok := requireTopLevelSupplier(c); !ok {
 		return
 	}
 	var req subAccountRequest
@@ -155,7 +156,7 @@ func CreateSubAccount(c *gin.Context) {
 }
 
 func UpdateSubAccount(c *gin.Context) {
-	if !requireTopLevelSupplier(c) {
+	if _, ok := requireTopLevelSupplier(c); !ok {
 		return
 	}
 	sub := loadCallerSubAccount(c)
@@ -193,7 +194,7 @@ func UpdateSubAccount(c *gin.Context) {
 // action except enable ends the sub-account's sessions (OWASP ASVS 5.0
 // 7.4.2, 7.4.5).
 func ManageSubAccount(c *gin.Context) {
-	if !requireTopLevelSupplier(c) {
+	if _, ok := requireTopLevelSupplier(c); !ok {
 		return
 	}
 	sub := loadCallerSubAccount(c)

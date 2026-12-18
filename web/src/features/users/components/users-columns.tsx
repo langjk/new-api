@@ -227,7 +227,7 @@ export function useUsersColumns(): ColumnDef<User>[] {
           }
 
           // A supplier sub-account names its top-level supplier; a top-level
-          // supplier shows how many sub-accounts it has.
+          // supplier shows how many sub-accounts it has (and its custom cap if set).
           let relation = ''
           if (user.parent_id) {
             relation = user.parent_username
@@ -236,6 +236,14 @@ export function useUsersColumns(): ColumnDef<User>[] {
                   id: user.parent_id,
                 })
               : t('Sub-account of ID {{id}}', { id: user.parent_id })
+          } else if (
+            user.max_sub_accounts !== undefined &&
+            user.max_sub_accounts !== null
+          ) {
+            relation = t('Sub-accounts: {{count}} / {{limit}}', {
+              count: user.sub_account_count ?? 0,
+              limit: user.max_sub_accounts,
+            })
           } else if (user.sub_account_count) {
             relation = t('Sub-accounts: {{count}}', {
               count: user.sub_account_count,

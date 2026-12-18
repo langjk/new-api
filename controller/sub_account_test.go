@@ -418,3 +418,216 @@ func TestSupplierSubAccountSecurityHardening(t *testing.T) {
 	assert.Equal(t, parent.Id, subCh.CreatorId)
 	assert.True(t, channelTransferredFromSubAccount(&subCh))
 }
+
+func TestSupplierSubAccountPerSupplierLimit(t *testing.T) {
+	db := setupManageUserTestDB(t)
+	require.NoError(t, db.AutoMigrate(&model.Channel{}))
+	previousPolicy := system_setting.GetChannelCreatePolicySetting()
+	t.Cleanup(func() { system_setting.SetChannelCreatePolicySetting(previousPolicy) })
+	policy := previousPolicy
+	policy.MaxSubAccounts = 1
+	system_setting.SetChannelCreatePolicySetting(policy)
+
+	root := model.User{Username: "limit-root", Password: "hash", Role: common.RoleRootUser, Status: common.UserStatusEnabled, AuthVersion: 1, AffCode: "limit-root"}
+	supplier := model.User{Username: "limit-supplier", Password: "hash", Role: common.RoleAdminUser, Status: common.UserStatusEnabled, AuthVersion: 1, AffCode: "limit-sup"}
+	commonUser := model.User{Username: "limit-common", Password: "hash", Role: common.RoleCommonUser, Status: common.UserStatusEnabled, AuthVersion: 1, AffCode: "limit-com"}
+	require.NoError(t, db.Create(&root).Error)
+	require.NoError(t, db.Create(&supplier).Error)
+	require.NoError(t, db.Create(&commonUser).Error)
+
+	// Seed an unrelated UserSetting field so we verify updates preserve it.
+	seededSetting := supplier.GetSetting()
+	seededSetting.Language = "zh"
+	require.NoError(t, model.UpdateUserSetting(supplier.Id, seededSetting))
+	require.NoError(t, model.PublishUserAuthCache(root.Id))
+	require.NoError(t, model.PublishUserAuthCache(supplier.Id))
+
+	rootBundle, err := service.CreateLoginSession(root.Id, "password", "127.0.0.1", "limit-test")
+	require.NoError(t, err)
+	rootIdentity, err := service.ParseAccessToken(rootBundle.AccessToken)
+	require.NoError(t, err)
+	supplierBundle, err := service.CreateLoginSession(supplier.Id, "password", "127.0.0.1", "limit-test")
+	require.NoError(t, err)
+	supplierIdentity, err := service.ParseAccessToken(supplierBundle.AccessToken)
+	require.NoError(t, err)
+
+	proofFor := func(id service.AuthIdentity, scope string, context string) string {
+		binding, err := service.BindVerificationOperation(service.VerificationOperation{Scope: scope, Context: []byte(context)})
+		require.NoError(t, err)
+		proof, _, err := service.IssueSecurityProof(id, service.VerificationMethodPassword, binding)
+		require.NoError(t, err)
+		return proof
+	}
+
+	callRoot := func(handler gin.HandlerFunc, method string, target string, body string, proof string) (int, []byte) {
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(method, target, strings.NewReader(body))
+		c.Request.Header.Set("Content-Type", "application/json")
+		if proof != "" {
+			c.Request.Header.Set("X-Security-Proof", proof)
+		}
+		c.Set("id", root.Id)
+		c.Set("role", common.RoleRootUser)
+		c.Set("username", root.Username)
+		c.Set("session_id", rootIdentity.SessionID)
+		c.Set("auth_version", rootIdentity.UserAuthVersion)
+		c.Set("session_version", rootIdentity.SessionVersion)
+		handler(c)
+		return rec.Code, rec.Body.Bytes()
+	}
+
+	callSupplier := func(handler gin.HandlerFunc, body string, proof string) subAccountResponse {
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodPost, "/api/supplier/sub-accounts", strings.NewReader(body))
+		c.Request.Header.Set("Content-Type", "application/json")
+		if proof != "" {
+			c.Request.Header.Set("X-Security-Proof", proof)
+		}
+		c.Set("id", supplier.Id)
+		c.Set("role", common.RoleAdminUser)
+		c.Set("username", supplier.Username)
+		c.Set("session_id", supplierIdentity.SessionID)
+		c.Set("auth_version", supplierIdentity.UserAuthVersion)
+		c.Set("session_version", supplierIdentity.SessionVersion)
+		handler(c)
+		var resp subAccountResponse
+		require.NoError(t, common.Unmarshal(rec.Body.Bytes(), &resp), rec.Body.String())
+		return resp
+	}
+
+	getUser := func(id int) *int {
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodGet, fmt.Sprintf("/api/user/%d", id), nil)
+		c.Params = gin.Params{{Key: "id", Value: fmt.Sprint(id)}}
+		c.Set("id", root.Id)
+		c.Set("role", common.RoleRootUser)
+		GetUser(c)
+		var resp struct {
+			Success bool `json:"success"`
+			Data    struct {
+				MaxSubAccounts *int `json:"max_sub_accounts"`
+			} `json:"data"`
+		}
+		require.NoError(t, common.Unmarshal(rec.Body.Bytes(), &resp), rec.Body.String())
+		require.True(t, resp.Success)
+		return resp.Data.MaxSubAccounts
+	}
+
+	// Default: no override, supplier gets global limit (1), GetChannelCreatePolicy reports global default.
+	assert.Nil(t, getUser(supplier.Id))
+	assert.Equal(t, 1, callSupplier(ListSubAccounts, "", "").Data.Limit)
+	_, policyRaw := callRoot(GetChannelCreatePolicy, http.MethodGet, "/api/channel/create_policy", "", "")
+	var policyResp struct {
+		Success bool `json:"success"`
+		Data    struct {
+			MaxSubAccounts int `json:"max_sub_accounts"`
+		} `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(policyRaw, &policyResp))
+	assert.Equal(t, 1, policyResp.Data.MaxSubAccounts)
+
+	// Root overrides supplier's limit to 2; unrelated UserSetting fields stay intact.
+	_, raw := callRoot(UpdateUser, http.MethodPut, "/api/user/", fmt.Sprintf(`{"id":%d,"username":%q,"display_name":"Sup","group":"default","max_sub_accounts":2}`, supplier.Id, supplier.Username), "")
+	var basicResp struct {
+		Success bool   `json:"success"`
+		Message string `json:"message"`
+	}
+	require.NoError(t, common.Unmarshal(raw, &basicResp))
+	require.True(t, basicResp.Success, basicResp.Message)
+
+	override := getUser(supplier.Id)
+	require.NotNil(t, override)
+	assert.Equal(t, 2, *override)
+	assert.Equal(t, 2, callSupplier(ListSubAccounts, "", "").Data.Limit)
+
+	reloaded, err := model.GetUserById(supplier.Id, false)
+	require.NoError(t, err)
+	assert.Equal(t, "zh", reloaded.GetSetting().Language)
+
+	// Omitting max_sub_accounts on a subsequent edit keeps the existing override (2).
+	_, raw = callRoot(UpdateUser, http.MethodPut, "/api/user/", fmt.Sprintf(`{"id":%d,"username":%q,"display_name":"Sup","group":"default","remark":"keep"}`, supplier.Id, supplier.Username), "")
+	require.NoError(t, common.Unmarshal(raw, &basicResp))
+	require.True(t, basicResp.Success, basicResp.Message)
+	override = getUser(supplier.Id)
+	require.NotNil(t, override)
+	assert.Equal(t, 2, *override)
+
+	// Supplier can now create 2 sub-accounts (above global default 1), and the 3rd hits the cap.
+	first := callSupplier(CreateSubAccount, `{"username":"limit-sub-1"}`, proofFor(supplierIdentity, service.VerificationScopeSubAccountCreate, `{"username":"limit-sub-1"}`))
+	require.True(t, first.Success, first.Message)
+	second := callSupplier(CreateSubAccount, `{"username":"limit-sub-2"}`, proofFor(supplierIdentity, service.VerificationScopeSubAccountCreate, `{"username":"limit-sub-2"}`))
+	require.True(t, second.Success, second.Message)
+	third := callSupplier(CreateSubAccount, `{"username":"limit-sub-3"}`, proofFor(supplierIdentity, service.VerificationScopeSubAccountCreate, `{"username":"limit-sub-3"}`))
+	assert.False(t, third.Success)
+	assert.Equal(t, "Sub-account limit reached", third.Message)
+
+	// Root sets override to 0 (valid explicit zero).
+	_, raw = callRoot(UpdateUser, http.MethodPut, "/api/user/", fmt.Sprintf(`{"id":%d,"username":%q,"display_name":"Sup","group":"default","max_sub_accounts":0}`, supplier.Id, supplier.Username), "")
+	require.NoError(t, common.Unmarshal(raw, &basicResp))
+	require.True(t, basicResp.Success, basicResp.Message)
+	override = getUser(supplier.Id)
+	require.NotNil(t, override)
+	assert.Equal(t, 0, *override)
+	assert.Equal(t, 0, callSupplier(ListSubAccounts, "", "").Data.Limit)
+
+	// Root clears override with explicit null -> reverts to global default (1).
+	_, raw = callRoot(UpdateUser, http.MethodPut, "/api/user/", fmt.Sprintf(`{"id":%d,"username":%q,"display_name":"Sup","group":"default","max_sub_accounts":null}`, supplier.Id, supplier.Username), "")
+	require.NoError(t, common.Unmarshal(raw, &basicResp))
+	require.True(t, basicResp.Success, basicResp.Message)
+	assert.Nil(t, getUser(supplier.Id))
+	assert.Equal(t, 1, callSupplier(ListSubAccounts, "", "").Data.Limit)
+
+	// Invalid bounds and non-top-level targets are rejected.
+	for _, tc := range []struct {
+		name string
+		body string
+		want string
+	}{
+		{
+			name: "negative limit",
+			body: fmt.Sprintf(`{"id":%d,"username":%q,"group":"default","max_sub_accounts":-1}`, supplier.Id, supplier.Username),
+			want: "Sub-account limit must be an integer between 0 and",
+		},
+		{
+			name: "above max",
+			body: fmt.Sprintf(`{"id":%d,"username":%q,"group":"default","max_sub_accounts":%d}`, supplier.Id, supplier.Username, system_setting.MaxMaxSubAccounts+1),
+			want: "Sub-account limit must be an integer between 0 and",
+		},
+		{
+			name: "common user rejected",
+			body: fmt.Sprintf(`{"id":%d,"username":%q,"group":"default","max_sub_accounts":5}`, commonUser.Id, commonUser.Username),
+			want: "Only top-level supplier administrators can configure a sub-account limit",
+		},
+		{
+			name: "sub-account rejected",
+			body: fmt.Sprintf(`{"id":%d,"username":"limit-sub-1","group":"default","max_sub_accounts":5}`, first.Data.Id),
+			want: "Only top-level supplier administrators can configure a sub-account limit",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, respRaw := callRoot(UpdateUser, http.MethodPut, "/api/user/", tc.body, "")
+			var r struct {
+				Success bool   `json:"success"`
+				Message string `json:"message"`
+			}
+			require.NoError(t, common.Unmarshal(respRaw, &r))
+			assert.False(t, r.Success)
+			assert.Contains(t, r.Message, tc.want)
+		})
+	}
+
+	// CreateUser supports setting max_sub_accounts directly on a new top-level supplier.
+	createProof := proofFor(rootIdentity, service.VerificationScopeAdminUserCreate, fmt.Sprintf(`{"role":%d}`, common.RoleAdminUser))
+	_, createRaw := callRoot(CreateUser, http.MethodPost, "/api/user/", fmt.Sprintf(`{"username":"new-supplier","password":"StrongPassword!12345","role":%d,"max_sub_accounts":7}`, common.RoleAdminUser), createProof)
+	require.NoError(t, common.Unmarshal(createRaw, &basicResp))
+	require.True(t, basicResp.Success, basicResp.Message)
+
+	var created model.User
+	require.NoError(t, db.Where("username = ?", "new-supplier").First(&created).Error)
+	createdOverride := getUser(created.Id)
+	require.NotNil(t, createdOverride)
+	assert.Equal(t, 7, *createdOverride)
+}

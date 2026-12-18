@@ -65,6 +65,12 @@ import {
   SheetTitle,
 } from '@/components/ui/sheet'
 import { Textarea } from '@/components/ui/textarea'
+import { getChannelCreatePolicy } from '@/features/channels/api'
+import { channelsQueryKeys } from '@/features/channels/lib/channel-actions'
+import {
+  DEFAULT_MAX_SUB_ACCOUNTS,
+  MAX_MAX_SUB_ACCOUNTS,
+} from '@/features/channels/lib/channel-create-policy'
 import {
   ADMIN_PERMISSION_ACTIONS,
   ADMIN_PERMISSION_RESOURCES,
@@ -139,6 +145,17 @@ export function UsersMutateDrawer({
     staleTime: 5 * 60 * 1000,
   })
 
+  const canEditAdminPermissions = currentUser?.role === ROLE.SUPER_ADMIN
+
+  const { data: channelCreatePolicy } = useQuery({
+    queryKey: channelsQueryKeys.createPolicy(),
+    queryFn: () => getChannelCreatePolicy().catch(() => null),
+    enabled: open && canEditAdminPermissions,
+    staleTime: 5 * 60 * 1000,
+  })
+  const globalMaxSubAccounts =
+    channelCreatePolicy?.max_sub_accounts ?? DEFAULT_MAX_SUB_ACCOUNTS
+
   const form = useForm<UserFormValues>({
     resolver: zodResolver(userFormSchema),
     defaultValues: USER_FORM_DEFAULT_VALUES,
@@ -173,12 +190,14 @@ export function UsersMutateDrawer({
 
   const currentQuotaRaw = form.watch('quota_dollars') || 0
   const selectedRole = form.watch('role')
-  const canEditAdminPermissions = currentUser?.role === ROLE.SUPER_ADMIN
-  const targetIsAdmin = (selectedRole ?? currentRow?.role ?? 0) >= ROLE.ADMIN
   const effectiveUser = loadedUser ?? currentRow
+  const targetRole = selectedRole ?? effectiveUser?.role ?? 0
+  const targetIsAdmin = targetRole >= ROLE.ADMIN
   const parentId = effectiveUser?.parent_id ?? 0
+  const isTopLevelSupplier = targetRole === ROLE.ADMIN && parentId === 0
   const parentUsername = effectiveUser?.parent_username ?? ''
   const subAccountCount = effectiveUser?.sub_account_count ?? 0
+  const customMaxSubAccounts = effectiveUser?.max_sub_accounts
   let hierarchyLabel = ''
   if (parentId > 0) {
     hierarchyLabel = parentUsername
@@ -187,6 +206,14 @@ export function UsersMutateDrawer({
           id: parentId,
         })
       : t('Sub-account of ID {{id}}', { id: parentId })
+  } else if (
+    customMaxSubAccounts !== undefined &&
+    customMaxSubAccounts !== null
+  ) {
+    hierarchyLabel = t('Sub-accounts: {{count}} / {{limit}}', {
+      count: subAccountCount,
+      limit: customMaxSubAccounts,
+    })
   } else if (subAccountCount > 0) {
     hierarchyLabel = t('Sub-accounts: {{count}}', { count: subAccountCount })
   }
@@ -206,12 +233,36 @@ export function UsersMutateDrawer({
       }
     }
 
+    const trimmedSubAccountLimit = (data.max_sub_accounts ?? '').trim()
+    if (
+      canEditAdminPermissions &&
+      isTopLevelSupplier &&
+      trimmedSubAccountLimit !== ''
+    ) {
+      const parsedLimit = Number(trimmedSubAccountLimit)
+      if (
+        !Number.isInteger(parsedLimit) ||
+        parsedLimit < 0 ||
+        parsedLimit > MAX_MAX_SUB_ACCOUNTS
+      ) {
+        form.setError('max_sub_accounts', {
+          type: 'manual',
+          message: t(
+            'Sub-account limit must be an integer between 0 and {{max}}',
+            { max: MAX_MAX_SUB_ACCOUNTS }
+          ),
+        })
+        return
+      }
+    }
+
     setIsSubmitting(true)
     try {
       const payload = transformFormDataToPayload(
         data,
         currentRow?.id,
-        permissionCatalog
+        permissionCatalog,
+        parentId
       )
       if (
         isUpdate &&
@@ -547,6 +598,46 @@ export function UsersMutateDrawer({
                             rows={3}
                           />
                         </FormControl>
+                        <FormMessage />
+                      </FormItem>
+                    )}
+                  />
+                </SideDrawerSection>
+              )}
+
+              {canEditAdminPermissions && isTopLevelSupplier && (
+                <SideDrawerSection>
+                  <h3 className='text-sm font-medium'>
+                    {t('Supplier Sub-accounts')}
+                  </h3>
+                  <FormField
+                    control={form.control}
+                    name='max_sub_accounts'
+                    render={({ field }) => (
+                      <FormItem>
+                        <FormLabel>{t('Max sub-accounts')}</FormLabel>
+                        <FormControl>
+                          <Input
+                            {...field}
+                            value={field.value ?? ''}
+                            type='number'
+                            min={0}
+                            max={MAX_MAX_SUB_ACCOUNTS}
+                            step={1}
+                            placeholder={t('Follow global default ({{limit}})', {
+                              limit: globalMaxSubAccounts,
+                            })}
+                          />
+                        </FormControl>
+                        <FormDescription>
+                          {t(
+                            'Override the maximum number of sub-accounts this top-level supplier can create (0 to {{max}}). Leave empty to follow the global default ({{limit}}). Set 0 to stop new sub-accounts.',
+                            {
+                              max: MAX_MAX_SUB_ACCOUNTS,
+                              limit: globalMaxSubAccounts,
+                            }
+                          )}
+                        </FormDescription>
                         <FormMessage />
                       </FormItem>
                     )}

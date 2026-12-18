@@ -409,6 +409,11 @@ export function ChannelCreatePolicySection(
                 setValidationError(null)
               }}
             />
+            <p className='text-muted-foreground text-xs'>
+              {t(
+                'Individual top-level suppliers can override this default in User Management.'
+              )}
+            </p>
           </div>
         </SettingsControlGroup>
 

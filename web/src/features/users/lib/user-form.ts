@@ -27,7 +27,7 @@ import { quotaUnitsToDollars } from '@/lib/format'
 import { ROLE } from '@/lib/roles'
 
 import { DEFAULT_GROUP } from '../constants'
-import { type UserFormData, type User } from '../types'
+import type { UserFormData, User } from '../types'
 
 // ============================================================================
 // Form Schema
@@ -41,6 +41,7 @@ export const userFormSchema = z.object({
   quota_dollars: z.number().min(0).optional(),
   group: z.string().optional(),
   remark: z.string().optional(),
+  max_sub_accounts: z.string().optional(),
   admin_permissions: z
     .record(z.string(), z.record(z.string(), z.boolean()))
     .optional(),
@@ -60,6 +61,7 @@ export const USER_FORM_DEFAULT_VALUES: UserFormValues = {
   quota_dollars: 0,
   group: DEFAULT_GROUP,
   remark: '',
+  max_sub_accounts: '',
   // Filled against the backend catalog at render time; see UsersMutateDrawer.
   admin_permissions: {},
 }
@@ -74,7 +76,8 @@ export const USER_FORM_DEFAULT_VALUES: UserFormValues = {
 export function transformFormDataToPayload(
   data: UserFormValues,
   userId?: number,
-  catalog?: PermissionCatalog
+  catalog?: PermissionCatalog,
+  parentId?: number
 ): UserFormData & { id?: number } {
   const payload: UserFormData & { id?: number } = {
     username: data.username,
@@ -92,6 +95,15 @@ export function transformFormDataToPayload(
       data.admin_permissions as AdminPermissionMatrix | undefined,
       catalog
     )
+  }
+
+  if (role === ROLE.ADMIN && (parentId ?? 0) === 0) {
+    const trimmed = (data.max_sub_accounts ?? '').trim()
+    if (trimmed !== '') {
+      payload.max_sub_accounts = Number(trimmed)
+    } else if (userId !== undefined) {
+      payload.max_sub_accounts = null
+    }
   }
 
   // For create: only send required fields
@@ -121,6 +133,10 @@ export function transformUserToFormDefaults(user: User): UserFormValues {
     quota_dollars: quotaUnitsToDollars(user.quota),
     group: user.group || DEFAULT_GROUP,
     remark: user.remark || '',
+    max_sub_accounts:
+      user.max_sub_accounts !== undefined && user.max_sub_accounts !== null
+        ? String(user.max_sub_accounts)
+        : '',
     admin_permissions: user.admin_permissions ?? {},
   }
 }

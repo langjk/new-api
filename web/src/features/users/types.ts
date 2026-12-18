@@ -62,6 +62,7 @@ export const userSchema = z.object({
   parent_id: z.number().optional(),
   parent_username: z.string().optional(),
   sub_account_count: z.number().optional(),
+  max_sub_accounts: z.number().nullable().optional(),
   admin_permissions: z
     .record(z.string(), z.record(z.string(), z.boolean()))
     .optional(),
@@ -129,6 +130,7 @@ export interface UserFormData {
   quota?: number // Only used when updating user
   group?: string // Only used when updating user
   remark?: string // Only used when updating user
+  max_sub_accounts?: number | null
   admin_permissions?: AdminPermissionMatrix
 }
 

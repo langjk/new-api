@@ -238,9 +238,10 @@ func GetChannelDefaultBaseURLs(c *gin.Context) {
 func GetChannelCreatePolicy(c *gin.Context) {
 	policy := system_setting.GetChannelCreatePolicySetting()
 	common.ApiSuccess(c, gin.H{
-		"restricted":     c.GetInt("role") < common.RoleRootUser,
-		"max_batch_size": policy.MaxBatchSize,
-		"providers":      policy.Providers,
+		"restricted":       c.GetInt("role") < common.RoleRootUser,
+		"max_batch_size":   policy.MaxBatchSize,
+		"max_sub_accounts": policy.MaxSubAccounts,
+		"providers":        policy.Providers,
 	})
 }
 

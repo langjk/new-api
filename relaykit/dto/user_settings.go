@@ -19,6 +19,7 @@ type UserSetting struct {
 	BillingPreference                string  `json:"billing_preference,omitempty"`                   // BillingPreference 扣费策略（订阅/钱包）
 	Language                         string  `json:"language,omitempty"`                             // Language 用户语言偏好 (zh, en)
 	AdminDisabled                    bool    `json:"admin_disabled,omitempty"`                       // AdminDisabled 由 Root 或安全自动响应封禁，供应商无权自行解封子账号
+	MaxSubAccounts                   *int    `json:"max_sub_accounts,omitempty"`                     // MaxSubAccounts 单个一级供应商的子账号上限覆盖值（nil 时沿用全局默认上限）
 }
 
 func (s UserSetting) AcceptsUnsetRatioModel() bool {
