@@ -11,6 +11,7 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 )
 
 // TEST_CHANNEL_SQL_DSN runs the same API contract against an isolated MySQL or
@@ -599,5 +600,47 @@ func TestChannelKeyDuplicatesDatabase(t *testing.T) {
 			require.True(t, readDuplicate(t, channel.Id))
 			require.Equal(t, "default", channel.Group)
 		}
+	})
+	t.Run("cache reuses fingerprint snapshot across reads and unrelated updates", func(t *testing.T) {
+		model.InvalidateChannelKeyDuplicatesCache()
+		var fullScans int
+		cbName := "test:count_channel_key_dup_scans"
+		require.NoError(t, db.Callback().Row().Before("gorm:row").Register(cbName, func(tx *gorm.DB) {
+			if tx.Statement != nil && (tx.Statement.Table == "channels" || (tx.Statement.Schema != nil && tx.Statement.Schema.Table == "channels")) {
+				fullScans++
+			}
+		}))
+		t.Cleanup(func() {
+			_ = db.Callback().Row().Remove(cbName)
+		})
+
+		target := model.Channel{Name: "cache-target", Key: "cache-unique-key", CreatorId: 2, Type: 1}
+		require.NoError(t, db.Create(&target).Error)
+		t.Cleanup(func() { require.NoError(t, db.Delete(&target).Error) })
+
+		for range 5 {
+			require.NoError(t, model.AnnotateChannelKeyDuplicates([]*model.Channel{&target}, true))
+			require.False(t, target.KeyDuplicate)
+		}
+		require.Equal(t, 1, fullScans, "repeated reads must reuse cached fingerprint snapshot")
+
+		require.NoError(t, db.Model(&target).Update("response_time", 123).Error)
+		require.NoError(t, db.Model(&target).Updates(map[string]any{"status": 1, "used_quota": 50}).Error)
+		require.NoError(t, model.AnnotateChannelKeyDuplicates([]*model.Channel{&target}, true))
+		require.Equal(t, 1, fullScans, "unrelated channel metric/status updates must not invalidate cache")
+
+		peer := model.Channel{Name: "cache-peer", Key: "cache-unique-key", CreatorId: 3, Type: 1}
+		require.NoError(t, db.Create(&peer).Error)
+		t.Cleanup(func() { require.NoError(t, db.Delete(&peer).Error) })
+
+		require.NoError(t, model.AnnotateChannelKeyDuplicates([]*model.Channel{&target}, true))
+		require.True(t, target.KeyDuplicate)
+		require.Equal(t, []int{peer.Id}, target.KeyDuplicateIDs)
+		require.Equal(t, 2, fullScans, "channel create must invalidate cache immediately")
+
+		require.NoError(t, db.Model(&peer).Update("key", "cache-other-key").Error)
+		require.NoError(t, model.AnnotateChannelKeyDuplicates([]*model.Channel{&target}, true))
+		require.False(t, target.KeyDuplicate)
+		require.Equal(t, 3, fullScans, "channel key update must invalidate cache immediately")
 	})
 }

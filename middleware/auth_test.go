@@ -800,3 +800,55 @@ func TestApplyWebSocketSubprotocolAuthorizationReadsRepeatedHeaders(t *testing.T
 	assert.True(t, applyWebSocketSubprotocolAuthorization(header))
 	assert.Equal(t, "Bearer sk-later-field", header.Get("Authorization"))
 }
+
+func TestAccessTokenReadAuditDeduplication(t *testing.T) {
+	accessTokenReadMu.Lock()
+	clear(accessTokenReadWindows)
+	accessTokenReadMu.Unlock()
+
+	base := time.Unix(1800000000, 0)
+	key := "pat-hash|192.0.2.1|/api/channel/:id"
+
+	write, suppressed := claimAccessTokenReadAudit(key, base)
+	require.True(t, write)
+	assert.Equal(t, 0, suppressed)
+
+	for i := range 3 {
+		write, suppressed = claimAccessTokenReadAudit(key, base.Add(time.Duration(i+1)*time.Second))
+		require.False(t, write)
+		assert.Equal(t, 0, suppressed)
+	}
+
+	write, suppressed = claimAccessTokenReadAudit(key, base.Add(accessTokenReadDedupeWindow+time.Second))
+	require.True(t, write)
+	assert.Equal(t, 3, suppressed)
+
+	for _, tc := range []struct {
+		name    string
+		method  string
+		route   string
+		status  int
+		success bool
+		want    bool
+	}{
+		{"successful channel read dedupes", http.MethodGet, "/api/channel/:id", http.StatusOK, true, true},
+		{"failed business response never dedupes", http.MethodGet, "/api/channel/:id", http.StatusOK, false, false},
+		{"403 error never dedupes", http.MethodGet, "/api/channel/:id", http.StatusForbidden, false, false},
+		{"write method never dedupes", http.MethodPut, "/api/channel/", http.StatusOK, true, false},
+		{"channel test GET never dedupes", http.MethodGet, "/api/channel/test/:id", http.StatusOK, true, false},
+		{"plugin credentials GET never dedupes", http.MethodGet, "/api/channel/:id/plugin_credentials", http.StatusOK, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			recorder := httptest.NewRecorder()
+			router := gin.New()
+			var got bool
+			router.Handle(tc.method, tc.route, func(c *gin.Context) {
+				got = isDeduplicableAccessTokenRead(c, tc.status, tc.success)
+				c.Status(tc.status)
+			})
+			req := httptest.NewRequest(tc.method, strings.ReplaceAll(tc.route, ":id", "42"), nil)
+			router.ServeHTTP(recorder, req)
+			assert.Equal(t, tc.want, got)
+		})
+	}
+}

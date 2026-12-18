@@ -413,6 +413,60 @@ func setAccessTokenAuditParam(c *gin.Context, key string, value any) {
 	audit.entry.Other.Op.Params[key] = value
 }
 
+// accessTokenReadDedupeWindow bounds how often one PAT's identical successful
+// read-only GET route from the same IP is written to audit_logs. Write methods,
+// failures, and GET routes that trigger upstream/secret actions are always logged.
+const (
+	accessTokenReadDedupeWindow  = time.Minute
+	accessTokenReadDedupeMaxKeys = 10000
+)
+
+var (
+	accessTokenReadMu      sync.Mutex
+	accessTokenReadWindows = make(map[string]*supplierReadWindow)
+)
+
+func claimAccessTokenReadAudit(key string, now time.Time) (bool, int) {
+	accessTokenReadMu.Lock()
+	defer accessTokenReadMu.Unlock()
+	window, seen := accessTokenReadWindows[key]
+	if seen && now.Sub(window.loggedAt) < accessTokenReadDedupeWindow {
+		window.suppressed++
+		return false, 0
+	}
+	suppressed := 0
+	if seen {
+		suppressed = window.suppressed
+	}
+	if len(accessTokenReadWindows) >= accessTokenReadDedupeMaxKeys {
+		for k, w := range accessTokenReadWindows {
+			if now.Sub(w.loggedAt) >= accessTokenReadDedupeWindow {
+				delete(accessTokenReadWindows, k)
+			}
+		}
+	}
+	accessTokenReadWindows[key] = &supplierReadWindow{loggedAt: now}
+	return true, suppressed
+}
+
+func isDeduplicableAccessTokenRead(c *gin.Context, status int, success bool) bool {
+	if !success || status >= 400 || c == nil || c.Request == nil || c.Request.Method != "GET" {
+		return false
+	}
+	route := c.FullPath()
+	switch route {
+	case "",
+		"/api/channel/test/:id",
+		"/api/channel/update_balance/:id",
+		"/api/channel/fetch_models/:id",
+		"/api/channel/:id/plugin_credentials",
+		"/api/channel/:id/codex/usage",
+		"/api/channel/:id/codex/usage/reset-credits":
+		return false
+	}
+	return true
+}
+
 func finishAccessTokenAudit(c *gin.Context) {
 	value, exists := c.Get(accessTokenAuditContextKey)
 	if !exists {
@@ -424,5 +478,15 @@ func finishAccessTokenAudit(c *gin.Context) {
 	}
 	audit.entry.Status = audit.writer.Status()
 	audit.entry.Success = auditResponseSuccess(audit.entry.Status, audit.writer.body.Bytes())
+	if isDeduplicableAccessTokenRead(c, audit.entry.Status, audit.entry.Success) {
+		key := fmt.Sprintf("%s|%s|%s", audit.entry.TokenRef, c.ClientIP(), c.FullPath())
+		write, suppressed := claimAccessTokenReadAudit(key, time.Now())
+		if !write {
+			return
+		}
+		if suppressed > 0 {
+			setAccessTokenAuditParam(c, "suppressed_count", suppressed)
+		}
+	}
 	model.RecordAuditLog(c, audit.entry)
 }
