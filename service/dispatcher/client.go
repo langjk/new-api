@@ -422,9 +422,12 @@ func activationPending(data map[string]any) bool {
 func (c *DownstreamClient) FindDispatchChannel(ctx context.Context, name string, group string) (*int, error) {
 	q := url.Values{}
 	q.Set("keyword", name)
+	if trimmedGroup := strings.TrimSpace(group); trimmedGroup != "" {
+		q.Set("group", trimmedGroup)
+	}
 	q.Set("p", "0")
 	q.Set("page_size", "100")
-	resp, data, err := c.doRequest(ctx, http.MethodGet, c.baseURL+"/api/channel/search?"+q.Encode(), nil, 20*time.Second)
+	resp, data, err := c.doRequest(ctx, http.MethodGet, c.baseURL+"/api/channel/search?"+q.Encode(), nil, 60*time.Second)
 	if err != nil {
 		return nil, err
 	}

@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -2797,4 +2798,135 @@ func TestChannelLastSyncTimeUpdateAndBackfill(t *testing.T) {
 	require.NoError(t, model.NewChannelSortOptions("last_sync_time", "asc", false).Apply(model.DB.Model(&model.Channel{})).Find(&ordered).Error)
 	require.Len(t, ordered, 3)
 	assert.Equal(t, []int{902, 903, 901}, []int{ordered[0].Id, ordered[1].Id, ordered[2].Id})
+}
+
+func TestDeliverCreateSkipsPrePostSearchAndRecoversAttemptedIdentity(t *testing.T) {
+	setupDispatcherTestDB(t)
+	ratio_setting.UpdateGroupRatioByJSONString(`{"default":1,"noahgrape-vertex":1}`)
+
+	cfg := model.DefaultDispatchConfig()
+	cfg.Enabled = true
+	cfg.RoutePrefixes = map[string]string{"noahgrape": "noahgrape"}
+	cfg.Downstreams = []model.DispatchDownstreamConfig{
+		{
+			Name:           "noahgrape",
+			BaseURL:        "http://mock-noah.local",
+			AuthMode:       "token",
+			Token:          "tok",
+			UserID:         "1",
+			SendUserHeader: true,
+			Enabled:        true,
+			StatisticsMode: "none",
+		},
+	}
+	savedCfg, err := model.SaveDispatchConfig(cfg, false)
+	require.NoError(t, err)
+
+	ch1 := model.Channel{
+		Id:     951,
+		Type:   41,
+		Status: common.ChannelStatusEnabled,
+		Name:   "fresh-vertex",
+		Key:    `{"type":"service_account","project_id":"p1"}`,
+		Models: "gemini-3-flash-preview",
+		Group:  "default,noahgrape-vertex",
+	}
+	ch2 := model.Channel{
+		Id:     952,
+		Type:   41,
+		Status: common.ChannelStatusEnabled,
+		Name:   "uncertain-vertex",
+		Key:    `{"type":"service_account","project_id":"p2"}`,
+		Models: "gemini-3-flash-preview",
+		Group:  "default,noahgrape-vertex",
+	}
+	require.NoError(t, model.DB.Create(&ch1).Error)
+	require.NoError(t, model.DB.Create(&ch2).Error)
+
+	var searchCalls []url.Values
+	postCalls := 0
+	var createdNameFor952 string
+
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/channel/search":
+			searchCalls = append(searchCalls, r.URL.Query())
+			kw := r.URL.Query().Get("keyword")
+			items := []map[string]any{}
+			if kw != "" && kw == createdNameFor952 {
+				items = append(items, map[string]any{"id": 572002, "name": kw, "group": "vertex"})
+			}
+			raw, _ := common.Marshal(map[string]any{"success": true, "data": map[string]any{"items": items, "total": len(items)}})
+			_, _ = w.Write(raw)
+		case r.Method == http.MethodPost && r.URL.Path == "/api/channel/":
+			postCalls++
+			var body struct {
+				Channel struct {
+					Name string `json:"name"`
+					Key  string `json:"key"`
+				} `json:"channel"`
+			}
+			require.NoError(t, common.DecodeJson(r.Body, &body))
+			if strings.Contains(body.Channel.Key, "p1") {
+				_, _ = w.Write([]byte(`{"success":true,"channel_id":572001}`))
+				return
+			}
+			// Simulate an uncertain 502 after downstream persisted the channel.
+			createdNameFor952 = body.Channel.Name
+			w.WriteHeader(http.StatusBadGateway)
+			_, _ = w.Write([]byte(`bad gateway`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+
+	runner := NewRunner()
+	runner.clients["noahgrape"] = &DownstreamClient{
+		baseURL:        "http://mock-noah.local",
+		authMode:       "token",
+		token:          "tok",
+		userID:         "1",
+		sendUserHeader: true,
+		httpClient: &http.Client{
+			Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				rec := httptest.NewRecorder()
+				handler.ServeHTTP(rec, req)
+				return rec.Result(), nil
+			}),
+		},
+	}
+
+	require.NoError(t, runner.Rescan(savedCfg))
+	require.NoError(t, runner.deliver(context.Background(), savedCfg, model.DispatchSyncTriggerScheduled))
+
+	// Fresh unattempted identities must not call /api/channel/search before POST.
+	assert.Empty(t, searchCalls, "unattempted deliveries should skip pre-create search")
+	assert.Equal(t, 2, postCalls)
+
+	m1, err := model.GetDispatchMapping(951, "noahgrape", "vertex")
+	require.NoError(t, err)
+	require.NotNil(t, m1)
+	assert.Equal(t, "ok", m1.Status)
+	require.NotNil(t, m1.RemoteChannelId)
+	assert.Equal(t, 572001, *m1.RemoteChannelId)
+
+	// Make ch2 immediately due again to verify attempted recovery uses search with group filter and does not re-POST.
+	require.NoError(t, model.DB.Model(&model.DispatchMapping{}).
+		Where("channel_id = ? AND downstream = ? AND downstream_group = ?", 952, "noahgrape", "vertex").
+		Update("next_attempt_at", 0).Error)
+
+	require.NoError(t, runner.deliver(context.Background(), savedCfg, model.DispatchSyncTriggerScheduled))
+
+	require.Len(t, searchCalls, 1, "attempted identity retry must reconcile via search")
+	assert.Equal(t, createdNameFor952, searchCalls[0].Get("keyword"))
+	assert.Equal(t, "vertex", searchCalls[0].Get("group"))
+	assert.Equal(t, 2, postCalls, "recovery must not issue a duplicate POST")
+
+	m2, err := model.GetDispatchMapping(952, "noahgrape", "vertex")
+	require.NoError(t, err)
+	require.NotNil(t, m2)
+	assert.Equal(t, "ok", m2.Status)
+	require.NotNil(t, m2.RemoteChannelId)
+	assert.Equal(t, 572002, *m2.RemoteChannelId)
 }

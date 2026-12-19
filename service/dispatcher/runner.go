@@ -1135,22 +1135,19 @@ func (r *Runner) deliverCreate(ctx context.Context, cfg model.DispatchConfig, ds
 		return
 	}
 
-	stage = "创建前查重"
 	if identity.Attempted {
 		stage = "核对创建结果"
-	}
-	remoteID, err = client.FindDispatchChannel(ctx, identity.Name, item.DownstreamGroup)
-	if err != nil {
-		failRetry(err)
-		return
-	}
-	if remoteID != nil {
-		foundBeforePost = true
-	} else {
-		if identity.Attempted {
+		remoteID, err = client.FindDispatchChannel(ctx, identity.Name, item.DownstreamGroup)
+		if err != nil {
+			failRetry(err)
+			return
+		}
+		if remoteID == nil {
 			failRetry(newDispatchError("下游仍未查到已尝试创建的渠道"))
 			return
 		}
+		foundBeforePost = true
+	} else {
 		settingOverrides := make(map[string]any)
 		if rawSetting, ok := ds.Overrides["setting"].(map[string]any); ok {
 			for k, v := range rawSetting {
