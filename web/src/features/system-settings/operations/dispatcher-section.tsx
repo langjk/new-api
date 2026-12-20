@@ -48,6 +48,7 @@ import {
   type DispatcherDownstreamConfig,
 } from './dispatcher-api'
 import { DispatcherDownstreamCard } from './dispatcher-downstream-card'
+import { GlobalModelWhitelistEditor } from './dispatcher-model-whitelist-editor'
 import { DispatcherSyncLogsCard } from './dispatcher-sync-logs-card'
 
 const queryKey = ['system-settings', 'dispatcher-config']
@@ -343,7 +344,11 @@ function DispatcherEditor(props: { initial: DispatcherConfigPayload }) {
           </div>
           <div>
             {t('Last OpenAI probe')}:{' '}
-            {formatUnixTime(status.last_openai_probe_at ?? 0, locale, t('Never'))}
+            {formatUnixTime(
+              status.last_openai_probe_at ?? 0,
+              locale,
+              t('Never')
+            )}
           </div>
         </div>
         {status.last_error && (
@@ -710,6 +715,14 @@ function DispatcherEditor(props: { initial: DispatcherConfigPayload }) {
         )}
       </div>
 
+      <GlobalModelWhitelistEditor
+        value={draft.model_whitelists}
+        disabled={saveMutation.isPending}
+        onChange={(next) =>
+          updateDraft((prev) => ({ ...prev, model_whitelists: next }))
+        }
+      />
+
       <div className='space-y-4'>
         <div className='flex items-center justify-between'>
           <h3 className='text-sm font-medium'>{t('Downstream sites')}</h3>
@@ -733,6 +746,7 @@ function DispatcherEditor(props: { initial: DispatcherConfigPayload }) {
             <DispatcherDownstreamCard
               key={row.keyId}
               downstream={row.config}
+              globalModelWhitelists={draft.model_whitelists}
               disabled={saveMutation.isPending}
               onChange={(next) => updateDownstream(row.keyId, next)}
               onDelete={() => setDeleteKeyId(row.keyId)}

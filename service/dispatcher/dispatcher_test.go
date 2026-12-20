@@ -3063,3 +3063,355 @@ func TestOpenAINewProbeAllModelsRefreshAndAutoDisable(t *testing.T) {
 	assert.Equal(t, common.ChannelStatusAutoDisabled, savedDead.Status)
 	assert.Greater(t, runner.Status().LastOpenAIProbeAt, int64(0))
 }
+
+func TestDispatchModelWhitelistConfigPayloadAndAutoRecovery(t *testing.T) {
+	t.Run("config validation, persistence, resolution, and case-sensitive exact filtering", func(t *testing.T) {
+		setupDispatcherTestDB(t)
+
+		cfg := model.DefaultDispatchConfig()
+		cfg.Enabled = true
+		cfg.RoutePrefixes = map[string]string{
+			"alpha": "alpha",
+			"beta":  "beta",
+			"gamma": "gamma",
+		}
+		cfg.ModelWhitelists = map[int][]string{
+			constant.ChannelTypeOpenAI:    {" gpt-5 ", "gpt-4o", "gpt-5", ""},
+			constant.ChannelTypeAnthropic: {"   "}, // empty global entry = no filtering
+		}
+		cfg.Downstreams = []model.DispatchDownstreamConfig{
+			{
+				Name:           "alpha",
+				BaseURL:        "http://mock-alpha.local",
+				AuthMode:       "token",
+				Token:          "t-alpha",
+				UserID:         "1",
+				SendUserHeader: true,
+				Enabled:        true,
+				StatisticsMode: "none",
+				// No overrides: inherits global per type.
+			},
+			{
+				Name:           "beta",
+				BaseURL:        "http://mock-beta.local",
+				AuthMode:       "token",
+				Token:          "t-beta",
+				UserID:         "1",
+				SendUserHeader: true,
+				Enabled:        true,
+				StatisticsMode: "none",
+				ModelWhitelists: map[int][]string{
+					constant.ChannelTypeOpenAI: {"gpt-4o"}, // overrides global
+				},
+			},
+			{
+				Name:           "gamma",
+				BaseURL:        "http://mock-gamma.local",
+				AuthMode:       "token",
+				Token:          "t-gamma",
+				UserID:         "1",
+				SendUserHeader: true,
+				Enabled:        true,
+				StatisticsMode: "none",
+				ModelWhitelists: map[int][]string{
+					constant.ChannelTypeOpenAI: {}, // explicit empty override disables filtering
+				},
+			},
+		}
+
+		saved, err := model.SaveDispatchConfig(cfg, false)
+		require.NoError(t, err)
+		assert.Equal(t, []string{"gpt-5", "gpt-4o"}, saved.ModelWhitelists[constant.ChannelTypeOpenAI])
+		_, hasEmptyGlobalAnthropic := saved.ModelWhitelists[constant.ChannelTypeAnthropic]
+		assert.False(t, hasEmptyGlobalAnthropic)
+
+		loaded, err := model.GetDispatchConfig()
+		require.NoError(t, err)
+
+		// Exact case-sensitive filtering via global list for alpha.
+		alphaRes := loaded.FilterModelsForDownstream("alpha", constant.ChannelTypeOpenAI, "GPT-5,gpt-5,o3,gpt-4o")
+		assert.True(t, alphaRes.Applied)
+		assert.Equal(t, "global", alphaRes.Source)
+		assert.Equal(t, []string{"gpt-5", "gpt-4o"}, alphaRes.AllowedModels)
+		assert.Equal(t, []string{"GPT-5", "o3"}, alphaRes.FilteredModels)
+
+		// Downstream custom override for beta.
+		betaRes := loaded.FilterModelsForDownstream("beta", constant.ChannelTypeOpenAI, "gpt-5,gpt-4o,o3")
+		assert.True(t, betaRes.Applied)
+		assert.Equal(t, "downstream", betaRes.Source)
+		assert.Equal(t, []string{"gpt-4o"}, betaRes.AllowedModels)
+		assert.Equal(t, []string{"gpt-5", "o3"}, betaRes.FilteredModels)
+
+		// Downstream explicit empty override disables filtering for gamma.
+		gammaRes := loaded.FilterModelsForDownstream("gamma", constant.ChannelTypeOpenAI, "gpt-5,o3")
+		assert.False(t, gammaRes.Applied)
+		assert.Equal(t, "downstream", gammaRes.Source)
+		assert.Equal(t, []string{"gpt-5", "o3"}, gammaRes.AllowedModels)
+
+		// Unconfigured channel type (Azure) has no filtering.
+		azureRes := loaded.FilterModelsForDownstream("alpha", constant.ChannelTypeAzure, "gpt-5,gpt-4o")
+		assert.False(t, azureRes.Applied)
+		assert.Equal(t, []string{"gpt-5", "gpt-4o"}, azureRes.AllowedModels)
+
+		// Invalid channel type must be rejected.
+		badCfg := loaded
+		badCfg.ModelWhitelists = map[int][]string{99999: {"gpt-5"}}
+		_, err = model.SaveDispatchConfig(badCfg, true)
+		assert.ErrorIs(t, err, model.ErrDispatchConfigInvalid)
+	})
+
+	t.Run("BuildPayload prunes models, model_mapping, and clears disallowed test_model without mutating master channel", func(t *testing.T) {
+		mapping := `{"gpt-5":"gpt-5-2025","secret-model":"secret-upstream"}`
+		disallowedTest := "secret-model"
+		allowedTest := "gpt-5"
+		emptySetting := `{}`
+		ch := &model.Channel{
+			Type:         constant.ChannelTypeOpenAI,
+			Name:         "supplier-openai",
+			Key:          "sk-test",
+			Models:       "gpt-5,secret-model,GPT-5",
+			ModelMapping: &mapping,
+			TestModel:    &disallowedTest,
+			Setting:      &emptySetting,
+		}
+
+		filterRes := model.ModelWhitelistFilterResult{
+			Applied:        true,
+			Source:         "global",
+			ChannelType:    constant.ChannelTypeOpenAI,
+			OriginalModels: []string{"gpt-5", "secret-model", "GPT-5"},
+			AllowedModels:  []string{"gpt-5"},
+			FilteredModels: []string{"secret-model", "GPT-5"},
+		}
+		payload, err := BuildPayload(ch, "openai", BuildPayloadOptions{
+			OverrideName:   "mang-test",
+			ModelWhitelist: &filterRes,
+		})
+		require.NoError(t, err)
+		body := payload["channel"].(map[string]any)
+		assert.Equal(t, "gpt-5", body["models"])
+		assert.Equal(t, `{"gpt-5":"gpt-5-2025"}`, body["model_mapping"])
+		assert.Equal(t, "", body["test_model"])
+		// Master row remains untouched.
+		assert.Equal(t, "gpt-5,secret-model,GPT-5", ch.Models)
+		assert.Equal(t, mapping, *ch.ModelMapping)
+		assert.Equal(t, "secret-model", *ch.TestModel)
+
+		// Allowed test_model is preserved; mapping cleared when all mapping keys are filtered out.
+		onlySecretMapping := `{"secret-model":"secret-upstream"}`
+		ch.ModelMapping = &onlySecretMapping
+		ch.TestModel = &allowedTest
+		payload2, err := BuildPayload(ch, "openai", BuildPayloadOptions{
+			OverrideName:   "mang-test-2",
+			ModelWhitelist: &filterRes,
+		})
+		require.NoError(t, err)
+		body2 := payload2["channel"].(map[string]any)
+		assert.Equal(t, "", body2["model_mapping"])
+		assert.Equal(t, "gpt-5", body2["test_model"])
+	})
+
+	t.Run("end-to-end delivery filters per downstream, blocks empty results without posting, and auto-recovers", func(t *testing.T) {
+		setupDispatcherTestDB(t)
+		oldRatios := ratio_setting.GetGroupRatioCopy()
+		t.Cleanup(func() {
+			raw, _ := common.Marshal(oldRatios)
+			_ = ratio_setting.UpdateGroupRatioByJSONString(string(raw))
+		})
+		rawRatios, err := common.Marshal(map[string]float64{
+			"default":      1,
+			"alpha-openai": 1,
+			"beta-openai":  1,
+			"gamma-openai": 1,
+		})
+		require.NoError(t, err)
+		require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(string(rawRatios)))
+
+		type postedChannel struct {
+			Downstream   string
+			Group        string
+			Models       string
+			ModelMapping string
+			TestModel    string
+		}
+		var mu sync.Mutex
+		var posts []postedChannel
+		nextID := 500
+		makeClient := func(dsName string) *DownstreamClient {
+			handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodPost && r.URL.Path == "/api/channel/" {
+					var req struct {
+						Channel struct {
+							Group        string `json:"group"`
+							Models       string `json:"models"`
+							ModelMapping string `json:"model_mapping"`
+							TestModel    string `json:"test_model"`
+						} `json:"channel"`
+					}
+					require.NoError(t, common.DecodeJson(r.Body, &req))
+					mu.Lock()
+					nextID++
+					id := nextID
+					posts = append(posts, postedChannel{
+						Downstream:   dsName,
+						Group:        req.Channel.Group,
+						Models:       req.Channel.Models,
+						ModelMapping: req.Channel.ModelMapping,
+						TestModel:    req.Channel.TestModel,
+					})
+					mu.Unlock()
+					raw, _ := common.Marshal(map[string]any{"success": true, "data": map[string]any{"id": id}})
+					_, _ = w.Write(raw)
+					return
+				}
+				http.NotFound(w, r)
+			})
+			return &DownstreamClient{
+				baseURL:        "http://mock-" + dsName + ".local",
+				authMode:       "token",
+				token:          "tok",
+				userID:         "1",
+				sendUserHeader: true,
+				httpClient: &http.Client{
+					Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+						rec := httptest.NewRecorder()
+						handler.ServeHTTP(rec, req)
+						resp := rec.Result()
+						if resp.Body == nil {
+							resp.Body = io.NopCloser(bytes.NewReader(nil))
+						}
+						return resp, nil
+					}),
+				},
+			}
+		}
+
+		cfg := model.DefaultDispatchConfig()
+		cfg.Enabled = true
+		cfg.RoutePrefixes = map[string]string{
+			"alpha": "alpha",
+			"beta":  "beta",
+			"gamma": "gamma",
+		}
+		cfg.ModelWhitelists = map[int][]string{
+			constant.ChannelTypeOpenAI: {"gpt-5", "gpt-4o"},
+		}
+		cfg.Downstreams = []model.DispatchDownstreamConfig{
+			{Name: "alpha", BaseURL: "http://mock-alpha.local", AuthMode: "token", Token: "t1", UserID: "1", SendUserHeader: true, Enabled: true, StatisticsMode: "none"},
+			{
+				Name: "beta", BaseURL: "http://mock-beta.local", AuthMode: "token", Token: "t2", UserID: "1", SendUserHeader: true, Enabled: true, StatisticsMode: "none",
+				ModelWhitelists: map[int][]string{constant.ChannelTypeOpenAI: {"o3"}},
+			},
+			{
+				Name: "gamma", BaseURL: "http://mock-gamma.local", AuthMode: "token", Token: "t3", UserID: "1", SendUserHeader: true, Enabled: true, StatisticsMode: "none",
+				ModelWhitelists: map[int][]string{constant.ChannelTypeOpenAI: {}},
+			},
+		}
+		savedCfg, err := model.SaveDispatchConfig(cfg, false)
+		require.NoError(t, err)
+
+		runner := NewRunner()
+		defer runner.closeClients()
+		runner.clients["alpha"] = makeClient("alpha")
+		runner.clients["beta"] = makeClient("beta")
+		runner.clients["gamma"] = makeClient("gamma")
+		require.NoError(t, runner.ensureInitialized())
+
+		mapping := `{"gpt-5":"gpt-5-upstream","internal-only":"internal-upstream"}`
+		testModel := "internal-only"
+		emptySetting := `{}`
+		ch := model.Channel{
+			Type:         constant.ChannelTypeOpenAI,
+			Status:       common.ChannelStatusEnabled,
+			Name:         "supplier-ch",
+			Key:          "sk-wl-test",
+			Models:       "gpt-5,internal-only,GPT-5",
+			ModelMapping: &mapping,
+			TestModel:    &testModel,
+			Group:        "default",
+			Setting:      &emptySetting,
+		}
+		require.NoError(t, model.DB.Create(&ch).Error)
+
+		ctx := context.Background()
+		require.NoError(t, runner.Tick(ctx, savedCfg))
+
+		// Route to all three downstreams:
+		// - alpha inherits global [gpt-5, gpt-4o] -> receives gpt-5 only
+		// - beta overrides to [o3] -> 0 models left -> blocked (no POST)
+		// - gamma overrides to [] -> no filter -> receives all original models
+		require.NoError(t, model.DB.Model(&model.Channel{}).Where("id = ?", ch.Id).
+			Update("group", "alpha-openai,beta-openai,gamma-openai").Error)
+		require.NoError(t, runner.Tick(ctx, savedCfg))
+		// Second tick while still blocked must not duplicate blocked push logs or POST to beta.
+		require.NoError(t, runner.Tick(ctx, savedCfg))
+
+		mu.Lock()
+		require.Len(t, posts, 2)
+		byDS := make(map[string]postedChannel, len(posts))
+		for _, p := range posts {
+			byDS[p.Downstream] = p
+		}
+		mu.Unlock()
+
+		assert.Equal(t, "gpt-5", byDS["alpha"].Models)
+		assert.Equal(t, `{"gpt-5":"gpt-5-upstream"}`, byDS["alpha"].ModelMapping)
+		assert.Equal(t, "", byDS["alpha"].TestModel)
+
+		assert.Equal(t, "gpt-5,internal-only,GPT-5", byDS["gamma"].Models)
+		assert.Equal(t, mapping, byDS["gamma"].ModelMapping)
+		assert.Equal(t, "internal-only", byDS["gamma"].TestModel)
+
+		// Master channel keeps original models untouched.
+		var refreshedCh model.Channel
+		require.NoError(t, model.DB.First(&refreshedCh, ch.Id).Error)
+		assert.Equal(t, "gpt-5,internal-only,GPT-5", refreshedCh.Models)
+		assert.Contains(t, refreshedCh.DispatchInfo, `"ds":"beta"`)
+		assert.Contains(t, refreshedCh.DispatchInfo, `"st":"blocked"`)
+
+		betaMapping, err := model.GetDispatchMapping(ch.Id, "beta", "openai")
+		require.NoError(t, err)
+		require.NotNil(t, betaMapping)
+		assert.Equal(t, "blocked", betaMapping.Status)
+		assert.Nil(t, betaMapping.RemoteChannelId)
+
+		blockedLogs, totalBlocked, _, err := model.GetDispatchPushLogs(model.DispatchPushLogFilter{
+			ChannelId:  ch.Id,
+			Downstream: "beta",
+			Event:      model.DispatchPushEventBlocked,
+		}, 0, 10)
+		require.NoError(t, err)
+		assert.Equal(t, int64(1), totalBlocked)
+		require.Len(t, blockedLogs, 1)
+		assert.Equal(t, model.DispatchPushStatusSkipped, blockedLogs[0].Status)
+		assert.Contains(t, blockedLogs[0].Details, `"model_whitelist"`)
+
+		alphaLogs, _, _, err := model.GetDispatchPushLogs(model.DispatchPushLogFilter{
+			ChannelId:  ch.Id,
+			Downstream: "alpha",
+			Event:      model.DispatchPushEventCreated,
+		}, 0, 10)
+		require.NoError(t, err)
+		require.Len(t, alphaLogs, 1)
+		assert.Contains(t, alphaLogs[0].Details, `"filtered_models":["internal-only","GPT-5"]`)
+
+		// Auto-recovery: adding gpt-5 to beta's whitelist unblocks and delivers on the next tick.
+		savedCfg.Downstreams[1].ModelWhitelists[constant.ChannelTypeOpenAI] = []string{"o3", "gpt-5"}
+		updatedCfg, err := model.SaveDispatchConfig(savedCfg, true)
+		require.NoError(t, err)
+		require.NoError(t, runner.Tick(ctx, updatedCfg))
+
+		mu.Lock()
+		require.Len(t, posts, 3)
+		betaPost := posts[2]
+		mu.Unlock()
+		assert.Equal(t, "beta", betaPost.Downstream)
+		assert.Equal(t, "gpt-5", betaPost.Models)
+
+		betaMappingAfter, err := model.GetDispatchMapping(ch.Id, "beta", "openai")
+		require.NoError(t, err)
+		require.NotNil(t, betaMappingAfter)
+		assert.Equal(t, "ok", betaMappingAfter.Status)
+		assert.NotNil(t, betaMappingAfter.RemoteChannelId)
+	})
+}

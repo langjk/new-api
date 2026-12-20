@@ -74,6 +74,7 @@ const (
 	DispatchPushEventRetry        = "retry"
 	DispatchPushEventExhausted    = "exhausted"
 	DispatchPushEventArchived     = "archived"
+	DispatchPushEventBlocked      = "blocked"
 	DispatchPushEventBindFailed   = "bind_failed"
 
 	DispatchChannelEventQuotaChanged   = "quota_changed"
@@ -352,6 +353,7 @@ type DispatchDueItem struct {
 	DownstreamGroup string
 	Attempts        int
 	RemoteChannelId *int
+	IdentityId      *int
 }
 
 // DispatchDisplayRow extends mapping/history rows with resolved remote names for dispatch_info sync.
@@ -578,7 +580,7 @@ func ResumeManualDispatchRoutes(channelID int, targets [][2]string) error {
 func PauseDispatchBindingTarget(channelID int, downstream string, group string) error {
 	return silentDB().Model(&DispatchMapping{}).
 		Where("channel_id = ? AND downstream = ? AND downstream_group = ? AND remote_channel_id IS NULL AND status IN ?",
-			channelID, downstream, group, []string{"pending", "failed"}).
+			channelID, downstream, group, []string{"pending", "failed", "blocked"}).
 		Update("status", "paused").Error
 }
 
@@ -839,7 +841,7 @@ func ArchiveAndResetDispatchMapping(channelID int, downstream string, group stri
 				}).Error; err != nil {
 					return err
 				}
-			} else if row.Status == "paused" || row.Status == "failed" {
+			} else if row.Status == "paused" || row.Status == "failed" || row.Status == "blocked" {
 				if err := tx.Model(&DispatchMapping{}).Where("id = ?", row.Id).Updates(map[string]any{
 					"status":          "pending",
 					"attempts":        0,
@@ -1239,6 +1241,7 @@ func ClaimDueDispatchMappings(limit int, enabledDownstreams []string) ([]Dispatc
 			DownstreamGroup: r.DownstreamGroup,
 			Attempts:        r.Attempts,
 			RemoteChannelId: r.RemoteChannelId,
+			IdentityId:      r.IdentityId,
 		})
 	}
 	return out, nil
@@ -1307,6 +1310,44 @@ func MarkDispatchExhausted(channelID int, downstream string, group string, errMs
 			"last_error": &msg,
 			"updated_at": now,
 		}).Error
+}
+
+func MarkDispatchBlocked(channelID int, downstream string, group string, reason string) (bool, error) {
+	now := time.Now().Unix()
+	msg := truncateString(reason, 2000)
+	res := silentDB().Model(&DispatchMapping{}).
+		Where("channel_id = ? AND downstream = ? AND downstream_group = ? AND remote_channel_id IS NULL AND status IN ?",
+			channelID, downstream, group, []string{"pending", "failed"}).
+		Updates(map[string]any{
+			"status":          "blocked",
+			"exhausted":       false,
+			"next_attempt_at": 0,
+			"last_error":      &msg,
+			"updated_at":      now,
+		})
+	return res.RowsAffected > 0, res.Error
+}
+
+func UnblockDispatchMapping(channelID int, downstream string, group string) (bool, error) {
+	now := time.Now().Unix()
+	res := silentDB().Model(&DispatchMapping{}).
+		Where("channel_id = ? AND downstream = ? AND downstream_group = ? AND remote_channel_id IS NULL AND status = ?",
+			channelID, downstream, group, "blocked").
+		Updates(map[string]any{
+			"status":          "pending",
+			"exhausted":       false,
+			"next_attempt_at": 0,
+			"last_error":      nil,
+			"updated_at":      now,
+		})
+	return res.RowsAffected > 0, res.Error
+}
+
+func BlockedDispatchMappings() ([]DispatchMapping, error) {
+	var rows []DispatchMapping
+	err := silentDB().Where("status = ? AND remote_channel_id IS NULL AND downstream <> ?", "blocked", "-").
+		Find(&rows).Error
+	return rows, err
 }
 
 func MarkDispatchDead(channelID int, downstream string, group string) error {

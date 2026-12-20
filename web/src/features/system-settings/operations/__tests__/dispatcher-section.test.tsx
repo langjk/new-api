@@ -312,4 +312,68 @@ describe('DispatcherSection', () => {
       })
     })
   })
+
+  it('edits global per-type model whitelists and downstream overrides (custom and no-filter) before saving', async () => {
+    put.mockResolvedValue({
+      data: {
+        success: true,
+        message: '',
+        data: {
+          config: { ...samplePayload.config, revision: 'rev-2' },
+        },
+      },
+    })
+
+    const user = userEvent.setup()
+    renderSection()
+
+    expect(
+      await screen.findByText('Push model whitelist (global)')
+    ).toBeTruthy()
+
+    const openaiTextarea = screen.getByRole('textbox', { name: /OpenAI/ })
+    await user.type(openaiTextarea, 'gpt-5, gpt-4o{enter}gpt-5')
+
+    await user.selectOptions(
+      screen.getByLabelText('Add override channel type'),
+      '1'
+    )
+    await user.click(screen.getByRole('button', { name: 'Add override' }))
+
+    await user.selectOptions(
+      screen.getByLabelText('Override mode for OpenAI'),
+      'disable'
+    )
+
+    await user.selectOptions(
+      screen.getByLabelText('Add override channel type'),
+      '3'
+    )
+    await user.click(screen.getByRole('button', { name: 'Add override' }))
+    await user.type(
+      screen.getByLabelText('Model whitelist for Azure'),
+      'gpt-5.4'
+    )
+
+    await user.click(screen.getByRole('button', { name: 'Save Settings' }))
+    await waitFor(() => {
+      expect(put).toHaveBeenCalledWith(
+        '/api/dispatcher/config',
+        expect.objectContaining({
+          model_whitelists: {
+            '1': ['gpt-5', 'gpt-4o'],
+          },
+          downstreams: expect.arrayContaining([
+            expect.objectContaining({
+              name: 'noahgrape',
+              model_whitelists: {
+                '1': [],
+                '3': ['gpt-5.4'],
+              },
+            }),
+          ]),
+        })
+      )
+    })
+  })
 })

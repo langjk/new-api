@@ -143,6 +143,8 @@ function getEventBadge(
       return { label: t('Retry exhausted'), variant: 'danger' }
     case 'archived':
       return { label: t('Archived'), variant: 'neutral' }
+    case 'blocked':
+      return { label: t('Blocked by whitelist'), variant: 'warning' }
     case 'bind_failed':
       return { label: t('Bind failed'), variant: 'danger' }
     default:
@@ -632,6 +634,9 @@ export function PushLogsViewer() {
           </NativeSelectOption>
           <NativeSelectOption value='archived'>
             {t('Archived')}
+          </NativeSelectOption>
+          <NativeSelectOption value='blocked'>
+            {t('Blocked by whitelist')}
           </NativeSelectOption>
           <NativeSelectOption value='bind_failed'>
             {t('Bind failed')}

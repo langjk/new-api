@@ -46,6 +46,32 @@ type BuildPayloadOptions struct {
 	ManagedSocks5Proxy      bool
 	ClearProxy              bool
 	SupplierSecurityGateway bool
+	ModelWhitelist          *model.ModelWhitelistFilterResult
+}
+
+func filterModelMappingByAllowed(raw string, allowedSet map[string]bool) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	var parsed map[string]any
+	if err := common.UnmarshalJsonStr(trimmed, &parsed); err != nil || parsed == nil {
+		return trimmed
+	}
+	filtered := make(map[string]any, len(parsed))
+	for k, v := range parsed {
+		if allowedSet[k] {
+			filtered[k] = v
+		}
+	}
+	if len(filtered) == 0 {
+		return ""
+	}
+	encoded, err := common.Marshal(filtered)
+	if err != nil {
+		return trimmed
+	}
+	return string(encoded)
 }
 
 func normalizeChannelName(name string, namePrefix string) string {
@@ -211,11 +237,29 @@ func BuildPayload(row *model.Channel, downstreamGroup string, opts BuildPayloadO
 		weight = *opts.OverrideWeight
 	}
 
+	modelsField := row.Models
+	modelMappingField := ptrStringValue(row.ModelMapping)
+	testModelField := ptrStringValue(row.TestModel)
+	if opts.ModelWhitelist != nil && opts.ModelWhitelist.Applied {
+		if len(opts.ModelWhitelist.AllowedModels) == 0 {
+			return nil, newDispatchError("模型白名单过滤后无可用模型，暂不派发")
+		}
+		allowedSet := make(map[string]bool, len(opts.ModelWhitelist.AllowedModels))
+		for _, m := range opts.ModelWhitelist.AllowedModels {
+			allowedSet[m] = true
+		}
+		modelsField = strings.Join(opts.ModelWhitelist.AllowedModels, ",")
+		modelMappingField = filterModelMappingByAllowed(modelMappingField, allowedSet)
+		if trimmedTest := strings.TrimSpace(testModelField); trimmedTest != "" && !allowedSet[trimmedTest] {
+			testModelField = ""
+		}
+	}
+
 	channelMap := map[string]any{
 		"type":                row.Type,
 		"key":                 row.Key,
 		"name":                name,
-		"models":              row.Models,
+		"models":              modelsField,
 		"group":               downstreamGroup,
 		"groups":              []string{downstreamGroup},
 		"priority":            priority,
@@ -224,10 +268,10 @@ func BuildPayload(row *model.Channel, downstreamGroup string, opts BuildPayloadO
 		"max_input_tokens":    0,
 		"base_url":            ptrStringValue(row.BaseURL),
 		"other":               row.Other,
-		"model_mapping":       ptrStringValue(row.ModelMapping),
+		"model_mapping":       modelMappingField,
 		"status_code_mapping": ptrStringValue(row.StatusCodeMapping),
 		"param_override":      ptrStringValue(row.ParamOverride),
-		"test_model":          ptrStringValue(row.TestModel),
+		"test_model":          testModelField,
 		"tag":                 "",
 		"multi_key_mode":      "random",
 		"setting":             mergedSetting,

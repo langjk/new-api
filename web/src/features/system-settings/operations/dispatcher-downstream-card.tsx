@@ -35,9 +35,11 @@ import {
   testDispatcherDownstream,
   type DispatcherDownstreamConfig,
 } from './dispatcher-api'
+import { DownstreamModelWhitelistOverrides } from './dispatcher-model-whitelist-editor'
 
 type DispatcherDownstreamCardProps = {
   downstream: DispatcherDownstreamConfig
+  globalModelWhitelists?: Record<string, string[]>
   disabled: boolean
   onChange: (next: DispatcherDownstreamConfig) => void
   onDelete: () => void
@@ -286,6 +288,14 @@ export function DispatcherDownstreamCard(props: DispatcherDownstreamCardProps) {
           <p className='text-destructive text-xs'>{overridesError}</p>
         )}
       </div>
+
+      <DownstreamModelWhitelistOverrides
+        downstreamName={props.downstream.name}
+        value={props.downstream.model_whitelists}
+        globalWhitelists={props.globalModelWhitelists}
+        disabled={props.disabled}
+        onChange={(next) => updateField('model_whitelists', next)}
+      />
     </div>
   )
 }

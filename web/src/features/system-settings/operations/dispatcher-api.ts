@@ -30,6 +30,7 @@ export type DispatcherDownstreamConfig = {
   enabled: boolean
   proxy: string
   overrides?: Record<string, unknown>
+  model_whitelists?: Record<string, string[]>
   statistics_mode: 'data' | 'log_stat' | 'none'
 }
 
@@ -76,6 +77,7 @@ export type DispatcherConfig = {
   routes: DispatcherExactRoute[]
   unmatched_policy: 'skip' | 'error'
   transform_name_prefix: string
+  model_whitelists?: Record<string, string[]>
   downstreams: DispatcherDownstreamConfig[]
 }
 
@@ -252,6 +254,7 @@ export type DispatcherPushEvent =
   | 'retry'
   | 'exhausted'
   | 'archived'
+  | 'blocked'
   | 'bind_failed'
 
 export type DispatcherPushLog = {

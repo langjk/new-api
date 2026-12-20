@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/google/uuid"
 	"gorm.io/gorm"
 	"gorm.io/gorm/logger"
@@ -21,17 +22,18 @@ var (
 )
 
 type DispatchDownstreamConfig struct {
-	Name            string         `json:"name"`
-	BaseURL         string         `json:"base_url"`
-	AuthMode        string         `json:"auth_mode"` // token | bearer | cookie
-	Token           string         `json:"token,omitempty"`
-	TokenConfigured bool           `json:"token_configured,omitempty"`
-	UserID          string         `json:"user_id"`
-	SendUserHeader  bool           `json:"send_user_header"`
-	Enabled         bool           `json:"enabled"`
-	Proxy           string         `json:"proxy"`
-	Overrides       map[string]any `json:"overrides,omitempty"`
-	StatisticsMode  string         `json:"statistics_mode"` // data | log_stat | none
+	Name            string           `json:"name"`
+	BaseURL         string           `json:"base_url"`
+	AuthMode        string           `json:"auth_mode"` // token | bearer | cookie
+	Token           string           `json:"token,omitempty"`
+	TokenConfigured bool             `json:"token_configured,omitempty"`
+	UserID          string           `json:"user_id"`
+	SendUserHeader  bool             `json:"send_user_header"`
+	Enabled         bool             `json:"enabled"`
+	Proxy           string           `json:"proxy"`
+	Overrides       map[string]any   `json:"overrides,omitempty"`
+	ModelWhitelists map[int][]string `json:"model_whitelists,omitempty"`
+	StatisticsMode  string           `json:"statistics_mode"` // data | log_stat | none
 }
 
 type DispatchExactRoute struct {
@@ -83,6 +85,7 @@ type DispatchConfig struct {
 	Routes                       []DispatchExactRoute       `json:"routes"`
 	UnmatchedPolicy              string                     `json:"unmatched_policy"` // skip | error
 	TransformNamePrefix          string                     `json:"transform_name_prefix"`
+	ModelWhitelists              map[int][]string           `json:"model_whitelists"`
 	Downstreams                  []DispatchDownstreamConfig `json:"downstreams"`
 }
 
@@ -123,6 +126,7 @@ func DefaultDispatchConfig() DispatchConfig {
 		Routes:                       []DispatchExactRoute{},
 		UnmatchedPolicy:              "skip",
 		TransformNamePrefix:          "mang-",
+		ModelWhitelists:              map[int][]string{},
 		Downstreams:                  []DispatchDownstreamConfig{},
 	}
 }
@@ -194,6 +198,9 @@ func normalizeDispatchConfigDefaults(cfg *DispatchConfig) {
 	if cfg.Routes == nil {
 		cfg.Routes = []DispatchExactRoute{}
 	}
+	if cfg.ModelWhitelists == nil {
+		cfg.ModelWhitelists = map[int][]string{}
+	}
 	if cfg.Downstreams == nil {
 		cfg.Downstreams = []DispatchDownstreamConfig{}
 	}
@@ -262,8 +269,21 @@ func validateDispatchConfig(cfg *DispatchConfig) error {
 				return ErrDispatchConfigInvalid
 			}
 		}
+		if ds.ModelWhitelists != nil {
+			normalizedDSWhitelists, err := normalizeModelWhitelists(ds.ModelWhitelists, true)
+			if err != nil {
+				return err
+			}
+			ds.ModelWhitelists = normalizedDSWhitelists
+		}
 		ds.TokenConfigured = ds.Token != ""
 	}
+
+	normalizedGlobalWhitelists, err := normalizeModelWhitelists(cfg.ModelWhitelists, false)
+	if err != nil {
+		return err
+	}
+	cfg.ModelWhitelists = normalizedGlobalWhitelists
 
 	for prefix, dsName := range cfg.RoutePrefixes {
 		if strings.TrimSpace(prefix) == "" || !downstreamNames[dsName] {
@@ -313,10 +333,14 @@ func GetDispatchConfig() (DispatchConfig, error) {
 // removed while TokenConfigured indicates whether a credential is stored.
 func RedactDispatchConfig(cfg DispatchConfig) DispatchConfig {
 	redacted := cfg
+	redacted.ModelWhitelists = cloneModelWhitelists(cfg.ModelWhitelists)
 	redacted.Downstreams = make([]DispatchDownstreamConfig, len(cfg.Downstreams))
 	for i, ds := range cfg.Downstreams {
 		ds.TokenConfigured = ds.Token != ""
 		ds.Token = ""
+		if ds.ModelWhitelists != nil {
+			ds.ModelWhitelists = cloneModelWhitelists(ds.ModelWhitelists)
+		}
 		redacted.Downstreams[i] = ds
 	}
 	return redacted
@@ -495,6 +519,142 @@ func splitTrimCSV(s string) []string {
 		}
 	}
 	return out
+}
+
+func normalizeModelWhitelistEntries(raw []string) []string {
+	if len(raw) == 0 {
+		return []string{}
+	}
+	seen := make(map[string]bool, len(raw))
+	out := make([]string, 0, len(raw))
+	for _, entry := range raw {
+		trimmed := strings.TrimSpace(entry)
+		if trimmed == "" || seen[trimmed] {
+			continue
+		}
+		seen[trimmed] = true
+		out = append(out, trimmed)
+	}
+	return out
+}
+
+func normalizeModelWhitelists(raw map[int][]string, preserveEmptyKeys bool) (map[int][]string, error) {
+	out := make(map[int][]string, len(raw))
+	for channelType, models := range raw {
+		if channelType <= 0 || channelType >= constant.ChannelTypeDummy {
+			return nil, ErrDispatchConfigInvalid
+		}
+		if _, ok := constant.ChannelTypeNames[channelType]; !ok {
+			return nil, ErrDispatchConfigInvalid
+		}
+		normalized := normalizeModelWhitelistEntries(models)
+		if len(normalized) == 0 && !preserveEmptyKeys {
+			continue
+		}
+		out[channelType] = normalized
+	}
+	if len(out) == 0 && preserveEmptyKeys {
+		return nil, nil
+	}
+	return out, nil
+}
+
+func cloneModelWhitelists(src map[int][]string) map[int][]string {
+	if src == nil {
+		return map[int][]string{}
+	}
+	out := make(map[int][]string, len(src))
+	for k, v := range src {
+		if v == nil {
+			out[k] = []string{}
+			continue
+		}
+		out[k] = slices.Clone(v)
+	}
+	return out
+}
+
+type ModelWhitelistResolution struct {
+	Active bool
+	Source string // "downstream" | "global" | ""
+	Models []string
+}
+
+type ModelWhitelistFilterResult struct {
+	Applied        bool
+	Source         string // "downstream" | "global" | ""
+	ChannelType    int
+	OriginalModels []string
+	AllowedModels  []string
+	FilteredModels []string
+}
+
+// ResolveModelWhitelist resolves the effective model whitelist for a downstream
+// target and channel type. A downstream override for channelType takes precedence
+// over the global list; an explicit empty override disables filtering for that
+// downstream and channel type.
+func (c *DispatchConfig) ResolveModelWhitelist(downstream string, channelType int) ModelWhitelistResolution {
+	for _, ds := range c.Downstreams {
+		if ds.Name != downstream {
+			continue
+		}
+		if ds.ModelWhitelists != nil {
+			if list, exists := ds.ModelWhitelists[channelType]; exists {
+				normalized := normalizeModelWhitelistEntries(list)
+				if len(normalized) == 0 {
+					return ModelWhitelistResolution{Active: false, Source: "downstream"}
+				}
+				return ModelWhitelistResolution{Active: true, Source: "downstream", Models: normalized}
+			}
+		}
+		break
+	}
+	if c.ModelWhitelists != nil {
+		if list, exists := c.ModelWhitelists[channelType]; exists {
+			normalized := normalizeModelWhitelistEntries(list)
+			if len(normalized) > 0 {
+				return ModelWhitelistResolution{Active: true, Source: "global", Models: normalized}
+			}
+		}
+	}
+	return ModelWhitelistResolution{}
+}
+
+// FilterModelsForDownstream applies exact, case-sensitive whitelist filtering
+// to a master channel's CSV model string for outbound downstream delivery.
+func (c *DispatchConfig) FilterModelsForDownstream(downstream string, channelType int, rawModels string) ModelWhitelistFilterResult {
+	original := normalizeModelWhitelistEntries(splitTrimCSV(rawModels))
+	res := c.ResolveModelWhitelist(downstream, channelType)
+	if !res.Active {
+		return ModelWhitelistFilterResult{
+			Applied:        false,
+			Source:         res.Source,
+			ChannelType:    channelType,
+			OriginalModels: original,
+			AllowedModels:  original,
+		}
+	}
+	allowedSet := make(map[string]bool, len(res.Models))
+	for _, m := range res.Models {
+		allowedSet[m] = true
+	}
+	allowed := make([]string, 0, len(original))
+	filtered := make([]string, 0)
+	for _, m := range original {
+		if allowedSet[m] {
+			allowed = append(allowed, m)
+		} else {
+			filtered = append(filtered, m)
+		}
+	}
+	return ModelWhitelistFilterResult{
+		Applied:        true,
+		Source:         res.Source,
+		ChannelType:    channelType,
+		OriginalModels: original,
+		AllowedModels:  allowed,
+		FilteredModels: filtered,
+	}
 }
 
 // ParseAzureMinTier parses the minimum tier from a channel's azure_meta JSON.

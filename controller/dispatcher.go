@@ -56,10 +56,16 @@ func UpdateDispatcherConfig(c *gin.Context) {
 	if runner := dispatcher.Global(); runner != nil {
 		runner.ReloadConfig()
 	}
+	downstreamWhitelistOverrides := 0
+	for _, ds := range saved.Downstreams {
+		downstreamWhitelistOverrides += len(ds.ModelWhitelists)
+	}
 	recordManageAudit(c, "dispatcher.config_update", map[string]any{
-		"enabled":     saved.Enabled,
-		"downstreams": len(saved.Downstreams),
-		"revision":    saved.Revision,
+		"enabled":                        saved.Enabled,
+		"downstreams":                    len(saved.Downstreams),
+		"revision":                       saved.Revision,
+		"global_model_whitelist_types":   len(saved.ModelWhitelists),
+		"downstream_model_whitelist_cnt": downstreamWhitelistOverrides,
 	})
 	common.ApiSuccess(c, gin.H{
 		"config": model.RedactDispatchConfig(saved),
@@ -461,6 +467,7 @@ func GetDispatcherPushLogs(c *gin.Context) {
 		model.DispatchPushEventRetry,
 		model.DispatchPushEventExhausted,
 		model.DispatchPushEventArchived,
+		model.DispatchPushEventBlocked,
 		model.DispatchPushEventBindFailed:
 	default:
 		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid parameters"))

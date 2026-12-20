@@ -25,12 +25,13 @@ import (
 )
 
 const (
-	azureNewProbeInterval  = 60 * time.Second
-	azureFullRefreshPeriod = int64(24 * 3600)
-	azureModelProbeWorkers = 4
-	manUsageBatchInterval  = 60 * time.Second
-	manUsageBatchSize      = 50
-	manUsageLiveQuota      = 40
+	azureNewProbeInterval       = 60 * time.Second
+	azureFullRefreshPeriod      = int64(24 * 3600)
+	azureModelProbeWorkers      = 4
+	manUsageBatchInterval       = 60 * time.Second
+	manUsageBatchSize           = 50
+	manUsageLiveQuota           = 40
+	modelWhitelistBlockedReason = "模型白名单过滤后无可用模型，暂不派发"
 )
 
 type RuntimeStatus struct {
@@ -612,8 +613,16 @@ func (r *Runner) deliveryAllowed(cfg model.DispatchConfig, channelID int, ds str
 func (r *Runner) Rescan(cfg model.DispatchConfig) error {
 	registered := registeredGroupsSet()
 	var channels []model.Channel
-	if err := model.DB.Select("id", "group", "type", "azure_meta").Find(&channels).Error; err != nil {
+	if err := model.DB.Select("id", "group", "type", "models", "azure_meta").Find(&channels).Error; err != nil {
 		return err
+	}
+	blockedRows, err := model.BlockedDispatchMappings()
+	if err != nil {
+		return err
+	}
+	blockedByChannel := make(map[int][]model.DispatchMapping, len(blockedRows))
+	for _, br := range blockedRows {
+		blockedByChannel[br.ChannelId] = append(blockedByChannel[br.ChannelId], br)
 	}
 	currentIDs := make(map[int]bool, len(channels))
 	guardBlocked := make(map[int][]guardBlockedEntry)
@@ -715,6 +724,17 @@ func (r *Runner) Rescan(cfg model.DispatchConfig) error {
 		if changed {
 			if err := model.ClearDispatchWaiting(ch.Id); err != nil {
 				return err
+			}
+		}
+		for _, br := range blockedByChannel[ch.Id] {
+			if !allowedSet[[2]string{br.Downstream, br.DownstreamGroup}] {
+				continue
+			}
+			filterRes := cfg.FilterModelsForDownstream(br.Downstream, ch.Type, ch.Models)
+			if !filterRes.Applied || len(filterRes.AllowedModels) > 0 {
+				if _, err := model.UnblockDispatchMapping(ch.Id, br.Downstream, br.DownstreamGroup); err != nil {
+					return err
+				}
 			}
 		}
 	}
@@ -1023,6 +1043,7 @@ func (r *Runner) deliverCreate(ctx context.Context, cfg model.DispatchConfig, ds
 	stage := "准备派发身份"
 	var identity *model.DispatchIdentity
 	var sanitizedReq any
+	var whitelistSummary map[string]any
 	var createRes *CreateResult
 	var remoteID *int
 	foundBeforePost := false
@@ -1033,13 +1054,16 @@ func (r *Runner) deliverCreate(ctx context.Context, cfg model.DispatchConfig, ds
 			rid = *remoteID
 		}
 		remoteName := ""
-		details := make(map[string]any, 6)
+		details := make(map[string]any, 7)
 		details["master_channel"] = map[string]any{
 			"id":     row.Id,
 			"name":   row.Name,
 			"type":   row.Type,
 			"status": row.Status,
 			"group":  row.Group,
+		}
+		if whitelistSummary != nil {
+			details["model_whitelist"] = whitelistSummary
 		}
 		if identity != nil {
 			remoteName = identity.Name
@@ -1109,6 +1133,30 @@ func (r *Runner) deliverCreate(ctx context.Context, cfg model.DispatchConfig, ds
 		recordOutcome(model.DispatchPushEventRetry, model.DispatchPushStatusRetry, msg, due)
 	}
 
+	filterRes := cfg.FilterModelsForDownstream(item.Downstream, row.Type, row.Models)
+	if filterRes.Applied {
+		whitelistSummary = map[string]any{
+			"source":          filterRes.Source,
+			"channel_type":    filterRes.ChannelType,
+			"original_models": filterRes.OriginalModels,
+			"pushed_models":   filterRes.AllowedModels,
+			"filtered_models": filterRes.FilteredModels,
+		}
+	}
+
+	if item.IdentityId == nil && row.Status == common.ChannelStatusEnabled && filterRes.Applied && len(filterRes.AllowedModels) == 0 {
+		stage = "校验模型白名单"
+		transitioned, bErr := model.MarkDispatchBlocked(item.ChannelId, item.Downstream, item.DownstreamGroup, modelWhitelistBlockedReason)
+		if bErr != nil {
+			failRetry(bErr)
+			return
+		}
+		if transitioned {
+			recordOutcome(model.DispatchPushEventBlocked, model.DispatchPushStatusSkipped, modelWhitelistBlockedReason, 0)
+		}
+		return
+	}
+
 	var creatorRemark string
 	if row.CreatorId > 0 {
 		var u model.User
@@ -1157,6 +1205,18 @@ func (r *Runner) deliverCreate(ctx context.Context, cfg model.DispatchConfig, ds
 		}
 		foundBeforePost = true
 	} else {
+		if filterRes.Applied && len(filterRes.AllowedModels) == 0 {
+			stage = "校验模型白名单"
+			transitioned, bErr := model.MarkDispatchBlocked(item.ChannelId, item.Downstream, item.DownstreamGroup, modelWhitelistBlockedReason)
+			if bErr != nil {
+				failRetry(bErr)
+				return
+			}
+			if transitioned {
+				recordOutcome(model.DispatchPushEventBlocked, model.DispatchPushStatusSkipped, modelWhitelistBlockedReason, 0)
+			}
+			return
+		}
 		settingOverrides := make(map[string]any)
 		if rawSetting, ok := ds.Overrides["setting"].(map[string]any); ok {
 			for k, v := range rawSetting {
@@ -1226,6 +1286,7 @@ func (r *Runner) deliverCreate(ctx context.Context, cfg model.DispatchConfig, ds
 			ManagedSocks5Proxy:      managedSocks5Proxy,
 			ClearProxy:              clearProxy,
 			SupplierSecurityGateway: item.Downstream == "man",
+			ModelWhitelist:          &filterRes,
 		})
 		if pErr != nil {
 			failRetry(pErr)
@@ -1240,11 +1301,31 @@ func (r *Runner) deliverCreate(ctx context.Context, cfg model.DispatchConfig, ds
 			return
 		}
 		var current model.Channel
-		if err := model.DB.Select("id", "status").First(&current, item.ChannelId).Error; err != nil || current.Status != common.ChannelStatusEnabled {
+		if err := model.DB.Select("id", "status", "type", "models").First(&current, item.ChannelId).Error; err != nil || current.Status != common.ChannelStatusEnabled {
 			stage = "复核主站渠道状态"
 			msg := "主站渠道已禁用，不派发"
 			_ = model.MarkDispatchExhausted(item.ChannelId, item.Downstream, item.DownstreamGroup, msg)
 			recordOutcome(model.DispatchPushEventExhausted, model.DispatchPushStatusFailed, msg, 0)
+			return
+		}
+		latestFilter := cfg.FilterModelsForDownstream(item.Downstream, current.Type, current.Models)
+		if latestFilter.Applied && len(latestFilter.AllowedModels) == 0 {
+			stage = "复核模型白名单"
+			whitelistSummary = map[string]any{
+				"source":          latestFilter.Source,
+				"channel_type":    latestFilter.ChannelType,
+				"original_models": latestFilter.OriginalModels,
+				"pushed_models":   latestFilter.AllowedModels,
+				"filtered_models": latestFilter.FilteredModels,
+			}
+			transitioned, bErr := model.MarkDispatchBlocked(item.ChannelId, item.Downstream, item.DownstreamGroup, modelWhitelistBlockedReason)
+			if bErr != nil {
+				failRetry(bErr)
+				return
+			}
+			if transitioned {
+				recordOutcome(model.DispatchPushEventBlocked, model.DispatchPushStatusSkipped, modelWhitelistBlockedReason, 0)
+			}
 			return
 		}
 
@@ -1395,7 +1476,7 @@ func (r *Runner) SyncDispatchInfo(cfg model.DispatchConfig) error {
 				continue
 			}
 			e := formatDispatchEntry(cur, qpu)
-			if cur.Status == "failed" && cur.LastError != nil && *cur.LastError != "" {
+			if (cur.Status == "failed" || cur.Status == "blocked") && cur.LastError != nil && *cur.LastError != "" {
 				e["err"] = strings.TrimPrefix(*cur.LastError, "[exhausted] ")
 			}
 			entries = append(entries, e)
@@ -1547,7 +1628,7 @@ func (r *Runner) repushOne(ctx context.Context, cfg model.DispatchConfig, cid in
 		return err
 	}
 	offGroup := row == nil && len(histIDs) > 0
-	if !offGroup && (row == nil || (row.Status != "ok" && row.Status != "dead" && row.Status != "failed" && row.Status != "paused")) {
+	if !offGroup && (row == nil || (row.Status != "ok" && row.Status != "dead" && row.Status != "failed" && row.Status != "paused" && row.Status != "blocked")) {
 		curStatus := ""
 		if row != nil {
 			curStatus = row.Status
