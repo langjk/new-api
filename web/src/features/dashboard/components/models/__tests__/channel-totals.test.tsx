@@ -621,3 +621,180 @@ test('hides chart quick-range buttons during a filtered period and clears chart 
   expect(spec.data[0].values).toEqual([])
   client.clear()
 })
+
+test('account x source reconciliation table rolls up sub-accounts, opens breakdown dialog, and filters by source', async () => {
+  const user = userEvent.setup()
+  const baseData = fixture({
+    available_sources: ['gemini-google-vertex', 'gpt-azure', 'claude-aws-bedrock'],
+    account_sources: [
+      {
+        user_id: 6,
+        username: 'ws',
+        display_name: 'WS',
+        source: 'gpt-azure',
+        quota: 7000000,
+        recent_quota: 5000,
+        period_quota: 0,
+        channel_count: 104,
+        sub_account_count: 2,
+        members: [
+          {
+            user_id: 34,
+            username: 'ws-charity',
+            display_name: 'WS Charity',
+            is_sub_account: true,
+            channel_count: 43,
+            quota: 3000000,
+            recent_quota: 2000,
+            period_quota: 0,
+          },
+          {
+            user_id: 64,
+            username: 'ws-pupu',
+            display_name: 'WS Pupu',
+            is_sub_account: true,
+            channel_count: 61,
+            quota: 4000000,
+            recent_quota: 3000,
+            period_quota: 0,
+          },
+        ],
+      },
+      {
+        user_id: 39,
+        username: 'pdx',
+        display_name: 'PDX',
+        source: 'gemini-google-vertex',
+        quota: 18000000,
+        recent_quota: 10000,
+        period_quota: 0,
+        channel_count: 2236,
+        sub_account_count: 1,
+        members: [
+          {
+            user_id: 39,
+            username: 'pdx',
+            display_name: 'PDX',
+            is_sub_account: false,
+            channel_count: 3,
+            quota: 50000,
+            recent_quota: 0,
+            period_quota: 0,
+          },
+          {
+            user_id: 51,
+            username: 'alanWeekshit',
+            display_name: 'alanWeekshit',
+            is_sub_account: true,
+            channel_count: 2233,
+            quota: 17950000,
+            recent_quota: 10000,
+            period_quota: 0,
+          },
+        ],
+      },
+    ],
+  })
+  const getSpy = vi.spyOn(api, 'get').mockImplementation(async (_url, cfg) => {
+    const rawSources = (cfg as { params?: { sources?: string } })?.params
+      ?.sources
+    const activeSources = rawSources ? rawSources.split(',') : undefined
+    return {
+      data: {
+        success: true,
+        data: {
+          ...baseData,
+          active_sources: activeSources,
+          account_sources: activeSources
+            ? baseData.account_sources?.filter((r) =>
+                activeSources.includes(r.source)
+              )
+            : baseData.account_sources,
+        },
+        quota_per_unit: 500000,
+      },
+    }
+  })
+
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false } },
+  })
+  render(
+    <QueryClientProvider client={client}>
+      <ChannelTotalsDashboard />
+    </QueryClientProvider>
+  )
+
+  const table = await screen.findByRole('table', {
+    name: 'Account and channel source reconciliation',
+  })
+  expect(within(table).getByText('WS')).toBeInTheDocument()
+  expect(within(table).getByText('gpt-azure')).toBeInTheDocument()
+  expect(within(table).getByText('PDX')).toBeInTheDocument()
+
+  // Open sub-account breakdown dialog for ws x gpt-azure.
+  await user.click(
+    within(table).getByRole('button', {
+      name: 'View sub-account breakdown: WS gpt-azure',
+    })
+  )
+  const dialog = await screen.findByRole('dialog')
+  expect(within(dialog).getByText('WS Charity')).toBeInTheDocument()
+  expect(within(dialog).getByText('WS Pupu')).toBeInTheDocument()
+  await user.keyboard('{Escape}')
+
+  // Select gpt-azure in Channel source filter -> sends sources param & renders scope notice.
+  await user.click(screen.getByRole('button', { name: 'Channel source' }))
+  await user.click(await screen.findByRole('option', { name: 'gpt-azure' }))
+  await waitFor(() => {
+    expect(getSpy).toHaveBeenLastCalledWith('/api/data/channel-totals', {
+      signal: expect.any(AbortSignal),
+      params: { sources: 'gpt-azure' },
+    })
+  })
+  expect(
+    await screen.findByText('Reconciliation scope active')
+  ).toBeInTheDocument()
+  expect(within(table).queryByText('PDX')).not.toBeInTheDocument()
+  client.clear()
+})
+
+test('channel created range mode shows creation scope notice and hides recent delta column', async () => {
+  const client = show(
+    fixture({
+      available_sources: ['gpt-azure'],
+      channel_created_range: {
+        active: true,
+        start: 1796800000,
+        end: 1797644400,
+      },
+      account_sources: [
+        {
+          user_id: 6,
+          username: 'ws',
+          display_name: 'WS',
+          source: 'gpt-azure',
+          quota: 7000000,
+          recent_quota: 0,
+          period_quota: 0,
+          channel_count: 104,
+          sub_account_count: 2,
+          members: [],
+        },
+      ],
+    })
+  )
+  expect(
+    await screen.findByText('Reconciliation scope active')
+  ).toBeInTheDocument()
+  const table = screen.getByRole('table', {
+    name: 'Account and channel source reconciliation',
+  })
+  expect(
+    within(table).queryByText('New consumption synced in five minutes')
+  ).not.toBeInTheDocument()
+  expect(
+    screen.queryByText('Channel source · Quota Distribution')
+  ).not.toBeInTheDocument()
+  client.clear()
+})

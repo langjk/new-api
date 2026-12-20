@@ -26,6 +26,7 @@ import { StaticDataTable } from '@/components/data-table'
 import { EmptyState } from '@/components/empty-state'
 import { ErrorState } from '@/components/error-state'
 import { LoadingState } from '@/components/loading-state'
+import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { toIntlLocale } from '@/i18n/languages'
@@ -37,9 +38,11 @@ import { useAuthStore } from '@/stores/auth-store'
 import {
   getChannelUsageTotals,
   type AccountSettlementAccountOption,
+  type ChannelAccountSourceGroup,
   type ChannelUsageGroup,
   type ChannelUsageTimelinePoint,
   type ChannelUsageTotals,
+  type ChannelUsageTotalsQueryParams,
 } from '../../api'
 import {
   DEFAULT_DASHBOARD_CHART_PREFERENCES,
@@ -49,8 +52,14 @@ import type { DashboardFilters, QuotaDataItem } from '../../types'
 import { SettlementFormDialog } from '../settlements/settlement-form-dialog'
 import { DashboardGuide, InfoTooltip } from '../ui/dashboard-guide'
 import { StatCard } from '../ui/stat-card'
+import { AccountSourceBreakdownDialog } from './account-source-breakdown-dialog'
 import { ConsumptionDistributionChart } from './consumption-distribution-chart'
 import { ModelsFilter } from './models-filter-dialog'
+import {
+  ChannelCreatedRangeFilter,
+  ChannelSourceFilter,
+  type ChannelCreatedRangeSelection,
+} from './reconciliation-filters'
 import { UserDownstreamDialog } from './user-downstream-dialog'
 
 const CHART_RANGE_OPTIONS = [
@@ -374,6 +383,142 @@ function UsageTable(props: {
   )
 }
 
+function AccountSourceTable(props: {
+  rows: ChannelAccountSourceGroup[]
+  available: boolean
+  showRecent: boolean
+  money: (quota: number) => string
+  onGroupClick: (group: ChannelAccountSourceGroup) => void
+  period?: boolean
+  periodAvailable?: boolean
+}) {
+  const { t } = useTranslation()
+  const totalChannels = props.rows.reduce(
+    (sum, row) => sum + row.channel_count,
+    0
+  )
+  const totalQuota = props.rows.reduce((sum, row) => sum + row.quota, 0)
+  const totalPeriodQuota = props.rows.reduce(
+    (sum, row) => sum + row.period_quota,
+    0
+  )
+
+  return (
+    <div className='space-y-2'>
+      <StaticDataTable
+        data={props.rows}
+        getRowKey={(row) => `${row.user_id}:${row.source}`}
+        tableProps={{
+          'aria-label': t('Account and channel source reconciliation'),
+        }}
+        tableClassName='min-w-[680px]'
+        emptyContent={<EmptyState title={t('No data available')} />}
+        columns={[
+          {
+            id: 'account',
+            header: t('Top-level account'),
+            cell: (row) => (
+              <div className='max-w-xs break-all'>
+                <div className='flex flex-wrap items-center gap-1.5'>
+                  <Button
+                    variant='link'
+                    className='h-auto max-w-full justify-start p-0 text-left font-medium whitespace-normal'
+                    onClick={() => props.onGroupClick(row)}
+                    aria-label={`${t('View sub-account breakdown')}: ${row.display_name || row.username || row.user_id} ${row.source}`}
+                  >
+                    {row.display_name || row.username || t('Unknown')}
+                  </Button>
+                  {row.sub_account_count > 0 && (
+                    <Badge
+                      variant='secondary'
+                      className='text-[11px] font-normal'
+                    >
+                      {t('+{{count}} sub-accounts', {
+                        count: row.sub_account_count,
+                      })}
+                    </Badge>
+                  )}
+                </div>
+                <p className='text-muted-foreground text-xs'>
+                  {row.username} · ID {row.user_id}
+                </p>
+              </div>
+            ),
+          },
+          {
+            id: 'source',
+            header: t('Channel source'),
+            cell: (row) => (
+              <Badge variant='outline' className='font-mono text-xs font-normal'>
+                {row.source}
+              </Badge>
+            ),
+          },
+          {
+            id: 'count',
+            header: t('Channels'),
+            className: 'text-right',
+            cellClassName: 'text-right tabular-nums',
+            cell: (row) => row.channel_count,
+          },
+          ...(props.period
+            ? [
+                {
+                  id: 'period',
+                  header: t('Consumption in selected period'),
+                  className: 'text-right',
+                  cellClassName: 'text-right whitespace-nowrap tabular-nums',
+                  cell: (row: ChannelAccountSourceGroup) =>
+                    props.periodAvailable ? props.money(row.period_quota) : '—',
+                },
+              ]
+            : []),
+          {
+            id: 'quota',
+            header: t('Cumulative consumption'),
+            className: 'text-right',
+            cellClassName: 'text-right whitespace-nowrap tabular-nums',
+            cell: (row) => props.money(row.quota),
+          },
+          ...(props.showRecent
+            ? [
+                {
+                  id: 'recent',
+                  header: t('New consumption synced in five minutes'),
+                  className: 'text-right',
+                  cellClassName: 'text-right whitespace-nowrap tabular-nums',
+                  cell: (row: ChannelAccountSourceGroup) =>
+                    props.available ? props.money(row.recent_quota) : '—',
+                },
+              ]
+            : []),
+        ]}
+      />
+      {props.rows.length > 0 && (
+        <div className='bg-muted/40 flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3 py-2 text-sm font-medium'>
+          <span>
+            {t('Filtered subtotal')} ({props.rows.length})
+          </span>
+          <div className='flex flex-wrap items-center gap-4 tabular-nums'>
+            <span>
+              {t('Channels')}: {totalChannels}
+            </span>
+            {props.period && (
+              <span>
+                {t('Consumption in selected period')}:{' '}
+                {props.periodAvailable ? props.money(totalPeriodQuota) : '—'}
+              </span>
+            )}
+            <span>
+              {t('Total')}: {props.money(totalQuota)}
+            </span>
+          </div>
+        </div>
+      )}
+    </div>
+  )
+}
+
 export function ChannelTotalsDashboard() {
   const { t, i18n } = useTranslation()
   const navigate = useNavigate()
@@ -386,20 +531,42 @@ export function ChannelTotalsDashboard() {
   const [filters, setFilters] = useState<DashboardFilters>(
     EMPTY_DASHBOARD_FILTERS
   )
+  const [selectedSources, setSelectedSources] = useState<string[]>([])
+  const [createdRange, setCreatedRange] =
+    useState<ChannelCreatedRangeSelection>({})
   const [selectedUser, setSelectedUser] = useState<number | null>(null)
+  const [selectedAccountSource, setSelectedAccountSource] = useState<{
+    user_id: number
+    source: string
+  } | null>(null)
   const [settlingAccount, setSettlingAccount] =
     useState<AccountSettlementAccountOption | null>(null)
-  const rangeParams =
-    filters.start_timestamp && filters.end_timestamp
-      ? {
-          start_timestamp: Math.floor(filters.start_timestamp.getTime() / 1000),
-          end_timestamp: Math.floor(filters.end_timestamp.getTime() / 1000),
-        }
-      : undefined
+
+  const queryParams = useMemo<ChannelUsageTotalsQueryParams | undefined>(() => {
+    const next: ChannelUsageTotalsQueryParams = {}
+    const createdActive = Boolean(createdRange.start || createdRange.end)
+    if (!createdActive && filters.start_timestamp && filters.end_timestamp) {
+      next.start_timestamp = Math.floor(filters.start_timestamp.getTime() / 1000)
+      next.end_timestamp = Math.floor(filters.end_timestamp.getTime() / 1000)
+    }
+    if (selectedSources.length > 0) {
+      next.sources = selectedSources.join(',')
+    }
+    if (createdRange.start) {
+      next.channel_created_start = Math.floor(
+        createdRange.start.getTime() / 1000
+      )
+    }
+    if (createdRange.end) {
+      next.channel_created_end = Math.floor(createdRange.end.getTime() / 1000)
+    }
+    return Object.keys(next).length > 0 ? next : undefined
+  }, [filters, selectedSources, createdRange])
+
   const query = useQuery({
-    queryKey: ['channel-usage-totals', rangeParams],
+    queryKey: ['channel-usage-totals', queryParams],
     queryFn: async ({ signal }) => {
-      const response = await getChannelUsageTotals(signal, rangeParams)
+      const response = await getChannelUsageTotals(signal, queryParams)
       if (!response.success || !response.data) {
         throw createServerError(
           response,
@@ -451,7 +618,11 @@ export function ChannelTotalsDashboard() {
   const dateStamp = (value: number) =>
     value ? new Date(value * 1000).toLocaleDateString(locale) : ''
   const now = Date.now() / 1000
+  const channelCreatedActive = Boolean(data.channel_created_range?.active)
+  const scopeFiltered =
+    channelCreatedActive || (data.active_sources?.length ?? 0) > 0
   const available =
+    !channelCreatedActive &&
     data.metric === 'channel_sync_delta' &&
     !data.error &&
     !data.recent_error &&
@@ -474,13 +645,27 @@ export function ChannelTotalsDashboard() {
     (sum, row) => sum + (row.settlement_count ?? 0),
     0
   )
-  const period = Boolean(data.range?.active)
+  const period = Boolean(data.range?.active) && !channelCreatedActive
   const periodAvailable = period && data.range?.status !== 'unavailable'
   const periodTotal = data.sources.reduce(
     (sum, row) => sum + (row.period_quota ?? 0),
     0
   )
   const selected = data.users.find((row) => row.user_id === selectedUser)
+  const selectedAccountSourceGroup = data.account_sources?.find(
+    (row) =>
+      selectedAccountSource !== null &&
+      row.user_id === selectedAccountSource.user_id &&
+      row.source === selectedAccountSource.source
+  )
+  const availableSources =
+    data.available_sources ??
+    [
+      ...new Set([
+        ...data.sources.map((row) => row.source).filter(Boolean),
+        ...selectedSources,
+      ]),
+    ].sort((a, b) => a.localeCompare(b))
   const includesSubAccounts =
     !data.all_users &&
     viewerId !== undefined &&
@@ -503,6 +688,14 @@ export function ChannelTotalsDashboard() {
   if (period) {
     primaryValue = periodAvailable ? money(periodTotal) : '—'
     primaryDescription = `${t('Actual sampled range')}: ${stamp(data.range?.actual_start ?? 0)} – ${stamp(data.range?.actual_end ?? 0)}`
+  } else if (channelCreatedActive) {
+    const startText = data.channel_created_range?.start
+      ? stamp(data.channel_created_range.start)
+      : t('Beginning')
+    const endText = data.channel_created_range?.end
+      ? stamp(data.channel_created_range.end)
+      : t('Now')
+    primaryDescription = `${t('Channel created time')}: ${startText} – ${endText}`
   }
   const filtered = (rows: ChannelUsageGroup[], usersTable?: boolean) =>
     rows
@@ -528,6 +721,41 @@ export function ChannelTotalsDashboard() {
         }
         return a.source.localeCompare(b.source) || a.user_id - b.user_id
       })
+  const filteredAccountSources = (rows: ChannelAccountSourceGroup[]) => {
+    const needle = search.trim().toLowerCase()
+    return rows
+      .filter((row) => {
+        if (!needle) return true
+        const memberText = (row.members ?? [])
+          .map((m) => `${m.username} ${m.display_name} ${m.user_id}`)
+          .join(' ')
+        return `${row.username} ${row.display_name} ${row.user_id} ${row.source} ${memberText}`
+          .toLowerCase()
+          .includes(needle)
+      })
+      .sort((a, b) => {
+        if (period && sort === 'quota') {
+          const diff = b.period_quota - a.period_quota
+          if (diff !== 0) return diff
+        } else if (sort === 'recent_quota' && !channelCreatedActive) {
+          const diff = b.recent_quota - a.recent_quota
+          if (diff !== 0) return diff
+        } else {
+          const diff = b.quota - a.quota
+          if (diff !== 0) return diff
+        }
+        return (
+          a.username.localeCompare(b.username) ||
+          a.user_id - b.user_id ||
+          a.source.localeCompare(b.source)
+        )
+      })
+  }
+  const handleResetAllScopes = () => {
+    setFilters(EMPTY_DASHBOARD_FILTERS)
+    setSelectedSources([])
+    setCreatedRange({})
+  }
   let status = t('Unavailable or stale')
   if (data.recent_error === 'awaiting_baseline') {
     status = t('Awaiting next sample')
@@ -640,17 +868,34 @@ export function ChannelTotalsDashboard() {
         <ModelsFilter
           preferences={DEFAULT_DASHBOARD_CHART_PREFERENCES}
           currentFilters={filters}
-          onFilterChange={setFilters}
+          onFilterChange={(next) => {
+            setCreatedRange({})
+            setFilters(next)
+          }}
           onReset={() => setFilters(EMPTY_DASHBOARD_FILTERS)}
           timeOnly
           maxRangeDays={0}
           titleKey='Consumption time range'
           descriptionKey='Query consumption by synchronization time across all recorded history.'
         />
+        <ChannelSourceFilter
+          options={availableSources}
+          selected={selectedSources}
+          onChange={setSelectedSources}
+        />
+        <ChannelCreatedRangeFilter
+          value={createdRange}
+          onChange={(next) => {
+            if (next.start || next.end) {
+              setFilters(EMPTY_DASHBOARD_FILTERS)
+            }
+            setCreatedRange(next)
+          }}
+        />
         <Button
           variant='outline'
-          aria-pressed={!rangeParams}
-          onClick={() => setFilters(EMPTY_DASHBOARD_FILTERS)}
+          aria-pressed={!queryParams}
+          onClick={handleResetAllScopes}
         >
           {t('All time')}
         </Button>
@@ -725,33 +970,92 @@ export function ChannelTotalsDashboard() {
           )}
         </div>
       )}
-      <ConsumptionDistributionChart
-        title={`${t('Channel source')} · ${t('Quota Distribution')}`}
-        data={sourceChartData.items}
-        defaultChartType='bar'
-        timeGranularity={sourceChartData.granularity}
-        headerActions={
-          !period ? (
-            <div className='bg-muted/60 inline-flex h-7 w-full overflow-x-auto rounded-lg border p-0.5 sm:h-8 sm:w-auto'>
-              {CHART_RANGE_OPTIONS.map((option) => (
-                <button
-                  key={option.days}
-                  type='button'
-                  aria-pressed={chartRangeDays === option.days}
-                  onClick={() => setChartRangeDays(option.days)}
-                  className={`inline-flex shrink-0 items-center rounded-md px-2.5 text-xs font-medium transition-colors ${
-                    chartRangeDays === option.days
-                      ? 'bg-background text-foreground shadow-sm'
-                      : 'text-muted-foreground hover:text-foreground'
-                  }`}
-                >
-                  {t(option.labelKey)}
-                </button>
-              ))}
-            </div>
-          ) : null
-        }
-      />
+      {scopeFiltered && (
+        <div
+          role='status'
+          className='bg-muted/40 flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3 py-2 text-sm'
+        >
+          <div className='text-muted-foreground space-y-0.5'>
+            <p className='text-foreground font-medium'>
+              {t('Reconciliation scope active')}
+            </p>
+            <p>
+              {channelCreatedActive
+                ? t(
+                    'Showing live channels created inside the selected window. Original cumulative usage ledger counters are untouched.'
+                  )
+                : t(
+                    'Showing cumulative usage filtered by the selected channel sources. Original usage ledger counters are untouched.'
+                  )}
+            </p>
+          </div>
+          <Button
+            type='button'
+            variant='outline'
+            size='sm'
+            onClick={handleResetAllScopes}
+          >
+            {t('Clear reconciliation scope')}
+          </Button>
+        </div>
+      )}
+      {!channelCreatedActive && (
+        <ConsumptionDistributionChart
+          title={`${t('Channel source')} · ${t('Quota Distribution')}`}
+          data={sourceChartData.items}
+          defaultChartType='bar'
+          timeGranularity={sourceChartData.granularity}
+          headerActions={
+            !period ? (
+              <div className='bg-muted/60 inline-flex h-7 w-full overflow-x-auto rounded-lg border p-0.5 sm:h-8 sm:w-auto'>
+                {CHART_RANGE_OPTIONS.map((option) => (
+                  <button
+                    key={option.days}
+                    type='button'
+                    aria-pressed={chartRangeDays === option.days}
+                    onClick={() => setChartRangeDays(option.days)}
+                    className={`inline-flex shrink-0 items-center rounded-md px-2.5 text-xs font-medium transition-colors ${
+                      chartRangeDays === option.days
+                        ? 'bg-background text-foreground shadow-sm'
+                        : 'text-muted-foreground hover:text-foreground'
+                    }`}
+                  >
+                    {t(option.labelKey)}
+                  </button>
+                ))}
+              </div>
+            ) : null
+          }
+        />
+      )}
+      {data.account_sources !== undefined && (
+        <section className='space-y-2'>
+          <div className='flex flex-wrap items-center justify-between gap-2'>
+            <h3 className='font-medium'>
+              {t('Account × Channel source (with sub-accounts)')}
+            </h3>
+            <p className='text-muted-foreground text-xs'>
+              {t(
+                'Rolls up each top-level account with its sub-accounts per channel source for bill reconciliation.'
+              )}
+            </p>
+          </div>
+          <AccountSourceTable
+            rows={filteredAccountSources(data.account_sources)}
+            available={available}
+            showRecent={!channelCreatedActive}
+            money={money}
+            period={period}
+            periodAvailable={periodAvailable}
+            onGroupClick={(group) =>
+              setSelectedAccountSource({
+                user_id: group.user_id,
+                source: group.source,
+              })
+            }
+          />
+        </section>
+      )}
       <section className='space-y-2'>
         <h3 className='font-medium'>{t('Consumption by channel source')}</h3>
         <UsageTable
@@ -802,6 +1106,15 @@ export function ChannelTotalsDashboard() {
         onClose={() => setSelectedUser(null)}
         money={money}
         recentAvailable={available}
+        period={period}
+        periodAvailable={periodAvailable}
+      />
+      <AccountSourceBreakdownDialog
+        group={selectedAccountSourceGroup}
+        onClose={() => setSelectedAccountSource(null)}
+        money={money}
+        recentAvailable={available}
+        showRecent={!channelCreatedActive}
         period={period}
         periodAvailable={periodAvailable}
       />

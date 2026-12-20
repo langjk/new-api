@@ -71,6 +71,15 @@ type DispatchChannelCountRow struct {
 	Count  int64
 }
 
+// DispatchChannelUsageRow holds grouped live channel counts and cumulative
+// used_quota by creator and source, used for creation-time scoped reconciliation.
+type DispatchChannelUsageRow struct {
+	UserId int
+	Source string
+	Count  int64
+	Quota  int64
+}
+
 // DispatchUsageSyncDeltaRow holds aggregated sync log deltas for a time window.
 type DispatchUsageSyncDeltaRow struct {
 	HourStart  int64
@@ -635,6 +644,73 @@ func LoadDispatchChannelCounts(visibleOwners []int) ([]DispatchChannelCountRow, 
 	out := make([]DispatchChannelCountRow, 0, len(merged))
 	for k, c := range merged {
 		out = append(out, DispatchChannelCountRow{UserId: k.userId, Source: k.source, Count: c})
+	}
+	return out, nil
+}
+
+// LoadDispatchChannelUsageByCreatedRange returns grouped live channel counts and
+// cumulative used_quota per (user_id, source) filtered by optional inclusive
+// created_time bounds [createdStart, createdEnd]. It reads channels directly and
+// never mutates dispatch_usage_totals.
+func LoadDispatchChannelUsageByCreatedRange(visibleOwners []int, createdStart, createdEnd int64) ([]DispatchChannelUsageRow, error) {
+	if DB == nil {
+		return nil, errors.New("database not initialized")
+	}
+	if visibleOwners != nil && len(visibleOwners) == 0 {
+		return []DispatchChannelUsageRow{}, nil
+	}
+	type rawRow struct {
+		CreatorId int     `gorm:"column:creator_id"`
+		Type      int     `gorm:"column:type"`
+		BaseURL   *string `gorm:"column:base_url"`
+		Cnt       int64   `gorm:"column:cnt"`
+		UsedQuota int64   `gorm:"column:used_quota"`
+	}
+	q := silentDB().Model(&Channel{}).
+		Select("creator_id, type, base_url, COUNT(*) AS cnt, COALESCE(SUM(used_quota), 0) AS used_quota").
+		Group("creator_id, type, base_url")
+	if visibleOwners != nil {
+		q = q.Where("creator_id IN ?", visibleOwners)
+	}
+	if createdStart > 0 {
+		q = q.Where("created_time >= ?", createdStart)
+	}
+	if createdEnd > 0 {
+		q = q.Where("created_time <= ?", createdEnd)
+	}
+	var rawRows []rawRow
+	if err := q.Scan(&rawRows).Error; err != nil {
+		return nil, err
+	}
+	type usageKey struct {
+		userId int
+		source string
+	}
+	type usageAgg struct {
+		count int64
+		quota int64
+	}
+	merged := make(map[usageKey]usageAgg, len(rawRows))
+	for _, r := range rawRows {
+		baseURL := ""
+		if r.BaseURL != nil {
+			baseURL = *r.BaseURL
+		}
+		src := normalizeLedgerSource(DispatchChannelSourceLabel(r.Type, baseURL))
+		key := usageKey{userId: r.CreatorId, source: src}
+		cur := merged[key]
+		cur.count += r.Cnt
+		cur.quota += r.UsedQuota
+		merged[key] = cur
+	}
+	out := make([]DispatchChannelUsageRow, 0, len(merged))
+	for k, v := range merged {
+		out = append(out, DispatchChannelUsageRow{
+			UserId: k.userId,
+			Source: k.source,
+			Count:  v.count,
+			Quota:  v.quota,
+		})
 	}
 	return out, nil
 }

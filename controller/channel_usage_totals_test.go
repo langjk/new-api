@@ -970,3 +970,163 @@ func TestUsageHistoryVisibleSinceCutoff(t *testing.T) {
 		}
 	}
 }
+
+func TestChannelUsageTotalsReconciliationFiltersAndRollup(t *testing.T) {
+	db := setupOverviewTestDB(t)
+	require.NoError(t, db.AutoMigrate(
+		&model.AccountSettlement{},
+		&model.DispatchMapping{},
+		&model.DispatchHistory{},
+		&model.DispatchMeta{},
+		&model.DispatchChannelSyncLog{},
+		&model.DispatchUsageTotal{},
+		&model.DispatchUsageHourly{},
+	))
+
+	// Top-level supplier ws (id=6) with sub-accounts ws-charity (id=34), ws-wizard (id=69),
+	// and independent supplier pdx (id=39) with sub-account alan (id=51).
+	require.NoError(t, db.Create(&model.User{Id: 6, Username: "ws", DisplayName: "WS", Role: common.RoleAdminUser, AffCode: "WS6"}).Error)
+	require.NoError(t, db.Create(&model.User{Id: 34, Username: "ws-charity", DisplayName: "WS Charity", Role: common.RoleAdminUser, ParentId: 6, AffCode: "WS34"}).Error)
+	require.NoError(t, db.Create(&model.User{Id: 69, Username: "ws-wizard", DisplayName: "WS Wizard", Role: common.RoleAdminUser, ParentId: 6, AffCode: "WS69"}).Error)
+	require.NoError(t, db.Create(&model.User{Id: 39, Username: "pdx", DisplayName: "PDX", Role: common.RoleAdminUser, AffCode: "PDX39"}).Error)
+	require.NoError(t, db.Create(&model.User{Id: 51, Username: "alan", DisplayName: "Alan", Role: common.RoleAdminUser, ParentId: 39, AffCode: "AL51"}).Error)
+
+	earlyTs := int64(1794000000)
+	cutoffTs := int64(1796800000)
+	afterTs := int64(1797200000)
+	lateTs := int64(1797700000)
+
+	// Historical pre-cutoff channels on ws: Bedrock + early Azure.
+	require.NoError(t, db.Create(&model.Channel{Id: 1, Name: "ws-bedrock-old", Type: 33, UsedQuota: 35000, CreatorId: 6, CreatedTime: earlyTs}).Error)
+	require.NoError(t, db.Create(&model.Channel{Id: 2, Name: "ws-azure-old", Type: 3, UsedQuota: 8000, CreatorId: 6, CreatedTime: earlyTs}).Error)
+	// Post-cutoff channels on ws sub-accounts: Azure, Vertex, and excluded Gemini (type 24).
+	require.NoError(t, db.Create(&model.Channel{Id: 3, Name: "ws-charity-azure", Type: 3, UsedQuota: 14000, CreatorId: 34, CreatedTime: afterTs}).Error)
+	require.NoError(t, db.Create(&model.Channel{Id: 4, Name: "ws-wizard-vertex", Type: 41, UsedQuota: 3600, CreatorId: 69, CreatedTime: afterTs}).Error)
+	require.NoError(t, db.Create(&model.Channel{Id: 5, Name: "ws-gemini-excluded", Type: 24, UsedQuota: 2900, CreatorId: 6, CreatedTime: afterTs}).Error)
+	// Post-cutoff channels on pdx + sub-account, plus one created strictly after end bound.
+	require.NoError(t, db.Create(&model.Channel{Id: 6, Name: "pdx-vertex", Type: 41, UsedQuota: 100, CreatorId: 39, CreatedTime: afterTs}).Error)
+	require.NoError(t, db.Create(&model.Channel{Id: 7, Name: "alan-vertex", Type: 41, UsedQuota: 36000, CreatorId: 51, CreatedTime: afterTs}).Error)
+	require.NoError(t, db.Create(&model.Channel{Id: 8, Name: "alan-vertex-late", Type: 41, UsedQuota: 500, CreatorId: 51, CreatedTime: lateTs}).Error)
+
+	require.NoError(t, model.EnsureDispatchUsageLedgerInitialized(false))
+
+	type totalsResp struct {
+		Success bool `json:"success"`
+		Data    struct {
+			Sources             []channelUsageGroup         `json:"sources"`
+			Users               []channelUsageGroup         `json:"users"`
+			AccountSources      []channelAccountSourceGroup `json:"account_sources"`
+			AvailableSources    []string                    `json:"available_sources"`
+			ActiveSources       []string                    `json:"active_sources"`
+			ChannelCreatedRange channelCreatedRange         `json:"channel_created_range"`
+		} `json:"data"`
+	}
+
+	callTotals := func(userID, role int, rawQuery string) totalsResp {
+		rec := httptest.NewRecorder()
+		ctx, _ := gin.CreateTestContext(rec)
+		ctx.Set("id", userID)
+		ctx.Set("role", role)
+		target := "/api/data/channel-totals"
+		if rawQuery != "" {
+			target += "?" + rawQuery
+		}
+		ctx.Request = httptest.NewRequest(http.MethodGet, target, nil)
+		GetChannelUsageTotals(ctx)
+		var out totalsResp
+		require.NoError(t, common.Unmarshal(rec.Body.Bytes(), &out), rec.Body.String())
+		return out
+	}
+
+	// 1. Default root view rolls up parent + sub-accounts per source and exposes all available_sources.
+	allResp := callTotals(1, common.RoleRootUser, "")
+	require.True(t, allResp.Success)
+	assert.Equal(t, []string{"claude-aws-bedrock", "gemini-google", "gemini-google-vertex", "gpt-azure"}, allResp.Data.AvailableSources)
+	assert.False(t, allResp.Data.ChannelCreatedRange.Active)
+
+	findAcctSrc := func(rows []channelAccountSourceGroup, uid int, src string) *channelAccountSourceGroup {
+		for i := range rows {
+			if rows[i].UserID == uid && rows[i].Source == src {
+				return &rows[i]
+			}
+		}
+		return nil
+	}
+
+	pdxVertexAll := findAcctSrc(allResp.Data.AccountSources, 39, "gemini-google-vertex")
+	require.NotNil(t, pdxVertexAll)
+	assert.Equal(t, "pdx", pdxVertexAll.Username)
+	assert.Equal(t, int64(36600), pdxVertexAll.Quota)
+	assert.Equal(t, int64(3), pdxVertexAll.ChannelCount)
+	assert.Equal(t, 1, pdxVertexAll.SubAccountCount)
+	require.Len(t, pdxVertexAll.Members, 2)
+
+	wsAzureAll := findAcctSrc(allResp.Data.AccountSources, 6, "gpt-azure")
+	require.NotNil(t, wsAzureAll)
+	assert.Equal(t, int64(22000), wsAzureAll.Quota)
+	assert.Equal(t, int64(2), wsAzureAll.ChannelCount)
+	assert.Equal(t, 1, wsAzureAll.SubAccountCount)
+
+	// 2. Source filter alone narrows totals while preserving full available_sources.
+	srcResp := callTotals(1, common.RoleRootUser, "sources=gemini-google-vertex,gpt-azure")
+	require.True(t, srcResp.Success)
+	assert.Equal(t, []string{"claude-aws-bedrock", "gemini-google", "gemini-google-vertex", "gpt-azure"}, srcResp.Data.AvailableSources)
+	assert.Equal(t, []string{"gemini-google-vertex", "gpt-azure"}, srcResp.Data.ActiveSources)
+	assert.Nil(t, findAcctSrc(srcResp.Data.AccountSources, 6, "claude-aws-bedrock"))
+	assert.Nil(t, findAcctSrc(srcResp.Data.AccountSources, 6, "gemini-google"))
+	require.NotNil(t, findAcctSrc(srcResp.Data.AccountSources, 6, "gpt-azure"))
+
+	// 3. Combined channel_created_start + channel_created_end + sources aligns exactly to the bill scope
+	//    without mutating dispatch_usage_totals.
+	billQuery := "sources=gemini-google-vertex,gpt-azure&channel_created_start=" +
+		strconv.FormatInt(cutoffTs, 10) + "&channel_created_end=" + strconv.FormatInt(afterTs+100, 10)
+	billResp := callTotals(1, common.RoleRootUser, billQuery)
+	require.True(t, billResp.Success)
+	assert.True(t, billResp.Data.ChannelCreatedRange.Active)
+	assert.Equal(t, cutoffTs, billResp.Data.ChannelCreatedRange.Start)
+	assert.Equal(t, afterTs+100, billResp.Data.ChannelCreatedRange.End)
+	assert.Len(t, billResp.Data.AccountSources, 3)
+
+	wsAzureBill := findAcctSrc(billResp.Data.AccountSources, 6, "gpt-azure")
+	require.NotNil(t, wsAzureBill)
+	assert.Equal(t, "ws", wsAzureBill.Username)
+	assert.Equal(t, int64(14000), wsAzureBill.Quota)
+	assert.Equal(t, int64(1), wsAzureBill.ChannelCount)
+
+	wsVertexBill := findAcctSrc(billResp.Data.AccountSources, 6, "gemini-google-vertex")
+	require.NotNil(t, wsVertexBill)
+	assert.Equal(t, "ws", wsVertexBill.Username)
+	assert.Equal(t, int64(3600), wsVertexBill.Quota)
+	assert.Equal(t, int64(1), wsVertexBill.ChannelCount)
+
+	pdxVertexBill := findAcctSrc(billResp.Data.AccountSources, 39, "gemini-google-vertex")
+	require.NotNil(t, pdxVertexBill)
+	assert.Equal(t, int64(36100), pdxVertexBill.Quota)
+	assert.Equal(t, int64(2), pdxVertexBill.ChannelCount)
+
+	// Verify ledger table was never mutated by reconciliation queries.
+	ledgerRows, _, err := model.LoadDispatchUsageTotals([]int{6})
+	require.NoError(t, err)
+	var wsLedgerSum int64
+	for _, r := range ledgerRows {
+		wsLedgerSum += r.Quota
+	}
+	assert.Equal(t, int64(45900), wsLedgerSum)
+
+	// 4. Non-root visibility: supplier rolls up its sub-accounts, while sub-account sees only itself.
+	wsView := callTotals(6, common.RoleAdminUser, billQuery)
+	require.True(t, wsView.Success)
+	assert.Len(t, wsView.Data.AccountSources, 2)
+	assert.Nil(t, findAcctSrc(wsView.Data.AccountSources, 39, "gemini-google-vertex"))
+
+	subView := callTotals(34, common.RoleAdminUser, billQuery)
+	require.True(t, subView.Success)
+	require.Len(t, subView.Data.AccountSources, 1)
+	assert.Equal(t, 34, subView.Data.AccountSources[0].UserID)
+	assert.Equal(t, "ws-charity", subView.Data.AccountSources[0].Username)
+	assert.Equal(t, 0, subView.Data.AccountSources[0].SubAccountCount)
+
+	// 5. Invalid channel creation range is rejected.
+	badResp := callTotals(1, common.RoleRootUser, "channel_created_start=2000&channel_created_end=1000")
+	assert.False(t, badResp.Success)
+}

@@ -80,9 +80,43 @@ export interface ChannelUsageTimelinePoint {
   quota: number
 }
 
+export interface ChannelAccountSourceMember {
+  user_id: number
+  username: string
+  display_name: string
+  is_sub_account: boolean
+  channel_count: number
+  quota: number
+  recent_quota: number
+  period_quota: number
+}
+
+export interface ChannelAccountSourceGroup {
+  user_id: number
+  username: string
+  display_name: string
+  source: string
+  quota: number
+  recent_quota: number
+  period_quota: number
+  channel_count: number
+  sub_account_count: number
+  members?: ChannelAccountSourceMember[]
+}
+
+export interface ChannelCreatedRange {
+  active: boolean
+  start: number
+  end: number
+}
+
 export interface ChannelUsageTotals {
   sources: ChannelUsageGroup[]
   users: ChannelUsageGroup[]
+  account_sources?: ChannelAccountSourceGroup[]
+  available_sources?: string[]
+  active_sources?: string[]
+  channel_created_range?: ChannelCreatedRange
   timeline?: ChannelUsageTimelinePoint[]
   daily_timeline?: ChannelUsageTimelinePoint[]
   account_start_at?: number
@@ -106,9 +140,17 @@ export interface ChannelUsageTotals {
   }
 }
 
+export interface ChannelUsageTotalsQueryParams {
+  start_timestamp?: number
+  end_timestamp?: number
+  sources?: string
+  channel_created_start?: number
+  channel_created_end?: number
+}
+
 export async function getChannelUsageTotals(
   signal?: AbortSignal,
-  params?: { start_timestamp: number; end_timestamp: number }
+  params?: ChannelUsageTotalsQueryParams
 ) {
   const response = await api.get<{
     success: boolean
