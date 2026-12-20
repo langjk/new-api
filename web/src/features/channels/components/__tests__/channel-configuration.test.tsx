@@ -3428,11 +3428,12 @@ test('OpenAI creation displays the full GPT default list beside Models', async (
       'Default models are used when the model list is empty.'
     )
   ).toBeInTheDocument()
-  const list = within(group).getByText(/^gpt-5, gpt-5.1, gpt-5.2,/)
+  const list = within(group).getByText(/^gpt-5\.1, gpt-5\.2,/)
   expect(list).toHaveTextContent(
     /gpt-image-2\.6-flare, gpt-4-turbo-2024-04-09, gpt-4o-2024-05-13$/
   )
-  expect(list.textContent?.split(', ')).toHaveLength(130)
+  expect(list.textContent?.split(', ')).toHaveLength(129)
+  expect(list.textContent?.split(', ')).not.toContain('gpt-5')
 })
 
 const loginPlugin: TaskPluginOption = {

@@ -329,6 +329,7 @@ func TestAnthropicBlankModelsUseDefaults(t *testing.T) {
 }
 
 func TestGPTChannelModelDefaults(t *testing.T) {
+	assert.NotContains(t, strings.Split(defaultGPTChannelModels, ","), "gpt-5")
 	for _, models := range []string{"", "  ", "custom-gpt"} {
 		channel := &model.Channel{Type: 1, Key: "test-key", Models: models, Group: "default"}
 		require.NoError(t, validateChannel(channel, true))
