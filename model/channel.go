@@ -80,6 +80,11 @@ type Channel struct {
 	// Example: [{"model":"gpt-4o","tier":1,"tpm":250000,"rpm":250,"region":"eastus2","probed_at":1234567890}]
 	AzureMeta *string `json:"azure_meta" gorm:"type:text"`
 
+	// OpenAIMeta stores per-model quota metadata from OpenAI probes (initial + 24h
+	// full-model refresh) and successful manual tests.
+	// Example: [{"model":"gpt-4o","tier":1,"tpm":30000,"rpm":500,"probed_at":1234567890}]
+	OpenAIMeta *string `json:"openai_meta" gorm:"column:openai_meta;type:text"`
+
 	// CreatorId is the user id who created this channel.
 	// Root users (role >= RoleRootUser) see all channels; others see only their own.
 	CreatorId             int    `json:"creator_id" gorm:"default:0;index"`

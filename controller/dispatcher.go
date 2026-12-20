@@ -595,7 +595,7 @@ func TriggerDispatcherAction(c *gin.Context) {
 	}
 	req.Action = strings.TrimSpace(req.Action)
 	switch req.Action {
-	case "tick", "usage_sync", "dashboard_sync", "group_sync", "azure_probe", "rebuild_usage_totals", "settle_daily_statements":
+	case "tick", "usage_sync", "dashboard_sync", "group_sync", "azure_probe", "openai_probe", "rebuild_usage_totals", "settle_daily_statements":
 	default:
 		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid parameters"))
 		return

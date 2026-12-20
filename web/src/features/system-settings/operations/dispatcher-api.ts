@@ -60,6 +60,8 @@ export type DispatcherConfig = {
   group_sync_skip: string[]
   azure_sync_enabled: boolean
   azure_sync_interval_seconds: number
+  openai_sync_enabled: boolean
+  openai_sync_interval_seconds: number
   azure_default_api_version: string
   azure_guard_enabled: boolean
   azure_guard_keyword: string
@@ -87,6 +89,7 @@ export type DispatcherRuntimeStatus = {
   last_dashboard_sync_at: number
   last_group_sync_at: number
   last_azure_probe_at: number
+  last_openai_probe_at?: number
   last_error: string
 }
 
@@ -101,6 +104,7 @@ export type DispatcherAction =
   | 'dashboard_sync'
   | 'group_sync'
   | 'azure_probe'
+  | 'openai_probe'
 
 export type DownstreamTestResult = {
   reachable: boolean

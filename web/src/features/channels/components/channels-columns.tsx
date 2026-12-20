@@ -99,6 +99,7 @@ import {
 import { parseUpstreamUpdateMeta } from '../lib/upstream-update-utils'
 import type { Channel } from '../types'
 import { AzureQuotaBadge } from './azure-quota-badge'
+import { OpenAIQuotaBadge } from './openai-quota-badge'
 import { ChannelBalanceDetails } from './channel-balance-details'
 import { ChannelRowActionsLayoutContext } from './channel-row-actions-context'
 import { TaskPluginChannelBadge } from './channel-type-badge'
@@ -1155,6 +1156,7 @@ export function useChannelsColumns(
                   </Tooltip>
                 </TooltipProvider>
               )}
+              {type === 1 && <OpenAIQuotaBadge meta={channel.openai_meta} />}
               {type === 3 && <AzureQuotaBadge meta={channel.azure_meta} />}
             </div>
           )
@@ -1367,6 +1369,13 @@ export function useChannelsColumns(
       {
         id: 'azure_tier',
         accessorFn: (channel) => channel.azure_meta,
+        enableHiding: false,
+        enableSorting: false,
+        meta: { mobileHidden: true },
+      },
+      {
+        id: 'openai_tier',
+        accessorFn: (channel) => channel.openai_meta,
         enableHiding: false,
         enableSorting: false,
         meta: { mobileHidden: true },

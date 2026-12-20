@@ -261,6 +261,7 @@ type DispatchMasterChannelMeta struct {
 	Remark       *string `json:"remark,omitempty"`
 	OtherInfo    string  `json:"-"`
 	AzureMeta    *string `json:"-"`
+	OpenAIMeta   *string `json:"-"`
 }
 
 // DispatchChannelSyncLogFilter specifies query filters for listing per-channel sync logs.
@@ -2317,7 +2318,7 @@ func LookupDispatchChannelMetaAndRemoteNames(channelIDs []int, remotePairs [][2]
 				"id", "name", "creator_id", "base_url", "type", "status", "group", "tag",
 				"used_quota", "balance", "created_time", "test_time",
 				"response_time", "priority", "weight", "auto_ban",
-				"remark", "other_info", "azure_meta",
+				"remark", "other_info", "azure_meta", "openai_meta",
 			}).
 			Where("id IN ?", channelIDs).
 			Find(&channels).Error
@@ -2343,6 +2344,7 @@ func LookupDispatchChannelMetaAndRemoteNames(channelIDs []int, remotePairs [][2]
 					Remark:       ch.Remark,
 					OtherInfo:    ch.OtherInfo,
 					AzureMeta:    ch.AzureMeta,
+					OpenAIMeta:   ch.OpenAIMeta,
 				}
 			}
 		}

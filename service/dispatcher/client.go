@@ -86,6 +86,15 @@ type AzureProbeResult struct {
 	Error   string
 }
 
+type OpenAIProbeResult struct {
+	Status  *int
+	TPM     *int64
+	RPM     *int64
+	Tier    *int
+	Version string
+	Error   string
+}
+
 type RemoteChannelBasic struct {
 	ID                int     `json:"id"`
 	Name              string  `json:"name"`
@@ -625,7 +634,7 @@ func isSensitiveSyncKey(key string) bool {
 func isEmbeddedJSONKey(key string) bool {
 	switch strings.ToLower(strings.TrimSpace(key)) {
 	case "other_info", "setting", "channel_info", "security_gateway", "model_mapping",
-		"status_code_mapping", "param_override", "header_override", "azure_meta",
+		"status_code_mapping", "param_override", "header_override", "azure_meta", "openai_meta",
 		"dispatch_info", "channel_display_quota":
 		return true
 	default:
@@ -1620,4 +1629,106 @@ func classifyAzureTier(table model.AzureTierTable, modelName string, tpm int64) 
 		return &tier
 	}
 	return nil
+}
+
+// ProbeOpenAI sends a minimal probe request to an OpenAI-compatible channel to
+// capture TPM/RPM rate-limit headers and classify Usage Tier (1–5) using table.
+func ProbeOpenAI(ctx context.Context, baseURL string, key string, proxyURL string, modelName string, table model.OpenAITierTable, timeout time.Duration) OpenAIProbeResult {
+	var out OpenAIProbeResult
+	trimmedBase := strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	if trimmedBase == "" {
+		trimmedBase = "https://api.openai.com"
+	}
+	trimmedBase, _ = strings.CutSuffix(trimmedBase, "/v1")
+
+	lowerModel := strings.ToLower(strings.TrimSpace(modelName))
+	var targetURL string
+	var payload map[string]any
+	switch {
+	case strings.Contains(lowerModel, "embedding") || strings.Contains(lowerModel, "embed"):
+		targetURL = trimmedBase + "/v1/embeddings"
+		payload = map[string]any{
+			"model": modelName,
+			"input": "hi",
+		}
+	case strings.Contains(lowerModel, "codex") ||
+		strings.Contains(lowerModel, "deep-research") ||
+		strings.HasPrefix(lowerModel, "gpt-5-pro") ||
+		strings.HasPrefix(lowerModel, "gpt-5.4-pro") ||
+		strings.HasPrefix(lowerModel, "o1-pro") ||
+		strings.HasPrefix(lowerModel, "o3-pro") ||
+		strings.HasPrefix(lowerModel, "gpt-6.1-sol") ||
+		strings.HasPrefix(lowerModel, "gpt-6-sol"):
+		targetURL = trimmedBase + "/v1/responses"
+		payload = map[string]any{
+			"model":             modelName,
+			"input":             []map[string]any{{"role": "user", "content": "hi"}},
+			"max_output_tokens": 64,
+		}
+	default:
+		targetURL = trimmedBase + "/v1/chat/completions"
+		payload = map[string]any{
+			"model":    modelName,
+			"messages": []map[string]any{{"role": "user", "content": "hi"}},
+		}
+		if strings.HasPrefix(lowerModel, "o1") ||
+			strings.HasPrefix(lowerModel, "o3") ||
+			strings.HasPrefix(lowerModel, "o4") ||
+			strings.HasPrefix(lowerModel, "gpt-5") ||
+			strings.HasPrefix(lowerModel, "gpt-6") {
+			payload["max_completion_tokens"] = 64
+		} else {
+			payload["max_tokens"] = 16
+		}
+	}
+
+	client, err := buildHTTPClient(strings.TrimSpace(proxyURL), timeout, true)
+	if err != nil {
+		out.Error = SafeFailure(err)
+		return out
+	}
+	defer client.CloseIdleConnections()
+
+	raw, err := common.Marshal(payload)
+	if err != nil {
+		out.Error = SafeFailure(err)
+		return out
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, targetURL, bytes.NewReader(raw))
+	if err != nil {
+		out.Error = SafeFailure(err)
+		return out
+	}
+	req.Header.Set("Authorization", "Bearer "+key)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := client.Do(req)
+	if err != nil {
+		out.Error = SafeFailure(err)
+		return out
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	st := resp.StatusCode
+	out.Status = &st
+	if tpm, err := strconv.ParseInt(strings.TrimSpace(resp.Header.Get("x-ratelimit-limit-tokens")), 10, 64); err == nil && tpm > 0 {
+		out.TPM = &tpm
+		out.Tier = model.ClassifyOpenAITier(table, modelName, tpm)
+	}
+	if rpm, err := strconv.ParseInt(strings.TrimSpace(resp.Header.Get("x-ratelimit-limit-requests")), 10, 64); err == nil && rpm > 0 {
+		out.RPM = &rpm
+	}
+	if resp.StatusCode == http.StatusOK {
+		var parsed map[string]any
+		if common.Unmarshal(body, &parsed) == nil && parsed != nil {
+			if version, ok := parsed["model"].(string); ok {
+				out.Version = version
+			}
+		}
+	}
+	if resp.StatusCode >= 400 {
+		out.Error = formatRawResponseError(resp.StatusCode, body)
+	}
+	return out
 }

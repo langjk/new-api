@@ -2930,3 +2930,136 @@ func TestDeliverCreateSkipsPrePostSearchAndRecoversAttemptedIdentity(t *testing.
 	require.NotNil(t, m2.RemoteChannelId)
 	assert.Equal(t, 572002, *m2.RemoteChannelId)
 }
+
+func TestOpenAINewProbeAllModelsRefreshAndAutoDisable(t *testing.T) {
+	setupDispatcherTestDB(t)
+	now := time.Now().Unix()
+
+	var mu sync.Mutex
+	probedPaths := map[string]int{}
+	var seenAuth []string
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		var payload map[string]any
+		_ = common.Unmarshal(body, &payload)
+		modelName, _ := payload["model"].(string)
+
+		mu.Lock()
+		probedPaths[r.URL.Path+":"+modelName]++
+		seenAuth = append(seenAuth, r.Header.Get("Authorization"))
+		mu.Unlock()
+
+		w.Header().Set("Content-Type", "application/json")
+		if r.Header.Get("Authorization") == "Bearer sk-dead-key" {
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"error":{"message":"Incorrect API key provided"}}`))
+			return
+		}
+		switch modelName {
+		case "gpt-4o":
+			w.Header().Set("x-ratelimit-limit-tokens", "2000000")
+			w.Header().Set("x-ratelimit-limit-requests", "5000")
+			_, _ = w.Write([]byte(`{"id":"c1","model":"gpt-4o-2024-08-06"}`))
+		case "gpt-5-codex":
+			w.Header().Set("x-ratelimit-limit-tokens", "40000000")
+			w.Header().Set("x-ratelimit-limit-requests", "10000")
+			_, _ = w.Write([]byte(`{"id":"r1","model":"gpt-5-codex"}`))
+		case "text-embedding-3-small":
+			w.Header().Set("x-ratelimit-limit-tokens", "5000000")
+			w.Header().Set("x-ratelimit-limit-requests", "5000")
+			_, _ = w.Write([]byte(`{"object":"list","model":"text-embedding-3-small"}`))
+		case "gpt-4o-mini":
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"error":{"message":"transient failure"}}`))
+		default:
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"id":"ok"}`))
+		}
+	}))
+	defer srv.Close()
+
+	baseURL := srv.URL
+	newCh := model.Channel{
+		Type:        constant.ChannelTypeOpenAI,
+		Status:      common.ChannelStatusEnabled,
+		Name:        "openai-new",
+		BaseURL:     &baseURL,
+		Key:         "sk-primary-key\nsk-secondary-key",
+		Models:      "gpt-4o,gpt-5-codex,text-embedding-3-small",
+		CreatedTime: now - 30,
+	}
+	require.NoError(t, model.DB.Create(&newCh).Error)
+
+	// Stale channel due for 24h refresh where gpt-4o-mini transiently returns 500.
+	oldProbedAt := now - 23*3600
+	staleMeta := fmt.Sprintf(`[{"model":"gpt-4o","tier":1,"tpm":30000,"status":200,"probed_at":%d},{"model":"gpt-4o-mini","tier":2,"tpm":2000000,"status":200,"probed_at":%d}]`, oldProbedAt, oldProbedAt)
+	refreshCh := model.Channel{
+		Type:        constant.ChannelTypeOpenAI,
+		Status:      common.ChannelStatusEnabled,
+		Name:        "openai-refresh",
+		BaseURL:     &baseURL,
+		Key:         "sk-refresh-key",
+		Models:      "gpt-4o,gpt-4o-mini",
+		CreatedTime: now - 24*3600 - 15,
+		OpenAIMeta:  &staleMeta,
+	}
+	require.NoError(t, model.DB.Create(&refreshCh).Error)
+
+	// Channel whose key is invalid (HTTP 401 on all models) must be auto-disabled.
+	autoBan := 1
+	deadCh := model.Channel{
+		Type:        constant.ChannelTypeOpenAI,
+		Status:      common.ChannelStatusEnabled,
+		Name:        "openai-dead",
+		BaseURL:     &baseURL,
+		Key:         "sk-dead-key",
+		Models:      "gpt-4o",
+		AutoBan:     &autoBan,
+		CreatedTime: now - 20,
+	}
+	require.NoError(t, model.DB.Create(&deadCh).Error)
+
+	oldCodes := operation_setting.AutomaticDisableStatusCodeRanges
+	operation_setting.AutomaticDisableStatusCodeRanges = []operation_setting.StatusCodeRange{{Start: 401, End: 401}}
+	t.Cleanup(func() { operation_setting.AutomaticDisableStatusCodeRanges = oldCodes })
+
+	runner := NewRunner()
+	defer runner.closeClients()
+	require.NoError(t, runner.OpenAINewProbe(context.Background(), model.DefaultDispatchConfig()))
+
+	mu.Lock()
+	assert.Equal(t, 3, probedPaths["/v1/chat/completions:gpt-4o"])
+	assert.Equal(t, 1, probedPaths["/v1/responses:gpt-5-codex"])
+	assert.Equal(t, 1, probedPaths["/v1/embeddings:text-embedding-3-small"])
+	assert.Equal(t, 1, probedPaths["/v1/chat/completions:gpt-4o-mini"])
+	assert.Contains(t, seenAuth, "Bearer sk-primary-key")
+	mu.Unlock()
+
+	var savedNew model.Channel
+	require.NoError(t, model.DB.First(&savedNew, newCh.Id).Error)
+	newEntries, err := model.ParseOpenAIMetaEntries(savedNew.OpenAIMeta)
+	require.NoError(t, err)
+	require.Len(t, newEntries, 3)
+	assert.EqualValues(t, 4, newEntries[0]["tier"])
+	assert.EqualValues(t, 2000000, newEntries[0]["tpm"])
+	assert.EqualValues(t, 5000, newEntries[0]["rpm"])
+	assert.Equal(t, "gpt-4o-2024-08-06", newEntries[0]["version"])
+	assert.EqualValues(t, 5, newEntries[1]["tier"])
+	assert.EqualValues(t, 3, newEntries[2]["tier"])
+
+	var savedRefresh model.Channel
+	require.NoError(t, model.DB.First(&savedRefresh, refreshCh.Id).Error)
+	refreshEntries, err := model.ParseOpenAIMetaEntries(savedRefresh.OpenAIMeta)
+	require.NoError(t, err)
+	require.Len(t, refreshEntries, 2)
+	assert.EqualValues(t, 4, refreshEntries[0]["tier"])
+	assert.EqualValues(t, 2, refreshEntries[1]["tier"])
+	assert.EqualValues(t, 2000000, refreshEntries[1]["tpm"])
+	assert.EqualValues(t, 500, refreshEntries[1]["status"])
+
+	var savedDead model.Channel
+	require.NoError(t, model.DB.First(&savedDead, deadCh.Id).Error)
+	assert.Equal(t, common.ChannelStatusAutoDisabled, savedDead.Status)
+	assert.Greater(t, runner.Status().LastOpenAIProbeAt, int64(0))
+}

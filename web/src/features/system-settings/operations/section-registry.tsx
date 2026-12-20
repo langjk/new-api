@@ -28,6 +28,7 @@ import { createSectionRegistry } from '../utils/section-registry'
 import { AzureDispatchRulesSection } from './azure-dispatch-rules'
 import { AzureTierSection } from './azure-tier-section'
 import { DispatcherSection } from './dispatcher-section'
+import { OpenAITierSection } from './openai-tier-section'
 import { ProxyPoolSection } from './proxy-pool-section'
 
 const OPERATIONS_SECTIONS = [
@@ -45,6 +46,11 @@ const OPERATIONS_SECTIONS = [
     id: 'azure-tiers',
     titleKey: 'Azure Tier table',
     build: (_settings: OperationsSettings) => <AzureTierSection />,
+  },
+  {
+    id: 'openai-tiers',
+    titleKey: 'OpenAI Tier table',
+    build: (_settings: OperationsSettings) => <OpenAITierSection />,
   },
   {
     id: 'proxy-pool',

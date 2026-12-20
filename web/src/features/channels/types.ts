@@ -120,6 +120,7 @@ export const channelSchema = z.object({
   dispatch_info: z.string().nullish(), // 外部 dispatcher 写入的中转/派发状态
   last_sync_time: z.number().optional(), // 最近一次下游用量/状态成功同步时间（Unix 秒）
   azure_meta: z.string().nullish(), // 外部 dispatcher 写入的 Azure 等级/区域检测
+  openai_meta: z.string().nullish(), // OpenAI 探测与手动测试写入的 TPM/RPM/等级元数据
 })
 
 export type Channel = z.infer<typeof channelSchema>
@@ -357,6 +358,7 @@ export interface GetChannelsParams {
   target_id?: string
   azure_region?: string
   azure_tier?: string
+  openai_tier?: string
   dispatch_downstream?: string
   dispatch_status?: string
   id_sort?: boolean
@@ -374,6 +376,7 @@ export interface SearchChannelsParams {
   target_id?: string
   azure_region?: string
   azure_tier?: string
+  openai_tier?: string
   dispatch_downstream?: string
   dispatch_status?: string
   status?: string

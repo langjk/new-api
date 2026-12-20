@@ -392,6 +392,8 @@ export interface SupplyAnalyticsSummary {
   azure_total: number
   azure_probed: number
   azure_ptu: number
+  openai_total?: number
+  openai_probed?: number
   added_in_window: number
   died_in_window: number
   added_today: number
@@ -399,6 +401,9 @@ export interface SupplyAnalyticsSummary {
   azure_added_today: number
   azure_added_yesterday: number
   azure_added_in_window: number
+  openai_added_today?: number
+  openai_added_yesterday?: number
+  openai_added_in_window?: number
 }
 
 export interface SupplySourceStat {
@@ -478,9 +483,19 @@ export interface SupplyTodaySummary {
   azure_ptu: number
   azure_unprobed: number
   azure_yesterday_total: number
+  openai_total?: number
+  openai_enabled?: number
+  openai_auto_disabled?: number
+  openai_manually_disabled?: number
+  openai_staging?: number
+  openai_dead?: number
+  openai_probed?: number
+  openai_unprobed?: number
+  openai_yesterday_total?: number
   by_type: SupplyChannelTypeStat[]
   azure_tiers: SupplyAzureTierStat[]
   azure_regions: SupplyAzureRegionStat[]
+  openai_tiers?: SupplyAzureTierStat[]
   hourly: SupplyTodayHourlyPoint[]
 }
 
@@ -525,6 +540,7 @@ export interface HubSupplyAnalyticsData {
   by_source: SupplySourceStat[]
   azure_tiers: SupplyAzureTierStat[]
   azure_regions: SupplyAzureRegionStat[]
+  openai_tiers?: SupplyAzureTierStat[]
   by_creator: SupplyCreatorStat[]
   ban_reasons: SupplyBanReasonStat[]
   lifecycle_trend: SupplyLifecyclePoint[]
@@ -653,8 +669,11 @@ export interface HubOverviewChannels {
   dead: number
   azure_total: number
   azure_probed: number
+  openai_total?: number
+  openai_probed?: number
   added_today?: number
   azure_added_today?: number
+  openai_added_today?: number
 }
 
 export interface HubOverviewChannelAlert {
@@ -693,6 +712,7 @@ export interface HubOverviewDispatcher {
   last_dashboard_sync_at: number
   last_group_sync_at: number
   last_azure_probe_at: number
+  last_openai_probe_at?: number
   last_error: string
   downstream_total: number
   downstream_enabled: number

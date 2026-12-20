@@ -30,8 +30,11 @@ type hubOverviewChannels struct {
 	Dead             int `json:"dead"`
 	AzureTotal       int `json:"azure_total"`
 	AzureProbed      int `json:"azure_probed"`
+	OpenAITotal      int `json:"openai_total"`
+	OpenAIProbed     int `json:"openai_probed"`
 	AddedToday       int `json:"added_today"`
 	AzureAddedToday  int `json:"azure_added_today"`
+	OpenAIAddedToday int `json:"openai_added_today"`
 }
 
 type hubOverviewChannelAlert struct {
@@ -70,6 +73,7 @@ type hubOverviewDispatcher struct {
 	LastDashboardSyncAt int64            `json:"last_dashboard_sync_at"`
 	LastGroupSyncAt     int64            `json:"last_group_sync_at"`
 	LastAzureProbeAt    int64            `json:"last_azure_probe_at"`
+	LastOpenAIProbeAt   int64            `json:"last_openai_probe_at"`
 	LastError           string           `json:"last_error"`
 	DownstreamTotal     int              `json:"downstream_total"`
 	DownstreamEnabled   int              `json:"downstream_enabled"`
@@ -155,6 +159,7 @@ type channelOverviewRow struct {
 	CreatedTime int64   `gorm:"column:created_time"`
 	TestTime    int64   `gorm:"column:test_time"`
 	AzureMeta   *string `gorm:"column:azure_meta"`
+	OpenAIMeta  *string `gorm:"column:openai_meta"`
 	CreatorId   int     `gorm:"column:creator_id"`
 }
 
@@ -264,6 +269,8 @@ func loadOverviewChannels(isRoot bool, userID int, deadGroup string, todayStart,
 			summary.AddedToday++
 			if row.Type == constant.ChannelTypeAzure {
 				summary.AzureAddedToday++
+			} else if row.Type == constant.ChannelTypeOpenAI {
+				summary.OpenAIAddedToday++
 			}
 		}
 
@@ -273,6 +280,14 @@ func loadOverviewChannels(isRoot bool, userID int, deadGroup string, todayStart,
 				trimmed := strings.TrimSpace(*row.AzureMeta)
 				if trimmed != "" && trimmed != "[]" && trimmed != "null" {
 					summary.AzureProbed++
+				}
+			}
+		} else if row.Type == constant.ChannelTypeOpenAI {
+			summary.OpenAITotal++
+			if row.OpenAIMeta != nil {
+				trimmed := strings.TrimSpace(*row.OpenAIMeta)
+				if trimmed != "" && trimmed != "[]" && trimmed != "null" {
+					summary.OpenAIProbed++
 				}
 			}
 		}
@@ -543,6 +558,7 @@ func loadOverviewDispatcher(cfg model.DispatchConfig) *hubOverviewDispatcher {
 		LastDashboardSyncAt: status.LastDashboardSyncAt,
 		LastGroupSyncAt:     status.LastGroupSyncAt,
 		LastAzureProbeAt:    status.LastAzureProbeAt,
+		LastOpenAIProbeAt:   status.LastOpenAIProbeAt,
 		LastError:           status.LastError,
 		DownstreamTotal:     len(cfg.Downstreams),
 		DownstreamEnabled:   enabledDownstreams,

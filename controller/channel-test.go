@@ -799,6 +799,7 @@ func extractRatelimitHeaders(h http.Header) map[string]string {
 	keys := []string{
 		"x-ratelimit-limit-requests",
 		"x-ratelimit-limit-tokens",
+		"x-ratelimit-limit-project-tokens",
 		"x-ratelimit-remaining-requests",
 		"x-ratelimit-remaining-tokens",
 		"x-ratelimit-reset-requests",
@@ -1067,12 +1068,16 @@ func TestChannel(c *gin.Context) {
 		"time":    consumedTime,
 	}
 	// Persist only manual test results. Scheduled health checks and ordinary
-	// relay traffic must never refresh Azure Tier metadata.
-	if err := model.RecordAzureTestMetadata(channel, result.testedModel, extractRatelimitHeaders(result.responseHeaders), tik.Unix()); err != nil {
+	// relay traffic must never refresh Azure or OpenAI Tier metadata.
+	ratelimitHeaders := extractRatelimitHeaders(result.responseHeaders)
+	if err := model.RecordAzureTestMetadata(channel, result.testedModel, ratelimitHeaders, tik.Unix()); err != nil {
 		common.SysError(fmt.Sprintf("Failed to save Azure metadata for channel %d: %v", channel.Id, err))
 	}
+	if err := model.RecordOpenAITestMetadata(channel, result.testedModel, ratelimitHeaders, tik.Unix()); err != nil {
+		common.SysError(fmt.Sprintf("Failed to save OpenAI metadata for channel %d: %v", channel.Id, err))
+	}
 	if len(result.responseHeaders) > 0 {
-		resp["response_headers"] = extractRatelimitHeaders(result.responseHeaders)
+		resp["response_headers"] = ratelimitHeaders
 	}
 	c.JSON(http.StatusOK, resp)
 }

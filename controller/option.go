@@ -215,6 +215,10 @@ func UpdateOption(c *gin.Context) {
 		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Use the Azure Tier table page to change thresholds"))
 		return
 	}
+	if option.Key == model.DispatchOpenAITiersOption {
+		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Use the OpenAI Tier table page to change thresholds"))
+		return
+	}
 	switch option.Value.(type) {
 	case bool:
 		option.Value = common.Interface2String(option.Value.(bool))

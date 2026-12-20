@@ -317,9 +317,18 @@ function DispatcherEditor(props: { initial: DispatcherConfigPayload }) {
             >
               {t('Sync groups now')}
             </Button>
+            <Button
+              type='button'
+              size='sm'
+              variant='outline'
+              disabled={triggerMutation.isPending}
+              onClick={() => triggerMutation.mutate('openai_probe')}
+            >
+              {t('Probe OpenAI now')}
+            </Button>
           </div>
         </div>
-        <div className='text-muted-foreground grid gap-2 text-xs md:grid-cols-3'>
+        <div className='text-muted-foreground grid gap-2 text-xs md:grid-cols-4'>
           <div>
             {t('Last tick')}:{' '}
             {formatUnixTime(status.last_tick_at, locale, t('Never'))}
@@ -331,6 +340,10 @@ function DispatcherEditor(props: { initial: DispatcherConfigPayload }) {
           <div>
             {t('Last dashboard sync')}:{' '}
             {formatUnixTime(status.last_dashboard_sync_at, locale, t('Never'))}
+          </div>
+          <div>
+            {t('Last OpenAI probe')}:{' '}
+            {formatUnixTime(status.last_openai_probe_at ?? 0, locale, t('Never'))}
           </div>
         </div>
         {status.last_error && (
@@ -442,6 +455,22 @@ function DispatcherEditor(props: { initial: DispatcherConfigPayload }) {
                 updateDraft((prev) => ({
                   ...prev,
                   azure_sync_enabled: checked,
+                }))
+              }
+            />
+          </div>
+          <div className='flex items-center justify-between gap-2 rounded-md border p-3'>
+            <Label htmlFor='dispatcher-openai-sync'>
+              {t('Probe new OpenAI channels')}
+            </Label>
+            <Switch
+              id='dispatcher-openai-sync'
+              checked={draft.openai_sync_enabled}
+              disabled={saveMutation.isPending}
+              onCheckedChange={(checked) =>
+                updateDraft((prev) => ({
+                  ...prev,
+                  openai_sync_enabled: checked,
                 }))
               }
             />

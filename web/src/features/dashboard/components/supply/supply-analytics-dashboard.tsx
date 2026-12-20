@@ -52,6 +52,7 @@ import { StatCard, type StatCardDetail } from '../ui/stat-card'
 import { AzureBreakdownSection } from './azure-breakdown-section'
 import { ChannelTypeInventoryPanel } from './channel-type-inventory-panel'
 import { CreatorSupplyPanel } from './creator-supply-panel'
+import { OpenAIBreakdownSection } from './openai-breakdown-section'
 import { TodayAdditionsSection } from './today-additions-section'
 
 const SUPPLY_WINDOW_OPTIONS = [
@@ -355,6 +356,17 @@ export function SupplyAnalyticsDashboard() {
       <AzureBreakdownSection
         azureTiers={data.azure_tiers}
         azureRegions={data.azure_regions}
+        days={days}
+      />
+
+      {/* OpenAI Tiers */}
+      <OpenAIBreakdownSection
+        openaiTiers={data.openai_tiers ?? []}
+        todayOpenAITiers={data.today?.openai_tiers ?? []}
+        openaiTotal={summary.openai_total ?? 0}
+        openaiProbed={summary.openai_probed ?? 0}
+        todayOpenAITotal={data.today?.openai_total ?? 0}
+        todayOpenAIProbed={data.today?.openai_probed ?? 0}
         days={days}
       />
 

@@ -53,6 +53,8 @@ function makeDispatcherConfig(
     group_sync_skip: [],
     azure_sync_enabled: true,
     azure_sync_interval_seconds: 21600,
+    openai_sync_enabled: true,
+    openai_sync_interval_seconds: 21600,
     azure_default_api_version: '2025-04-01-preview',
     azure_guard_enabled: false,
     azure_guard_keyword: '高等级',

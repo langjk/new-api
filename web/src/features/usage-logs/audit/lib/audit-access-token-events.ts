@@ -143,6 +143,7 @@ const ACCESS_TOKEN_RESOURCE_PREFIXES: Array<{
   { prefix: '/api/custom-oauth-provider', resourceKey: 'System settings' },
   { prefix: '/api/ratio_sync', resourceKey: 'System settings' },
   { prefix: '/api/azure-tiers', resourceKey: 'System settings' },
+  { prefix: '/api/openai-tiers', resourceKey: 'System settings' },
   { prefix: '/api/proxy-pool', resourceKey: 'System settings' },
   { prefix: '/api/dispatcher', resourceKey: 'System settings' },
   { prefix: '/api/performance', resourceKey: 'Operations' },

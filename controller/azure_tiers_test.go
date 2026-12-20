@@ -288,3 +288,186 @@ func TestAzureMetadataOnlyChangesOnSuccessfulManualTest(t *testing.T) {
 	// Response-time updates are asynchronous; drain them before fixture restoration.
 	require.Eventually(t, func() bool { var c model.Channel; return model.DB.First(&c, channel.Id).Error == nil && c.TestTime > 0 }, time.Second, 10*time.Millisecond)
 }
+
+func TestOpenAITierStorageAndChannelMigration(t *testing.T) {
+	engines := map[string]gorm.Dialector{"sqlite": sqlite.Open(":memory:")}
+	if dsn := os.Getenv("TEST_OPENAI_TIERS_MYSQL_DSN"); dsn != "" {
+		engines["mysql"] = mysql.Open(dsn)
+	}
+	if dsn := os.Getenv("TEST_OPENAI_TIERS_POSTGRES_DSN"); dsn != "" {
+		engines["postgres"] = postgres.Open(dsn)
+	}
+	for name, dialect := range engines {
+		t.Run(name, func(t *testing.T) {
+			db, err := gorm.Open(dialect, &gorm.Config{})
+			require.NoError(t, err)
+			oldDB := model.DB
+			model.DB = db
+			sqlDB, err := db.DB()
+			require.NoError(t, err)
+			sqlDB.SetMaxOpenConns(1)
+			t.Cleanup(func() { model.DB = oldDB; _ = sqlDB.Close() })
+
+			// Verify upgrading a pre-existing channels table without openai_meta preserves existing rows.
+			_ = db.Migrator().DropTable(&model.Channel{})
+			type legacyChannel struct {
+				Id        int     `gorm:"primaryKey"`
+				Type      int     `gorm:"default:0"`
+				Name      string  `gorm:"index"`
+				Key       string  `gorm:"type:text"`
+				Models    string  `gorm:"type:text"`
+				Group     string  `gorm:"type:varchar(64);default:'default'"`
+				Status    int     `gorm:"default:1"`
+				AzureMeta *string `gorm:"type:text"`
+			}
+			require.NoError(t, db.Table("channels").AutoMigrate(&legacyChannel{}))
+			legacyAzure := `[{"model":"gpt-5","tier":2,"tpm":1000000,"probed_at":50}]`
+			require.NoError(t, db.Table("channels").Create(&legacyChannel{
+				Type: constant.ChannelTypeAzure, Name: "pre-upgrade-azure", Key: "sk-old", Models: "gpt-5", Group: "default", Status: common.ChannelStatusEnabled, AzureMeta: &legacyAzure,
+			}).Error)
+
+			// Upgrade migration + repeated AutoMigrate idempotency for Option & Channel.
+			require.NoError(t, db.AutoMigrate(&model.Option{}, &model.Channel{}))
+			require.True(t, db.Migrator().HasColumn(&model.Channel{}, "openai_meta"))
+			var upgraded model.Channel
+			require.NoError(t, db.Where("name = ?", "pre-upgrade-azure").First(&upgraded).Error)
+			require.NotNil(t, upgraded.AzureMeta)
+			assert.Equal(t, legacyAzure, *upgraded.AzureMeta)
+			assert.Nil(t, upgraded.OpenAIMeta)
+			require.NoError(t, db.Where(&model.Option{Key: model.DispatchOpenAITiersOption}).Delete(&model.Option{}).Error)
+
+			initial, err := model.GetOpenAITierTable()
+			require.NoError(t, err)
+			require.Empty(t, initial.Revision)
+			require.NotEmpty(t, initial.Rows)
+			foundGPT4o := false
+			for _, row := range initial.Rows {
+				if row.Model == "gpt-4o" {
+					foundGPT4o = true
+					assert.Equal(t, []int64{30000, 450000, 800000, 2000000, 30000000}, row.TPM)
+				}
+			}
+			require.True(t, foundGPT4o)
+
+			edited := model.OpenAITierTable{Rows: []model.OpenAITierRow{{Model: " Custom-OpenAI ", TPM: []int64{30000, 450000, 0, 2000000, 30000000}}}}
+			saved, err := model.SaveOpenAITierTable(edited)
+			require.NoError(t, err)
+			require.NotEmpty(t, saved.Revision)
+			assert.Equal(t, "custom-openai", saved.Rows[0].Model)
+
+			ch := model.Channel{Type: constant.ChannelTypeOpenAI, Name: "openai-migration-test", Key: "sk-test", Models: "custom-openai", Group: "default", Status: common.ChannelStatusEnabled}
+			require.NoError(t, db.Create(&ch).Error)
+			require.NoError(t, model.RecordOpenAITestMetadata(&ch, "custom-openai", map[string]string{
+				"x-ratelimit-limit-tokens":   "2000000",
+				"x-ratelimit-limit-requests": "5000",
+			}, 100))
+
+			// Repeat AutoMigrate twice to verify idempotency and data preservation.
+			for range 2 {
+				require.NoError(t, db.AutoMigrate(&model.Option{}, &model.Channel{}))
+				gotTable, err := model.GetOpenAITierTable()
+				require.NoError(t, err)
+				assert.Equal(t, saved, gotTable)
+
+				var stored model.Channel
+				require.NoError(t, db.First(&stored, ch.Id).Error)
+				entries, err := model.ParseOpenAIMetaEntries(stored.OpenAIMeta)
+				require.NoError(t, err)
+				require.Len(t, entries, 1)
+				assert.EqualValues(t, 4, entries[0]["tier"])
+				assert.EqualValues(t, 2000000, entries[0]["tpm"])
+				assert.EqualValues(t, 5000, entries[0]["rpm"])
+			}
+
+			_, err = model.SaveOpenAITierTable(initial)
+			require.ErrorIs(t, err, model.ErrOpenAITiersConflict)
+			for _, rows := range [][]model.OpenAITierRow{
+				{{Model: "bad", TPM: []int64{200, 100, 0, 0, 0}}},
+				{{Model: "bad", TPM: []int64{0, 0, 0, 0, 0}}},
+				{{Model: "bad", TPM: []int64{1, 2, 3, 4, 5, 6}}},
+				{{Model: "bad", TPM: []int64{-1, 2, 3, 4, 5}}},
+				{{Model: "same", TPM: []int64{1, 2, 3, 4, 5}}, {Model: "SAME", TPM: []int64{1, 2, 3, 4, 5}}},
+			} {
+				_, err := model.SaveOpenAITierTable(model.OpenAITierTable{Revision: saved.Revision, Rows: rows})
+				require.ErrorIs(t, err, model.ErrOpenAITiersInvalid)
+			}
+		})
+	}
+}
+
+func TestOpenAITierRootAccessFilterAndAnalytics(t *testing.T) {
+	user, token := setupAccessTokenAudit(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.Channel{}))
+	router := gin.New()
+	router.GET("/api/openai-tiers/", middleware.RootAuth(), middleware.DisableCache(), GetOpenAITierTable)
+	router.PUT("/api/openai-tiers/", middleware.RootAuth(), middleware.DisableCache(), UpdateOpenAITierTable)
+	router.PUT("/api/option/", middleware.RootAuth(), UpdateOption)
+	router.GET("/api/channel/search", middleware.AdminAuth(), SearchChannels)
+	router.GET("/api/data/overview", middleware.AdminAuth(), GetHubOverview)
+	router.GET("/api/data/supply-analytics", middleware.AdminAuth(), GetHubSupplyAnalytics)
+
+	for _, role := range []int{common.RoleCommonUser, common.RoleAdminUser, common.RoleRootUser} {
+		require.NoError(t, model.DB.Model(user).Update("role", role).Error)
+		for _, method := range []string{http.MethodGet, http.MethodPut} {
+			r := accessTokenRequest(router, method, "/api/openai-tiers/", token, "", `{"revision":"","rows":[]}`)
+			if role == common.RoleRootUser {
+				assert.Equal(t, http.StatusOK, r.Code)
+				assert.Contains(t, r.Header().Get("Cache-Control"), "no-store")
+			} else {
+				assert.Equal(t, http.StatusForbidden, r.Code)
+			}
+		}
+	}
+	// Raw /api/option/ writes must be rejected for DispatchOpenAITiersOption.
+	rawOpt := accessTokenRequest(router, http.MethodPut, "/api/option/", token, "", fmt.Sprintf(`{"key":%q,"value":"{}"}`, model.DispatchOpenAITiersOption))
+	assert.Equal(t, http.StatusBadRequest, rawOpt.Code)
+
+	now := time.Now().Unix()
+	t1Meta := `[{"model":"gpt-4o","tier":1,"tpm":30000,"rpm":500,"probed_at":100}]`
+	t4Meta := `[{"model":"gpt-4o","tier":4,"tpm":2000000,"rpm":5000,"probed_at":100},{"model":"gpt-4o-mini","tier":5,"tpm":150000000,"probed_at":100}]`
+	ch1 := model.Channel{Type: constant.ChannelTypeOpenAI, Name: "oai-t1", Key: "sk-1", Models: "gpt-4o", Group: "prod", Status: common.ChannelStatusEnabled, CreatedTime: now - 60, OpenAIMeta: &t1Meta, CreatorId: user.Id}
+	ch2 := model.Channel{Type: constant.ChannelTypeOpenAI, Name: "oai-t4-t5", Key: "sk-2", Models: "gpt-4o,gpt-4o-mini", Group: "prod", Status: common.ChannelStatusEnabled, CreatedTime: now - 30, OpenAIMeta: &t4Meta, CreatorId: user.Id}
+	ch3 := model.Channel{Type: constant.ChannelTypeOpenAI, Name: "oai-unprobed", Key: "sk-3", Models: "gpt-4o", Group: "default", Status: common.ChannelStatusEnabled, CreatedTime: now - 10, CreatorId: user.Id}
+	require.NoError(t, model.DB.Create(&ch1).Error)
+	require.NoError(t, model.DB.Create(&ch2).Error)
+	require.NoError(t, model.DB.Create(&ch3).Error)
+
+	// Search by openai_tier=5 matches ch2 (any probed tier matches).
+	assert.True(t, channelMatchesOpenAIQuota(&ch2, []string{"5"}))
+	assert.True(t, channelMatchesOpenAIQuota(&ch2, []string{"4"}))
+	assert.False(t, channelMatchesOpenAIQuota(&ch1, []string{"5"}))
+	assert.False(t, channelMatchesOpenAIQuota(&ch3, []string{"1"}))
+
+	// Invalid openai_tier value is rejected by SearchChannels.
+	badRec := accessTokenRequest(router, http.MethodGet, "/api/channel/search?openai_tier=6", token, "", "")
+	assert.Contains(t, badRec.Body.String(), `"success":false`)
+
+	// Overview reports OpenAI total and probed counts.
+	ovRec := accessTokenRequest(router, http.MethodGet, "/api/data/overview", token, "", "")
+	require.Equal(t, http.StatusOK, ovRec.Code)
+	var ovBody struct {
+		Success bool `json:"success"`
+		Data    struct {
+			Channels hubOverviewChannels `json:"channels"`
+		} `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(ovRec.Body.Bytes(), &ovBody))
+	assert.Equal(t, 3, ovBody.Data.Channels.OpenAITotal)
+	assert.Equal(t, 2, ovBody.Data.Channels.OpenAIProbed)
+
+	// Supply analytics reports OpenAI probed count and tier buckets (T4, T1, unprobed).
+	supRec := accessTokenRequest(router, http.MethodGet, "/api/data/supply-analytics?days=7", token, "", "")
+	require.Equal(t, http.StatusOK, supRec.Code)
+	var supBody struct {
+		Success bool                      `json:"success"`
+		Data    hubSupplyAnalyticsPayload `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(supRec.Body.Bytes(), &supBody))
+	assert.Equal(t, 3, supBody.Data.Summary.OpenAITotal)
+	assert.Equal(t, 2, supBody.Data.Summary.OpenAIProbed)
+	tiers := make(map[string]int, len(supBody.Data.OpenAITiers))
+	for _, stat := range supBody.Data.OpenAITiers {
+		tiers[stat.Tier] = stat.Total
+	}
+	assert.Equal(t, map[string]int{"T4": 1, "T1": 1, "unprobed": 1}, tiers)
+}

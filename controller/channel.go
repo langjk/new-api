@@ -518,6 +518,7 @@ func FixChannelsAbilities(c *gin.Context) {
 func SearchChannels(c *gin.Context) {
 	azureRegionFilter := parseChannelAzureSelections(c.QueryArray("azure_region"))
 	azureTierFilter := parseChannelAzureSelections(c.QueryArray("azure_tier"))
+	openAITierFilter := parseChannelAzureSelections(c.QueryArray("openai_tier"))
 	creatorParentFilter := parseChannelCreatorSelections(c.QueryArray("creator_parent_username"))
 	creatorFilter := parseChannelCreatorSelections(c.QueryArray("creator_username"))
 	dispatchDownstreamFilter := parseChannelDispatchDownstreamSelections(c.QueryArray("dispatch_downstream"))
@@ -532,6 +533,13 @@ func SearchChannels(c *gin.Context) {
 		}
 		tier, err := strconv.Atoi(azureTier)
 		if err != nil || tier < 1 || tier > 6 || strconv.Itoa(tier) != azureTier {
+			common.ApiErrorT(c, "Invalid parameters")
+			return
+		}
+	}
+	for _, openAITier := range openAITierFilter {
+		tier, err := strconv.Atoi(openAITier)
+		if err != nil || tier < 1 || tier > 5 || strconv.Itoa(tier) != openAITier {
 			common.ApiErrorT(c, "Invalid parameters")
 			return
 		}
@@ -623,6 +631,15 @@ func SearchChannels(c *gin.Context) {
 		filtered := make([]*model.Channel, 0, len(channelData))
 		for _, channel := range channelData {
 			if channelMatchesAzureQuota(channel, azureRegionFilter, azureTierFilter) {
+				filtered = append(filtered, channel)
+			}
+		}
+		channelData = filtered
+	}
+	if len(openAITierFilter) > 0 {
+		filtered := make([]*model.Channel, 0, len(channelData))
+		for _, channel := range channelData {
+			if channelMatchesOpenAIQuota(channel, openAITierFilter) {
 				filtered = append(filtered, channel)
 			}
 		}
@@ -2423,6 +2440,7 @@ func CopyChannel(c *gin.Context) {
 	clone.TestTime = 0
 	clone.ResponseTime = 0
 	clone.AzureMeta = nil
+	clone.OpenAIMeta = nil
 	clone.BalanceDetail = nil
 	clone.OtherInfo = ""
 	clone.DispatchInfo = ""

@@ -37,6 +37,10 @@ const channelsSearchSchema = z.object({
     .array(z.enum(['1', '2', '3', '4', '5', '6', 'ptu']))
     .optional()
     .catch([]),
+  openai_tier: z
+    .array(z.enum(['1', '2', '3', '4', '5']))
+    .optional()
+    .catch([]),
   dispatch_downstream: z.array(z.string()).optional().catch([]),
   dispatch_status: z
     .array(

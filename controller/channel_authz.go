@@ -268,6 +268,7 @@ var channelReadOnlyFields = map[string]struct{}{
 	"dispatch_info":           {}, // written by the external dispatcher, never by client
 	"last_sync_time":          {}, // written by dispatcher usage sync, never by client
 	"azure_meta":              {}, // written by manual channel tests, never by client
+	"openai_meta":             {}, // written by OpenAI probes and manual channel tests, never by client
 	"creator_id":              {}, // set at creation time, immutable
 	"creator_username":        {}, // computed from the uploader's user record
 	"creator_parent_username": {}, // computed from the uploader's parent supplier record

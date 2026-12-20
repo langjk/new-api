@@ -67,6 +67,8 @@ type DispatchConfig struct {
 	GroupSyncSkip                []string                   `json:"group_sync_skip"`
 	AzureSyncEnabled             bool                       `json:"azure_sync_enabled"`
 	AzureSyncIntervalSeconds     int                        `json:"azure_sync_interval_seconds"`
+	OpenAISyncEnabled            bool                       `json:"openai_sync_enabled"`
+	OpenAISyncIntervalSeconds    int                        `json:"openai_sync_interval_seconds"`
 	AzureDefaultAPIVersion       string                     `json:"azure_default_api_version"`
 	AzureGuardEnabled            bool                       `json:"azure_guard_enabled"`
 	AzureGuardKeyword            string                     `json:"azure_guard_keyword"`
@@ -105,6 +107,8 @@ func DefaultDispatchConfig() DispatchConfig {
 		GroupSyncSkip:                []string{},
 		AzureSyncEnabled:             true,
 		AzureSyncIntervalSeconds:     21600,
+		OpenAISyncEnabled:            true,
+		OpenAISyncIntervalSeconds:    21600,
 		AzureDefaultAPIVersion:       "2025-04-01-preview",
 		AzureGuardEnabled:            false,
 		AzureGuardKeyword:            "高等级",
@@ -153,6 +157,9 @@ func normalizeDispatchConfigDefaults(cfg *DispatchConfig) {
 	}
 	if cfg.AzureSyncIntervalSeconds <= 0 {
 		cfg.AzureSyncIntervalSeconds = 21600
+	}
+	if cfg.OpenAISyncIntervalSeconds <= 0 {
+		cfg.OpenAISyncIntervalSeconds = 21600
 	}
 	if strings.TrimSpace(cfg.AzureDefaultAPIVersion) == "" {
 		cfg.AzureDefaultAPIVersion = "2025-04-01-preview"
@@ -205,6 +212,7 @@ func validateDispatchConfig(cfg *DispatchConfig) error {
 		cfg.UsageSyncIntervalSeconds < 10 || cfg.UsageSyncIntervalSeconds > 86400 ||
 		cfg.GroupSyncIntervalSeconds < 60 || cfg.GroupSyncIntervalSeconds > 86400*30 ||
 		cfg.AzureSyncIntervalSeconds < 60 || cfg.AzureSyncIntervalSeconds > 86400*30 ||
+		cfg.OpenAISyncIntervalSeconds < 60 || cfg.OpenAISyncIntervalSeconds > 86400*30 ||
 		cfg.DashboardSyncIntervalSeconds < 30 || cfg.DashboardSyncIntervalSeconds > 86400 ||
 		cfg.AzureGuardMinTier < 1 || cfg.AzureGuardMinTier > 6 {
 		return ErrDispatchConfigInvalid

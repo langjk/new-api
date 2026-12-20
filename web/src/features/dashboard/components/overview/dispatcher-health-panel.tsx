@@ -86,6 +86,11 @@ export function DispatcherHealthPanel(props: DispatcherHealthPanelProps) {
       label: t('Azure probe'),
       timestamp: dispatcher?.last_azure_probe_at ?? 0,
     },
+    {
+      key: 'openai',
+      label: t('OpenAI probe'),
+      timestamp: dispatcher?.last_openai_probe_at ?? 0,
+    },
   ]
 
   let stateVariant: StatusVariant = 'neutral'

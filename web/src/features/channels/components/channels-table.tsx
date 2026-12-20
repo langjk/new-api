@@ -164,6 +164,7 @@ export function ChannelsTable() {
       },
       { columnId: 'azure_region', searchKey: 'azure_region', type: 'array' },
       { columnId: 'azure_tier', searchKey: 'azure_tier', type: 'array' },
+      { columnId: 'openai_tier', searchKey: 'openai_tier', type: 'array' },
       {
         columnId: 'dispatch_downstream',
         searchKey: 'dispatch_downstream',
@@ -225,6 +226,12 @@ export function ChannelsTable() {
         | string[]
         | undefined
     )?.join(',') || undefined
+  const openaiTier =
+    (
+      columnFilters.find((f) => f.id === 'openai_tier')?.value as
+        | string[]
+        | undefined
+    )?.join(',') || undefined
   const selectedDispatchDownstreams =
     (columnFilters.find((f) => f.id === 'dispatch_downstream')?.value as
       | string[]
@@ -271,6 +278,7 @@ export function ChannelsTable() {
     creatorUsername ||
     azureRegion ||
     azureTier ||
+    openaiTier ||
     dispatchDownstream ||
     dispatchStatus
   )
@@ -323,6 +331,7 @@ export function ChannelsTable() {
       creator_username: creatorUsername,
       azure_region: azureRegion,
       azure_tier: azureTier,
+      openai_tier: openaiTier,
       dispatch_downstream: dispatchDownstream,
       dispatch_status: dispatchStatus,
       group:
@@ -354,6 +363,7 @@ export function ChannelsTable() {
             creator_username: creatorUsername,
             azure_region: azureRegion,
             azure_tier: azureTier,
+            openai_tier: openaiTier,
             dispatch_downstream: dispatchDownstream,
             dispatch_status: dispatchStatus,
             group:
@@ -519,6 +529,7 @@ export function ChannelsTable() {
       creator_parent_username: false,
       azure_region: false,
       azure_tier: false,
+      openai_tier: false,
       dispatch_downstream: false,
       dispatch_status: false,
     },
@@ -653,6 +664,10 @@ export function ChannelsTable() {
     })),
     { label: 'PTU', value: 'ptu' },
   ]
+  const openAITierFilterOptions = [1, 2, 3, 4, 5].map((tier) => ({
+    label: `Tier ${tier}`,
+    value: String(tier),
+  }))
   const dispatchDownstreamOptions = [
     ...new Set([
       ...(data?.data?.dispatch_downstreams ?? []),
@@ -785,6 +800,11 @@ export function ChannelsTable() {
                 columnId: 'azure_tier',
                 title: t('Azure tier'),
                 options: tierFilterOptions,
+              },
+              {
+                columnId: 'openai_tier',
+                title: t('OpenAI tier'),
+                options: openAITierFilterOptions,
               },
               {
                 columnId: 'dispatch_downstream',

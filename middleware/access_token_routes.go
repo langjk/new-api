@@ -156,6 +156,8 @@ var accessTokenRouteRules = map[string]accessTokenRouteRule{
 	"POST /api/proxy-pool/test":                                  accessTokenScopeRule("option:write"),
 	"GET /api/azure-tiers/":                                      accessTokenScopeRule("option:read"),
 	"PUT /api/azure-tiers/":                                      accessTokenScopeRule("option:write"),
+	"GET /api/openai-tiers/":                                     accessTokenScopeRule("option:read"),
+	"PUT /api/openai-tiers/":                                     accessTokenScopeRule("option:write"),
 	"GET /api/dispatcher/config":                                 accessTokenScopeRule("option:write"),
 	"PUT /api/dispatcher/config":                                 accessTokenScopeRule("option:write"),
 	"GET /api/dispatcher/status":                                 accessTokenScopeRule("option:read"),

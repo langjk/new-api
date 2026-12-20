@@ -43,6 +43,7 @@ type RuntimeStatus struct {
 	LastDashboardSyncAt int64            `json:"last_dashboard_sync_at"`
 	LastGroupSyncAt     int64            `json:"last_group_sync_at"`
 	LastAzureProbeAt    int64            `json:"last_azure_probe_at"`
+	LastOpenAIProbeAt   int64            `json:"last_openai_probe_at"`
 	LastError           string           `json:"last_error"`
 }
 
@@ -152,6 +153,7 @@ type Runner struct {
 	usageRunning    bool
 	manUsageRunning bool
 	azureRunning    bool
+	openaiRunning   bool
 	dashRunning     bool
 
 	manUsageAttempted  map[int]int64
@@ -160,6 +162,7 @@ type Runner struct {
 	lastGroupSync      time.Time
 	lastStatementCheck time.Time
 	lastAzureNew       time.Time
+	lastOpenAINew      time.Time
 	lastDashboardSync  time.Time
 	lastSyncLogPrune   time.Time
 
@@ -450,6 +453,10 @@ func (r *Runner) runCycle(ctx context.Context, cfg model.DispatchConfig) {
 		r.lastAzureNew = now
 		r.startAzureProbe(ctx, cfg)
 	}
+	if cfg.OpenAISyncEnabled && (r.lastOpenAINew.IsZero() || now.Sub(r.lastOpenAINew) >= azureNewProbeInterval) {
+		r.lastOpenAINew = now
+		r.startOpenAIProbe(ctx, cfg)
+	}
 	if cfg.DashboardSyncEnabled && (r.lastDashboardSync.IsZero() || now.Sub(r.lastDashboardSync) >= time.Duration(cfg.DashboardSyncIntervalSeconds)*time.Second) {
 		r.lastDashboardSync = now
 		r.startDashboardSync(ctx, cfg)
@@ -531,6 +538,8 @@ func (r *Runner) Trigger(ctx context.Context, action string) error {
 		return r.GroupSync(ctx, cfg)
 	case "azure_probe":
 		return r.AzureNewProbe(ctx, cfg)
+	case "openai_probe":
+		return r.OpenAINewProbe(ctx, cfg)
 	case "rebuild_usage_totals":
 		return model.EnsureDispatchUsageLedgerInitialized(true)
 	case "settle_daily_statements":
@@ -3196,6 +3205,234 @@ func (r *Runner) AzureNewProbe(ctx context.Context, cfg model.DispatchConfig) er
 	return nil
 }
 
+func (r *Runner) startOpenAIProbe(ctx context.Context, cfg model.DispatchConfig) {
+	r.mu.Lock()
+	if r.openaiRunning {
+		r.mu.Unlock()
+		return
+	}
+	r.openaiRunning = true
+	r.mu.Unlock()
+
+	r.wg.Go(func() {
+		defer func() {
+			r.mu.Lock()
+			r.openaiRunning = false
+			r.mu.Unlock()
+		}()
+		if err := r.OpenAINewProbe(ctx, cfg); err != nil {
+			common.SysError(common.LogText("dispatcher openai probe error: %s", err.Error()))
+		}
+	})
+}
+
+// openaiProbeDue reports whether an OpenAI channel needs a full-model probe:
+// either it has never been probed, is missing entries for configured models, or
+// has entered a new 24h window anchored to ch.CreatedTime without refreshing
+// every configured model.
+func openaiProbeDue(ch model.Channel, models []string, now int64) bool {
+	if len(models) == 0 {
+		return false
+	}
+	entries, err := model.ParseOpenAIMetaEntries(ch.OpenAIMeta)
+	if err != nil || len(entries) == 0 {
+		return true
+	}
+	var dueAt int64
+	if ch.CreatedTime > 0 && now >= ch.CreatedTime {
+		dueAt = ch.CreatedTime + ((now-ch.CreatedTime)/azureFullRefreshPeriod)*azureFullRefreshPeriod
+	} else {
+		dueAt = now - azureFullRefreshPeriod + 1
+	}
+	probedAtByModel := make(map[string]int64, len(entries))
+	for _, entry := range entries {
+		name, _ := entry["model"].(string)
+		key := strings.ToLower(strings.TrimSpace(name))
+		if key == "" {
+			continue
+		}
+		var ts int64
+		switch v := entry["probed_at"].(type) {
+		case float64:
+			ts = int64(v)
+		case int64:
+			ts = v
+		case int:
+			ts = int64(v)
+		}
+		if prev, ok := probedAtByModel[key]; !ok || ts > prev {
+			probedAtByModel[key] = ts
+		}
+	}
+	for _, modelName := range models {
+		key := strings.ToLower(strings.TrimSpace(modelName))
+		ts, ok := probedAtByModel[key]
+		if !ok || ts < dueAt {
+			return true
+		}
+	}
+	return false
+}
+
+func firstNonEmptyKey(raw string) string {
+	for line := range strings.SplitSeq(raw, "\n") {
+		if trimmed := strings.TrimSpace(line); trimmed != "" {
+			return trimmed
+		}
+	}
+	return ""
+}
+
+func (r *Runner) OpenAINewProbe(ctx context.Context, cfg model.DispatchConfig) error {
+	table, err := model.GetOpenAITierTable()
+	if err != nil {
+		return err
+	}
+	var channels []model.Channel
+	if err := model.DB.Where("type = ? AND status = ?", constant.ChannelTypeOpenAI, common.ChannelStatusEnabled).
+		Order("id DESC").Find(&channels).Error; err != nil {
+		return err
+	}
+	for _, ch := range channels {
+		if ctx.Err() != nil {
+			break
+		}
+		probeKey := firstNonEmptyKey(ch.Key)
+		if probeKey == "" || strings.TrimSpace(ch.Models) == "" {
+			continue
+		}
+		models := make([]string, 0, 4)
+		seenModels := make(map[string]bool)
+		for m := range strings.SplitSeq(ch.Models, ",") {
+			m = strings.TrimSpace(m)
+			if m == "" {
+				continue
+			}
+			key := strings.ToLower(m)
+			if seenModels[key] {
+				continue
+			}
+			seenModels[key] = true
+			models = append(models, m)
+		}
+		if len(models) == 0 || !openaiProbeDue(ch, models, time.Now().Unix()) {
+			continue
+		}
+		baseURL := strings.TrimSpace(ptrStringValue(ch.BaseURL))
+		proxyURL := strings.TrimSpace(ch.GetSetting().Proxy)
+		var modelMapping map[string]string
+		if ch.ModelMapping != nil && strings.TrimSpace(*ch.ModelMapping) != "" {
+			_ = common.UnmarshalJsonStr(*ch.ModelMapping, &modelMapping)
+		}
+
+		entries := make([]map[string]any, len(models))
+		results := make([]OpenAIProbeResult, len(models))
+		sem := make(chan struct{}, min(azureModelProbeWorkers, len(models)))
+		var wg sync.WaitGroup
+	modelLoop:
+		for i, modelName := range models {
+			select {
+			case sem <- struct{}{}:
+			case <-ctx.Done():
+				break modelLoop
+			}
+			upstreamModel := modelName
+			if mapped := strings.TrimSpace(modelMapping[modelName]); mapped != "" {
+				upstreamModel = mapped
+			}
+			wg.Go(func() {
+				defer func() { <-sem }()
+				if ctx.Err() != nil {
+					return
+				}
+				res := ProbeOpenAI(ctx, baseURL, probeKey, proxyURL, upstreamModel, table, 10*time.Second)
+				if ctx.Err() != nil {
+					return
+				}
+				results[i] = res
+				entry := map[string]any{
+					"model":     modelName,
+					"probed_at": time.Now().Unix(),
+				}
+				if res.Tier != nil {
+					entry["tier"] = *res.Tier
+				}
+				if res.TPM != nil {
+					entry["tpm"] = *res.TPM
+				}
+				if res.RPM != nil {
+					entry["rpm"] = *res.RPM
+				}
+				if res.Version != "" {
+					entry["version"] = res.Version
+				}
+				if res.Status != nil {
+					entry["status"] = *res.Status
+				}
+				if res.Error != "" {
+					entry["err"] = truncateString(res.Error, 2000)
+				}
+				entries[i] = entry
+			})
+		}
+		wg.Wait()
+		if ctx.Err() != nil {
+			break
+		}
+		if _, err := model.SaveOpenAIProbeMetadata(ch.Id, entries); err != nil {
+			common.SysError(fmt.Sprintf("Failed to save OpenAI probe metadata for channel %d: %v", ch.Id, err))
+		}
+		anyHealthy := false
+		matchedIdx := -1
+		for i, res := range results {
+			if res.Status != nil && *res.Status >= http.StatusOK && *res.Status < http.StatusMultipleChoices {
+				anyHealthy = true
+				break
+			}
+			if matchedIdx >= 0 || res.Status == nil || *res.Status < http.StatusBadRequest || *res.Status == http.StatusProxyAuthRequired {
+				continue
+			}
+			if operation_setting.ShouldDisableByStatusCode(*res.Status) {
+				matchedIdx = i
+				continue
+			}
+			if strings.TrimSpace(res.Error) != "" {
+				if matched, _ := service.AcSearch(strings.ToLower(res.Error), operation_setting.AutomaticDisableKeywords, true); matched {
+					matchedIdx = i
+				}
+			}
+		}
+		if !anyHealthy && matchedIdx >= 0 {
+			var current model.Channel
+			if err := model.DB.First(&current, ch.Id).Error; err == nil &&
+				current.Status == common.ChannelStatusEnabled &&
+				current.GetAutoBan() &&
+				current.Key == ch.Key &&
+				ptrStringValue(current.BaseURL) == ptrStringValue(ch.BaseURL) {
+				matchedRes := results[matchedIdx]
+				errDetail := strings.TrimSpace(matchedRes.Error)
+				if errDetail != "" {
+					errDetail = strings.ReplaceAll(errDetail, probeKey, "[redacted]")
+					if baseURL != "" {
+						errDetail = strings.ReplaceAll(errDetail, baseURL, "[redacted]")
+					}
+				}
+				reason := fmt.Sprintf("[OpenAI配额探测] %s HTTP %d", models[matchedIdx], *matchedRes.Status)
+				if errDetail != "" {
+					reason = fmt.Sprintf("%s: %s", reason, truncateString(errDetail, 1000))
+				}
+				if _, dErr := model.AutoDisableMasterChannel(ch.Id, reason); dErr != nil {
+					common.SysError(fmt.Sprintf("Failed to auto-disable OpenAI channel %d after probe failure: %v", ch.Id, dErr))
+				}
+			}
+		}
+	}
+	r.statusMu.Lock()
+	r.status.LastOpenAIProbeAt = time.Now().Unix()
+	r.statusMu.Unlock()
+	return nil
+}
+
 func (r *Runner) startDashboardSync(ctx context.Context, cfg model.DispatchConfig) {
 	r.mu.Lock()
 	if r.dashRunning {
@@ -3343,6 +3580,9 @@ func (r *Runner) persistSyncLog(entry *model.DispatchSyncLog, channelLogs []mode
 					}
 					if meta.AzureMeta != nil && strings.TrimSpace(*meta.AzureMeta) != "" {
 						masterInfo["azure_meta"] = sanitizeDownstreamValue(*meta.AzureMeta, "azure_meta", 0)
+					}
+					if meta.OpenAIMeta != nil && strings.TrimSpace(*meta.OpenAIMeta) != "" {
+						masterInfo["openai_meta"] = sanitizeDownstreamValue(*meta.OpenAIMeta, "openai_meta", 0)
 					}
 					var detailsMap map[string]any
 					if channelLogs[i].Details != "" {

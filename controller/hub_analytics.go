@@ -33,22 +33,27 @@ const (
 )
 
 type supplyAnalyticsSummary struct {
-	Total               int `json:"total"`
-	Enabled             int `json:"enabled"`
-	AutoDisabled        int `json:"auto_disabled"`
-	ManuallyDisabled    int `json:"manually_disabled"`
-	Staging             int `json:"staging"`
-	Dead                int `json:"dead"`
-	AzureTotal          int `json:"azure_total"`
-	AzureProbed         int `json:"azure_probed"`
-	AzurePTU            int `json:"azure_ptu"`
-	AddedInWindow       int `json:"added_in_window"`
-	DiedInWindow        int `json:"died_in_window"`
-	AddedToday          int `json:"added_today"`
-	AddedYesterday      int `json:"added_yesterday"`
-	AzureAddedToday     int `json:"azure_added_today"`
-	AzureAddedYesterday int `json:"azure_added_yesterday"`
-	AzureAddedInWindow  int `json:"azure_added_in_window"`
+	Total                int `json:"total"`
+	Enabled              int `json:"enabled"`
+	AutoDisabled         int `json:"auto_disabled"`
+	ManuallyDisabled     int `json:"manually_disabled"`
+	Staging              int `json:"staging"`
+	Dead                 int `json:"dead"`
+	AzureTotal           int `json:"azure_total"`
+	AzureProbed          int `json:"azure_probed"`
+	AzurePTU             int `json:"azure_ptu"`
+	OpenAITotal          int `json:"openai_total"`
+	OpenAIProbed         int `json:"openai_probed"`
+	AddedInWindow        int `json:"added_in_window"`
+	DiedInWindow         int `json:"died_in_window"`
+	AddedToday           int `json:"added_today"`
+	AddedYesterday       int `json:"added_yesterday"`
+	AzureAddedToday      int `json:"azure_added_today"`
+	AzureAddedYesterday  int `json:"azure_added_yesterday"`
+	AzureAddedInWindow   int `json:"azure_added_in_window"`
+	OpenAIAddedToday     int `json:"openai_added_today"`
+	OpenAIAddedYesterday int `json:"openai_added_yesterday"`
+	OpenAIAddedInWindow  int `json:"openai_added_in_window"`
 }
 
 type supplySourceStat struct {
@@ -110,28 +115,38 @@ type supplyTodayHourlyPoint struct {
 }
 
 type supplyTodaySummary struct {
-	DayStart              int64                    `json:"day_start"`
-	Total                 int                      `json:"total"`
-	Enabled               int                      `json:"enabled"`
-	AutoDisabled          int                      `json:"auto_disabled"`
-	ManuallyDisabled      int                      `json:"manually_disabled"`
-	Staging               int                      `json:"staging"`
-	Dead                  int                      `json:"dead"`
-	YesterdayTotal        int                      `json:"yesterday_total"`
-	AzureTotal            int                      `json:"azure_total"`
-	AzureEnabled          int                      `json:"azure_enabled"`
-	AzureAutoDisabled     int                      `json:"azure_auto_disabled"`
-	AzureManuallyDisabled int                      `json:"azure_manually_disabled"`
-	AzureStaging          int                      `json:"azure_staging"`
-	AzureDead             int                      `json:"azure_dead"`
-	AzureProbed           int                      `json:"azure_probed"`
-	AzurePTU              int                      `json:"azure_ptu"`
-	AzureUnprobed         int                      `json:"azure_unprobed"`
-	AzureYesterdayTotal   int                      `json:"azure_yesterday_total"`
-	ByType                []supplyChannelTypeStat  `json:"by_type"`
-	AzureTiers            []supplyAzureTierStat    `json:"azure_tiers"`
-	AzureRegions          []supplyAzureRegionStat  `json:"azure_regions"`
-	Hourly                []supplyTodayHourlyPoint `json:"hourly"`
+	DayStart               int64                    `json:"day_start"`
+	Total                  int                      `json:"total"`
+	Enabled                int                      `json:"enabled"`
+	AutoDisabled           int                      `json:"auto_disabled"`
+	ManuallyDisabled       int                      `json:"manually_disabled"`
+	Staging                int                      `json:"staging"`
+	Dead                   int                      `json:"dead"`
+	YesterdayTotal         int                      `json:"yesterday_total"`
+	AzureTotal             int                      `json:"azure_total"`
+	AzureEnabled           int                      `json:"azure_enabled"`
+	AzureAutoDisabled      int                      `json:"azure_auto_disabled"`
+	AzureManuallyDisabled  int                      `json:"azure_manually_disabled"`
+	AzureStaging           int                      `json:"azure_staging"`
+	AzureDead              int                      `json:"azure_dead"`
+	AzureProbed            int                      `json:"azure_probed"`
+	AzurePTU               int                      `json:"azure_ptu"`
+	AzureUnprobed          int                      `json:"azure_unprobed"`
+	AzureYesterdayTotal    int                      `json:"azure_yesterday_total"`
+	OpenAITotal            int                      `json:"openai_total"`
+	OpenAIEnabled          int                      `json:"openai_enabled"`
+	OpenAIAutoDisabled     int                      `json:"openai_auto_disabled"`
+	OpenAIManuallyDisabled int                      `json:"openai_manually_disabled"`
+	OpenAIStaging          int                      `json:"openai_staging"`
+	OpenAIDead             int                      `json:"openai_dead"`
+	OpenAIProbed           int                      `json:"openai_probed"`
+	OpenAIUnprobed         int                      `json:"openai_unprobed"`
+	OpenAIYesterdayTotal   int                      `json:"openai_yesterday_total"`
+	ByType                 []supplyChannelTypeStat  `json:"by_type"`
+	AzureTiers             []supplyAzureTierStat    `json:"azure_tiers"`
+	AzureRegions           []supplyAzureRegionStat  `json:"azure_regions"`
+	OpenAITiers            []supplyAzureTierStat    `json:"openai_tiers"`
+	Hourly                 []supplyTodayHourlyPoint `json:"hourly"`
 }
 
 type supplyCreatorStat struct {
@@ -175,6 +190,7 @@ type hubSupplyAnalyticsPayload struct {
 	BySource       []supplySourceStat      `json:"by_source"`
 	AzureTiers     []supplyAzureTierStat   `json:"azure_tiers"`
 	AzureRegions   []supplyAzureRegionStat `json:"azure_regions"`
+	OpenAITiers    []supplyAzureTierStat   `json:"openai_tiers"`
 	ByCreator      []supplyCreatorStat     `json:"by_creator"`
 	BanReasons     []supplyBanReasonStat   `json:"ban_reasons"`
 	LifecycleTrend []supplyLifecyclePoint  `json:"lifecycle_trend"`
@@ -189,6 +205,7 @@ type supplyChannelRow struct {
 	CreatedTime int64   `gorm:"column:created_time"`
 	UsedQuota   int64   `gorm:"column:used_quota"`
 	AzureMeta   *string `gorm:"column:azure_meta"`
+	OpenAIMeta  *string `gorm:"column:openai_meta"`
 	CreatorId   int     `gorm:"column:creator_id"`
 }
 
@@ -289,6 +306,7 @@ type hubDispatchAnalyticsPayload struct {
 }
 
 var supplyAzureTierOrder = []string{"PTU", "T6", "T5", "T4", "T3", "T2", "T1", "unprobed"}
+var supplyOpenAITierOrder = []string{"T5", "T4", "T3", "T2", "T1", "unprobed"}
 
 func parseAnalyticsDays(raw string, fallback, maxDays int) int {
 	if strings.TrimSpace(raw) == "" {
@@ -382,12 +400,14 @@ func GetHubSupplyAnalytics(c *gin.Context) {
 			ByType:       make([]supplyChannelTypeStat, 0),
 			AzureTiers:   make([]supplyAzureTierStat, 0),
 			AzureRegions: make([]supplyAzureRegionStat, 0),
+			OpenAITiers:  make([]supplyAzureTierStat, 0),
 			Hourly:       make([]supplyTodayHourlyPoint, analyticsHoursPerDay),
 		},
 		ByType:         make([]supplyChannelTypeStat, 0),
 		BySource:       make([]supplySourceStat, 0),
 		AzureTiers:     make([]supplyAzureTierStat, 0),
 		AzureRegions:   make([]supplyAzureRegionStat, 0),
+		OpenAITiers:    make([]supplyAzureTierStat, 0),
 		ByCreator:      make([]supplyCreatorStat, 0),
 		BanReasons:     make([]supplyBanReasonStat, 0),
 		LifecycleTrend: make([]supplyLifecyclePoint, days),
@@ -443,6 +463,8 @@ func GetHubSupplyAnalytics(c *gin.Context) {
 	sourceMap := make(map[string]*supplySourceStat)
 	tierMap := make(map[string]*supplyAzureTierStat)
 	todayTierMap := make(map[string]*supplyAzureTierStat)
+	openAITierMap := make(map[string]*supplyAzureTierStat)
+	todayOpenAITierMap := make(map[string]*supplyAzureTierStat)
 	regionMap := make(map[string]*supplyAzureRegionStat)
 	todayRegionMap := make(map[string]*supplyAzureRegionStat)
 	type creatorAccum struct {
@@ -475,6 +497,7 @@ func GetHubSupplyAnalytics(c *gin.Context) {
 		isAutoDisabled := !isDead && ch.Status == common.ChannelStatusAutoDisabled
 		isManuallyDisabled := !isDead && ch.Status == common.ChannelStatusManuallyDisabled
 		isAzure := ch.Type == constant.ChannelTypeAzure
+		isOpenAI := ch.Type == constant.ChannelTypeOpenAI
 
 		isToday := ch.CreatedTime >= todayStart && ch.CreatedTime < todayEnd
 		isYesterday := ch.CreatedTime >= yesterdayStart && ch.CreatedTime < todayStart
@@ -488,6 +511,8 @@ func GetHubSupplyAnalytics(c *gin.Context) {
 				if isAzure {
 					payload.LifecycleTrend[idx].AzureAdded++
 					payload.Summary.AzureAddedInWindow++
+				} else if isOpenAI {
+					payload.Summary.OpenAIAddedInWindow++
 				}
 			}
 		}
@@ -497,6 +522,9 @@ func GetHubSupplyAnalytics(c *gin.Context) {
 			if isAzure {
 				payload.Summary.AzureAddedYesterday++
 				payload.Today.AzureYesterdayTotal++
+			} else if isOpenAI {
+				payload.Summary.OpenAIAddedYesterday++
+				payload.Today.OpenAIYesterdayTotal++
 			}
 		}
 		if isToday {
@@ -784,6 +812,85 @@ func GetHubSupplyAnalytics(c *gin.Context) {
 					}
 				}
 			}
+		} else if isOpenAI {
+			payload.Summary.OpenAITotal++
+			quota := readChannelOpenAIQuota(ch.OpenAIMeta)
+			probed := quota.Tier > 0 || quota.HasTPM
+			if probed {
+				payload.Summary.OpenAIProbed++
+			}
+			if isToday {
+				payload.Summary.OpenAIAddedToday++
+				payload.Today.OpenAITotal++
+				if probed {
+					payload.Today.OpenAIProbed++
+				} else {
+					payload.Today.OpenAIUnprobed++
+				}
+				if isDead {
+					payload.Today.OpenAIDead++
+				} else if isEnabled {
+					payload.Today.OpenAIEnabled++
+					if isStaging {
+						payload.Today.OpenAIStaging++
+					}
+				} else if isAutoDisabled {
+					payload.Today.OpenAIAutoDisabled++
+				} else if isManuallyDisabled {
+					payload.Today.OpenAIManuallyDisabled++
+				}
+			}
+
+			label := "unprobed"
+			if quota.Tier > 0 {
+				label = "T" + strconv.Itoa(quota.Tier)
+			}
+			entry, exists := openAITierMap[label]
+			if !exists {
+				entry = &supplyAzureTierStat{Tier: label}
+				openAITierMap[label] = entry
+			}
+			entry.Total++
+			if isToday {
+				entry.AddedToday++
+			}
+			if isInWindow {
+				entry.AddedInWindow++
+			}
+			if isDead {
+				entry.Dead++
+			} else if isEnabled {
+				entry.Enabled++
+				if isStaging {
+					entry.Staging++
+				}
+			} else if isAutoDisabled {
+				entry.AutoDisabled++
+			} else if isManuallyDisabled {
+				entry.ManuallyDisabled++
+			}
+
+			if isToday {
+				todayEntry, exists := todayOpenAITierMap[label]
+				if !exists {
+					todayEntry = &supplyAzureTierStat{Tier: label}
+					todayOpenAITierMap[label] = todayEntry
+				}
+				todayEntry.Total++
+				todayEntry.AddedToday++
+				if isDead {
+					todayEntry.Dead++
+				} else if isEnabled {
+					todayEntry.Enabled++
+					if isStaging {
+						todayEntry.Staging++
+					}
+				} else if isAutoDisabled {
+					todayEntry.AutoDisabled++
+				} else if isManuallyDisabled {
+					todayEntry.ManuallyDisabled++
+				}
+			}
 		}
 	}
 
@@ -829,6 +936,14 @@ func GetHubSupplyAnalytics(c *gin.Context) {
 		}
 		if stat, ok := todayTierMap[label]; ok && stat.Total > 0 {
 			payload.Today.AzureTiers = append(payload.Today.AzureTiers, *stat)
+		}
+	}
+	for _, label := range supplyOpenAITierOrder {
+		if stat, ok := openAITierMap[label]; ok && stat.Total > 0 {
+			payload.OpenAITiers = append(payload.OpenAITiers, *stat)
+		}
+		if stat, ok := todayOpenAITierMap[label]; ok && stat.Total > 0 {
+			payload.Today.OpenAITiers = append(payload.Today.OpenAITiers, *stat)
 		}
 	}
 

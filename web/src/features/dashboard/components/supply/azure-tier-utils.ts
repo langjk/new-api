@@ -21,6 +21,7 @@ import type { TFunction } from 'i18next'
 import { formatNumber } from '@/lib/format'
 
 export type AzureTierFilterValue = '1' | '2' | '3' | '4' | '5' | '6' | 'ptu'
+export type OpenAITierFilterValue = '1' | '2' | '3' | '4' | '5'
 
 export function getAzureTierBadgeVariant(
   tier: string
@@ -45,6 +46,17 @@ export function getAzureTierFilterValue(
   if (tier === 'T4') return '4'
   if (tier === 'T5') return '5'
   if (tier === 'T6') return '6'
+  return null
+}
+
+export function getOpenAITierFilterValue(
+  tier: string
+): OpenAITierFilterValue | null {
+  if (tier === 'T1') return '1'
+  if (tier === 'T2') return '2'
+  if (tier === 'T3') return '3'
+  if (tier === 'T4') return '4'
+  if (tier === 'T5') return '5'
   return null
 }
 

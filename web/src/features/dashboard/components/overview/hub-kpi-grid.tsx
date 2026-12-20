@@ -104,6 +104,8 @@ export function HubKpiGrid(props: HubKpiGridProps) {
   const manualDisabledCount = channels?.manually_disabled ?? 0
   const azureTotal = channels?.azure_total ?? 0
   const azureProbed = channels?.azure_probed ?? 0
+  const openaiTotal = channels?.openai_total ?? 0
+  const openaiProbed = channels?.openai_probed ?? 0
   const addedToday = channels?.added_today ?? 0
   const azureAddedToday = channels?.azure_added_today ?? 0
 
@@ -226,15 +228,29 @@ export function HubKpiGrid(props: HubKpiGridProps) {
               'Currently enabled channels out of all channels in the hub. Sub-metrics show today’s new uploads and auto-disabled channels needing attention.'
             )}
             value={enabledTotalValue}
-            description={t(
-              'Azure probed: {{probed}}/{{total}} · Pending: {{staging}} · Dead: {{dead}}',
-              {
-                probed: formatNumber(azureProbed, locale),
-                total: formatNumber(azureTotal, locale),
-                staging: formatNumber(stagingCount, locale),
-                dead: formatNumber(deadCount, locale),
-              }
-            )}
+            description={
+              openaiTotal > 0
+                ? t(
+                    'Azure probed: {{probed}}/{{total}} · OpenAI probed: {{openaiProbed}}/{{openaiTotal}} · Pending: {{staging}} · Dead: {{dead}}',
+                    {
+                      probed: formatNumber(azureProbed, locale),
+                      total: formatNumber(azureTotal, locale),
+                      openaiProbed: formatNumber(openaiProbed, locale),
+                      openaiTotal: formatNumber(openaiTotal, locale),
+                      staging: formatNumber(stagingCount, locale),
+                      dead: formatNumber(deadCount, locale),
+                    }
+                  )
+                : t(
+                    'Azure probed: {{probed}}/{{total}} · Pending: {{staging}} · Dead: {{dead}}',
+                    {
+                      probed: formatNumber(azureProbed, locale),
+                      total: formatNumber(azureTotal, locale),
+                      staging: formatNumber(stagingCount, locale),
+                      dead: formatNumber(deadCount, locale),
+                    }
+                  )
+            }
             icon={RadioTower}
             tone='accent-1'
             iconTone='chart-1'
