@@ -730,7 +730,7 @@ func (r *Runner) Rescan(cfg model.DispatchConfig) error {
 			if !allowedSet[[2]string{br.Downstream, br.DownstreamGroup}] {
 				continue
 			}
-			filterRes := cfg.FilterModelsForDownstream(br.Downstream, ch.Type, ch.Models)
+			filterRes := cfg.FilterModelsForDownstream(br.Downstream, effectiveDownstreamChannelType(ch.Type, ch.Models), ch.Models)
 			if !filterRes.Applied || len(filterRes.AllowedModels) > 0 {
 				if _, err := model.UnblockDispatchMapping(ch.Id, br.Downstream, br.DownstreamGroup); err != nil {
 					return err
@@ -1133,7 +1133,7 @@ func (r *Runner) deliverCreate(ctx context.Context, cfg model.DispatchConfig, ds
 		recordOutcome(model.DispatchPushEventRetry, model.DispatchPushStatusRetry, msg, due)
 	}
 
-	filterRes := cfg.FilterModelsForDownstream(item.Downstream, row.Type, row.Models)
+	filterRes := cfg.FilterModelsForDownstream(item.Downstream, effectiveDownstreamChannelType(row.Type, row.Models), row.Models)
 	if filterRes.Applied {
 		whitelistSummary = map[string]any{
 			"source":          filterRes.Source,
@@ -1308,7 +1308,7 @@ func (r *Runner) deliverCreate(ctx context.Context, cfg model.DispatchConfig, ds
 			recordOutcome(model.DispatchPushEventExhausted, model.DispatchPushStatusFailed, msg, 0)
 			return
 		}
-		latestFilter := cfg.FilterModelsForDownstream(item.Downstream, current.Type, current.Models)
+		latestFilter := cfg.FilterModelsForDownstream(item.Downstream, effectiveDownstreamChannelType(current.Type, current.Models), current.Models)
 		if latestFilter.Applied && len(latestFilter.AllowedModels) == 0 {
 			stage = "复核模型白名单"
 			whitelistSummary = map[string]any{

@@ -358,6 +358,69 @@ func TestNoahAzureDeliveryPriorityAndWeightOverride(t *testing.T) {
 	})
 }
 
+func TestBuildPayloadAzureClaudeToAnthropic(t *testing.T) {
+	strPtr := func(s string) *string { return &s }
+
+	t.Run("pure claude azure channel transforms to anthropic type with /anthropic base_url and empty other", func(t *testing.T) {
+		ch := &model.Channel{
+			Id:      99395,
+			Type:    constant.ChannelTypeAzure,
+			Name:    "az-claude-1221",
+			Key:     "sk-az-claude",
+			Models:  "claude-opus-5,claude-opus-5-5",
+			BaseURL: strPtr("https://hghg32366.services.ai.azure.com/"),
+			Other:   "2025-04-01-preview",
+		}
+		assert.Equal(t, constant.ChannelTypeAnthropic, effectiveDownstreamChannelType(ch.Type, ch.Models))
+
+		payload, err := BuildPayload(ch, "azure", BuildPayloadOptions{OverrideName: "mang-fy-test"})
+		require.NoError(t, err)
+		chMap := payload["channel"].(map[string]any)
+		assert.Equal(t, constant.ChannelTypeAnthropic, chMap["type"])
+		assert.Equal(t, "https://hghg32366.services.ai.azure.com/anthropic", chMap["base_url"])
+		assert.Equal(t, "", chMap["other"])
+	})
+
+	t.Run("does not duplicate existing /anthropic suffix", func(t *testing.T) {
+		ch := &model.Channel{
+			Id:      99396,
+			Type:    constant.ChannelTypeAzure,
+			Name:    "az-claude-existing-path",
+			Key:     "sk-az-claude",
+			Models:  "claude-sonnet-5",
+			BaseURL: strPtr("https://kepo.services.ai.azure.com/anthropic/"),
+			Other:   "2025-04-01-preview",
+		}
+		payload, err := BuildPayload(ch, "azure", BuildPayloadOptions{})
+		require.NoError(t, err)
+		chMap := payload["channel"].(map[string]any)
+		assert.Equal(t, constant.ChannelTypeAnthropic, chMap["type"])
+		assert.Equal(t, "https://kepo.services.ai.azure.com/anthropic", chMap["base_url"])
+		assert.Equal(t, "", chMap["other"])
+	})
+
+	t.Run("non-pure-claude or gpt azure channels stay type azure", func(t *testing.T) {
+		for _, models := range []string{"gpt-5,gpt-4o", "gpt-5,claude-opus-5", ""} {
+			ch := &model.Channel{
+				Id:      99397,
+				Type:    constant.ChannelTypeAzure,
+				Name:    "az-gpt",
+				Key:     "sk-az-gpt",
+				Models:  models,
+				BaseURL: strPtr("https://demo.openai.azure.com"),
+				Other:   "2025-04-01-preview",
+			}
+			assert.Equal(t, constant.ChannelTypeAzure, effectiveDownstreamChannelType(ch.Type, ch.Models))
+			payload, err := BuildPayload(ch, "azure_eastus2", BuildPayloadOptions{})
+			require.NoError(t, err)
+			chMap := payload["channel"].(map[string]any)
+			assert.Equal(t, constant.ChannelTypeAzure, chMap["type"])
+			assert.Equal(t, "https://demo.openai.azure.com", chMap["base_url"])
+			assert.Equal(t, "2025-04-01-preview", chMap["other"])
+		}
+	})
+}
+
 func TestRunnerEndToEndDeliveryRepushBindingAndHealthLinkage(t *testing.T) {
 	setupDispatcherTestDB(t)
 	oldKeywords := operation_setting.AutomaticDisableKeywords

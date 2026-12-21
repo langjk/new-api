@@ -184,6 +184,42 @@ func ptrIntValue(p *int) int {
 	return *p
 }
 
+func isAzureClaudeChannel(channelType int, models string) bool {
+	if channelType != constant.ChannelTypeAzure {
+		return false
+	}
+	hasModel := false
+	for part := range strings.SplitSeq(models, ",") {
+		m := strings.ToLower(strings.TrimSpace(part))
+		if m == "" {
+			continue
+		}
+		hasModel = true
+		if !strings.HasPrefix(m, "claude-") {
+			return false
+		}
+	}
+	return hasModel
+}
+
+func effectiveDownstreamChannelType(channelType int, models string) int {
+	if isAzureClaudeChannel(channelType, models) {
+		return constant.ChannelTypeAnthropic
+	}
+	return channelType
+}
+
+func ensureAnthropicBaseURL(raw string) string {
+	trimmed := strings.TrimRight(strings.TrimSpace(raw), "/")
+	if trimmed == "" {
+		return ""
+	}
+	if strings.HasSuffix(strings.ToLower(trimmed), "/anthropic") {
+		return trimmed
+	}
+	return trimmed + "/anthropic"
+}
+
 func isNoahAzureDelivery(downstream string, downstreamGroup string, channelType int) bool {
 	if downstream != "noahgrape" {
 		return false
@@ -255,8 +291,17 @@ func BuildPayload(row *model.Channel, downstreamGroup string, opts BuildPayloadO
 		}
 	}
 
+	channelType := row.Type
+	baseURL := ptrStringValue(row.BaseURL)
+	other := row.Other
+	if isAzureClaudeChannel(row.Type, row.Models) {
+		channelType = constant.ChannelTypeAnthropic
+		baseURL = ensureAnthropicBaseURL(baseURL)
+		other = ""
+	}
+
 	channelMap := map[string]any{
-		"type":                row.Type,
+		"type":                channelType,
 		"key":                 row.Key,
 		"name":                name,
 		"models":              modelsField,
@@ -266,8 +311,8 @@ func BuildPayload(row *model.Channel, downstreamGroup string, opts BuildPayloadO
 		"weight":              weight,
 		"auto_ban":            ptrIntValue(row.AutoBan),
 		"max_input_tokens":    0,
-		"base_url":            ptrStringValue(row.BaseURL),
-		"other":               row.Other,
+		"base_url":            baseURL,
+		"other":               other,
 		"model_mapping":       modelMappingField,
 		"status_code_mapping": ptrStringValue(row.StatusCodeMapping),
 		"param_override":      ptrStringValue(row.ParamOverride),
