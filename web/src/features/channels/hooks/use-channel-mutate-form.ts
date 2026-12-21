@@ -35,6 +35,7 @@ import { ERROR_MESSAGES, SUCCESS_MESSAGES } from '../constants'
 import {
   transformFormDataToCreatePayload,
   transformFormDataToUpdatePayload,
+  type ChannelDefaultModelsMap,
   type ChannelFormValues,
 } from '../lib'
 import type { Channel } from '../types'
@@ -43,6 +44,7 @@ type UseChannelMutateFormParams = {
   currentRow?: Channel | null
   isEditing: boolean
   isMultiKeyChannel: boolean
+  defaultModelsMap?: ChannelDefaultModelsMap
   onSuccess: () => void
 }
 
@@ -83,7 +85,8 @@ export function useChannelMutateForm(props: UseChannelMutateFormParams) {
       if (props.isEditing && props.currentRow) {
         const payload = transformFormDataToUpdatePayload(
           data,
-          props.currentRow.id
+          props.currentRow.id,
+          props.defaultModelsMap
         )
         if (!data.key?.trim()) {
           delete payload.key
@@ -121,7 +124,10 @@ export function useChannelMutateForm(props: UseChannelMutateFormParams) {
         return { messageKey: SUCCESS_MESSAGES.UPDATED }
       }
 
-      const payload = transformFormDataToCreatePayload(data)
+      const payload = transformFormDataToCreatePayload(
+        data,
+        props.defaultModelsMap
+      )
       const response = await createChannel(payload)
       if (!response.success) {
         throw createServerError(response, t(ERROR_MESSAGES.CREATE_FAILED))

@@ -135,6 +135,7 @@ import {
   getChannel,
   getChannelCreatePolicy,
   getChannelDefaultBaseURLs,
+  getChannelDefaultModels,
   getGroups,
   getPrefillGroups,
   getTaskPluginOptions,
@@ -172,7 +173,7 @@ import {
   AZURE_DEFAULT_API_VERSION,
   CHANNEL_FORM_DEFAULT_VALUES,
   CHANNEL_TYPE_ADVANCED_CUSTOM,
-  channelFormSchema,
+  createChannelFormSchema,
   channelsQueryKeys,
   getAdvancedCustomStats,
   transformChannelToFormDefaults,
@@ -595,6 +596,19 @@ export function ChannelMutateDrawer({
     staleTime: 5 * 60 * 1000,
   })
 
+  const { data: defaultModelsData } = useQuery({
+    queryKey: channelsQueryKeys.defaultModels(),
+    // Optional hints must not trigger the global error-page redirect.
+    queryFn: () => getChannelDefaultModels().catch(() => null),
+    enabled: open,
+    staleTime: 5 * 60 * 1000,
+  })
+  const activeDefaultModels = defaultModelsData ?? undefined
+  const activeChannelFormSchema = useMemo(
+    () => createChannelFormSchema(activeDefaultModels),
+    [activeDefaultModels]
+  )
+
   const { data: createPolicyData } = useQuery({
     queryKey: channelsQueryKeys.createPolicy(),
     queryFn: () => getChannelCreatePolicy().catch(() => null),
@@ -656,7 +670,7 @@ export function ChannelMutateDrawer({
 
   // Form setup
   const form = useForm<ChannelFormValues>({
-    resolver: zodResolver(channelFormSchema),
+    resolver: zodResolver(activeChannelFormSchema),
     defaultValues: CHANNEL_FORM_DEFAULT_VALUES,
   })
 
@@ -678,7 +692,10 @@ export function ChannelMutateDrawer({
     isNonRootRestricted && currentProviderPolicy?.base_url_mode === 'forbidden'
   const baseUrlRequiredForNonRoot =
     isNonRootRestricted && currentProviderPolicy?.base_url_mode === 'required'
-  const defaultChannelModels = getDefaultChannelModels(currentType)
+  const defaultChannelModels = getDefaultChannelModels(
+    currentType,
+    activeDefaultModels
+  )
   const baseUrlPlaceholder = [CHANNEL_TYPE_VLLM, CHANNEL_TYPE_SGLANG].includes(
     currentType
   )
@@ -1055,7 +1072,8 @@ export function ChannelMutateDrawer({
     formValues,
     formErrors,
     isEditing || pluginLogin,
-    boundTaskPlugin
+    boundTaskPlugin,
+    activeDefaultModels
   )
 
   // Extract redirect models from model_mapping (target values)
@@ -1802,6 +1820,7 @@ export function ChannelMutateDrawer({
     currentRow,
     isEditing,
     isMultiKeyChannel,
+    defaultModelsMap: activeDefaultModels,
     onSuccess: handleSuccess,
   })
 

@@ -27,6 +27,7 @@ import type { OperationsSettings } from '../types'
 import { createSectionRegistry } from '../utils/section-registry'
 import { AzureDispatchRulesSection } from './azure-dispatch-rules'
 import { AzureTierSection } from './azure-tier-section'
+import { ChannelDefaultModelsSection } from './channel-default-models-section'
 import { DispatcherSection } from './dispatcher-section'
 import { OpenAITierSection } from './openai-tier-section'
 import { ProxyPoolSection } from './proxy-pool-section'
@@ -56,6 +57,18 @@ const OPERATIONS_SECTIONS = [
     id: 'proxy-pool',
     titleKey: 'Channel proxy pool',
     build: (_settings: OperationsSettings) => <ProxyPoolSection />,
+  },
+  {
+    id: 'channel-default-models',
+    titleKey: 'Channel default models',
+    build: (settings: OperationsSettings) => (
+      <ChannelDefaultModelsSection
+        defaultValues={{
+          'channel_default_models.models':
+            settings['channel_default_models.models'],
+        }}
+      />
+    ),
   },
   {
     id: 'behavior',

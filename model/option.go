@@ -293,6 +293,9 @@ func validateOptionValue(key string, value string) error {
 	if err := system_setting.ValidateChannelCreatePolicyOption(key, value); err != nil {
 		return err
 	}
+	if err := system_setting.ValidateChannelDefaultModelsOption(key, value); err != nil {
+		return err
+	}
 	switch key {
 	case "QuotaPerUnit", "USDExchangeRate":
 		v, err := strconv.ParseFloat(strings.TrimSpace(value), 64)

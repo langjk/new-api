@@ -132,6 +132,7 @@ var channelPermissionRoutes = []permissionRoute{
 	{method: http.MethodGet, path: "/sync-logs", permission: authz.ChannelRead, handler: controller.GetDispatcherChannelSyncLogs},
 	{method: http.MethodGet, path: "/models", permission: authz.ChannelRead, handler: controller.ChannelListModels},
 	{method: http.MethodGet, path: "/default_base_urls", permission: authz.ChannelRead, handler: controller.GetChannelDefaultBaseURLs},
+	{method: http.MethodGet, path: "/default_models", permission: authz.ChannelRead, handler: controller.GetChannelDefaultModels},
 	{method: http.MethodGet, path: "/create_policy", permission: authz.ChannelRead, handler: controller.GetChannelCreatePolicy},
 	{method: http.MethodGet, path: "/models_enabled", permission: authz.ChannelRead, handler: controller.EnabledListModels},
 	{method: http.MethodGet, path: "/ops", permission: authz.ChannelRead, handler: controller.GetChannelOps},

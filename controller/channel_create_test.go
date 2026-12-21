@@ -14,6 +14,7 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/setting/system_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -329,27 +330,35 @@ func TestAnthropicBlankModelsUseDefaults(t *testing.T) {
 }
 
 func TestGPTChannelModelDefaults(t *testing.T) {
-	assert.NotContains(t, strings.Split(defaultGPTChannelModels, ","), "gpt-5")
+	prev := system_setting.GetChannelDefaultModelsSetting()
+	t.Cleanup(func() { system_setting.SetChannelDefaultModelsSetting(prev) })
+	system_setting.SetChannelDefaultModelsSetting(system_setting.DefaultChannelDefaultModels())
+
+	assert.NotContains(t, strings.Split(system_setting.DefaultOpenAIChannelModels, ","), "gpt-5")
 	for _, models := range []string{"", "  ", "custom-gpt"} {
 		channel := &model.Channel{Type: 1, Key: "test-key", Models: models, Group: "default"}
 		require.NoError(t, validateChannel(channel, true))
 		if models == "custom-gpt" {
 			assert.Equal(t, models, channel.Models)
 		} else {
-			assert.Equal(t, defaultGPTChannelModels, channel.Models)
+			assert.Equal(t, system_setting.DefaultOpenAIChannelModels, channel.Models)
 		}
 	}
 }
 
 func TestGPTChannelUpdateModelDefaults(t *testing.T) {
+	prev := system_setting.GetChannelDefaultModelsSetting()
+	t.Cleanup(func() { system_setting.SetChannelDefaultModelsSetting(prev) })
+	system_setting.SetChannelDefaultModelsSetting(system_setting.DefaultChannelDefaultModels())
+
 	for _, tc := range []struct {
 		name   string
 		fields string
 		want   string
 	}{
 		{"omitted", "", "existing-model"},
-		{"blank with inferred type", `,"models":" "`, defaultGPTChannelModels},
-		{"blank with explicit type", `,"models":"","type":1`, defaultGPTChannelModels},
+		{"blank with inferred type", `,"models":" "`, system_setting.DefaultOpenAIChannelModels},
+		{"blank with explicit type", `,"models":"","type":1`, system_setting.DefaultOpenAIChannelModels},
 		{"custom", `,"models":"custom-model"`, "custom-model"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -363,6 +372,54 @@ func TestGPTChannelUpdateModelDefaults(t *testing.T) {
 			assert.Equal(t, tc.want, stored.Models)
 		})
 	}
+}
+
+func TestChannelDefaultModelsConfigurable(t *testing.T) {
+	prev := system_setting.GetChannelDefaultModelsSetting()
+	t.Cleanup(func() { system_setting.SetChannelDefaultModelsSetting(prev) })
+	setupChannelCreateTest(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.Option{}))
+	prevOptionMap := common.OptionMap
+	common.OptionMap = make(map[string]string)
+	t.Cleanup(func() { common.OptionMap = prevOptionMap })
+
+	assert.Error(t, system_setting.ValidateChannelDefaultModelsOption(system_setting.ChannelDefaultModelsKey, "not-json"))
+	assert.Error(t, system_setting.ValidateChannelDefaultModelsOption(system_setting.ChannelDefaultModelsKey, "null"))
+	assert.Error(t, system_setting.ValidateChannelDefaultModelsOption(system_setting.ChannelDefaultModelsKey, `{"999999":["gpt-5.1"]}`))
+	assert.Error(t, system_setting.ValidateChannelDefaultModelsOption(system_setting.ChannelDefaultModelsKey, `{"01":["gpt-5.1"]}`))
+	assert.Error(t, system_setting.ValidateChannelDefaultModelsOption(system_setting.ChannelDefaultModelsKey, `{"1":["bad model"]}`))
+	assert.NoError(t, system_setting.ValidateChannelDefaultModelsOption(system_setting.ChannelDefaultModelsKey, `{}`))
+
+	require.NoError(t, model.UpdateOption(
+		system_setting.ChannelDefaultModelsKey,
+		`{"1":[" gpt-5.4 ","gpt-5.4-mini","gpt-5.4",""],"24":["gemini-2.5-pro"]}`,
+	))
+
+	gin.SetMode(gin.TestMode)
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = httptest.NewRequest(http.MethodGet, "/api/channel/default_models", nil)
+	GetChannelDefaultModels(c)
+	require.Equal(t, http.StatusOK, rec.Code)
+
+	var resp struct {
+		Success bool           `json:"success"`
+		Data    map[int]string `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(rec.Body.Bytes(), &resp))
+	require.True(t, resp.Success)
+	assert.Equal(t, map[int]string{
+		constant.ChannelTypeOpenAI: "gpt-5.4,gpt-5.4-mini",
+		constant.ChannelTypeGemini: "gemini-2.5-pro",
+	}, resp.Data)
+
+	openaiChannel := &model.Channel{Type: constant.ChannelTypeOpenAI, Key: "test-key", Models: "", Group: "default"}
+	require.NoError(t, validateChannel(openaiChannel, true))
+	assert.Equal(t, "gpt-5.4,gpt-5.4-mini", openaiChannel.Models)
+
+	anthropicChannel := &model.Channel{Type: constant.ChannelTypeAnthropic, Key: "test-key", Models: "", Group: "default"}
+	require.NoError(t, validateChannel(anthropicChannel, true))
+	assert.Equal(t, "", anthropicChannel.Models)
 }
 
 func TestRejectUnregisteredChannelGroup(t *testing.T) {

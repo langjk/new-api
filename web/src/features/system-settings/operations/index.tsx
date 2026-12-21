@@ -16,6 +16,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import { DEFAULT_CHANNEL_DEFAULT_MODELS_JSON } from '@/features/channels/lib/channel-form'
 import { useStatus } from '@/hooks/use-status'
 
 import { SettingsPage } from '../components/settings-page'
@@ -64,6 +65,7 @@ const defaultOperationsSettings: OperationsSettings = {
   'perf_metrics_setting.flush_interval': 5,
   'perf_metrics_setting.bucket_time': 'hour',
   'perf_metrics_setting.retention_days': 0,
+  'channel_default_models.models': DEFAULT_CHANNEL_DEFAULT_MODELS_JSON,
 }
 
 export function OperationsSettings() {

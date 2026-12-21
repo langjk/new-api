@@ -245,6 +245,16 @@ export async function getChannelDefaultBaseURLs(): Promise<
   return requireServerSuccess(response.data).data
 }
 
+export async function getChannelDefaultModels(): Promise<
+  Partial<Record<number, string>>
+> {
+  const response = await api.get<{
+    success: boolean
+    data: Partial<Record<number, string>>
+  }>('/api/channel/default_models')
+  return requireServerSuccess(response.data).data
+}
+
 export async function getChannelCreatePolicy(): Promise<ChannelCreatePolicy> {
   const response = await api.get<{
     success: boolean
