@@ -1274,6 +1274,11 @@ func (r *Runner) deliverCreate(ctx context.Context, cfg model.DispatchConfig, ds
 			}
 		} else {
 			delete(settingOverrides, "proxy")
+			if item.Downstream == "noahgrape" {
+				emptyProxy := ""
+				expectedProxy = &emptyProxy
+				clearProxy = true
+			}
 		}
 
 		overridePriority, overrideWeight := noahAzureDeliveryOverrides(item.Downstream, item.DownstreamGroup, row.Type, row.AzureMeta)

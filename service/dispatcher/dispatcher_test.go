@@ -356,6 +356,95 @@ func TestNoahAzureDeliveryPriorityAndWeightOverride(t *testing.T) {
 		assert.Equal(t, int64(0), got["sk-ant-test|man:azure"].Priority)
 		assert.Equal(t, uint(0), got["sk-ant-test|man:azure"].Weight)
 	})
+
+	t.Run("runner strips master setting proxy for noahgrape openai deliveries", func(t *testing.T) {
+		setupDispatcherTestDB(t)
+		ratio_setting.UpdateGroupRatioByJSONString(`{"default":1,"noahgrape-openai":1}`)
+
+		var mu sync.Mutex
+		var capturedSettings []string
+		handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			defer mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/api/channel/search":
+				raw, _ := common.Marshal(map[string]any{"success": true, "data": map[string]any{"items": []any{}, "total": 0}})
+				_, _ = w.Write(raw)
+			case r.Method == http.MethodPost && r.URL.Path == "/api/channel/":
+				var body struct {
+					Channel struct {
+						Setting string `json:"setting"`
+					} `json:"channel"`
+				}
+				require.NoError(t, common.DecodeJson(r.Body, &body))
+				capturedSettings = append(capturedSettings, body.Channel.Setting)
+				raw, _ := common.Marshal(map[string]any{"success": true, "data": map[string]any{"id": 901}})
+				_, _ = w.Write(raw)
+			default:
+				http.NotFound(w, r)
+			}
+		})
+
+		cfg := model.DefaultDispatchConfig()
+		cfg.Enabled = true
+		cfg.RoutePrefixes = map[string]string{"noahgrape": "noahgrape"}
+		cfg.Downstreams = []model.DispatchDownstreamConfig{
+			{Name: "noahgrape", BaseURL: "http://mock-noahgrape.local", AuthMode: "token", Token: "t-noah", UserID: "1", SendUserHeader: true, Enabled: true, StatisticsMode: "none"},
+		}
+		savedCfg, err := model.SaveDispatchConfig(cfg, false)
+		require.NoError(t, err)
+		require.NoError(t, model.DB.Create(&model.User{Id: 3, Username: "hj", Password: "p", AffCode: "a", Remark: "hj"}).Error)
+
+		runner := NewRunner()
+		defer runner.closeClients()
+		runner.clients["noahgrape"] = &DownstreamClient{
+			baseURL:        "http://mock-noahgrape.local",
+			authMode:       "token",
+			token:          "tok",
+			userID:         "1",
+			sendUserHeader: true,
+			httpClient: &http.Client{
+				Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+					rec := httptest.NewRecorder()
+					handler.ServeHTTP(rec, req)
+					resp := rec.Result()
+					if resp.Body == nil {
+						resp.Body = io.NopCloser(bytes.NewReader(nil))
+					}
+					return resp, nil
+				}),
+			},
+		}
+		require.NoError(t, runner.ensureInitialized())
+
+		proxySetting := `{"proxy":"socks5://user:pass@1.2.3.4:1080","force_format":true}`
+		oaiCh := model.Channel{
+			CreatorId: 3,
+			Type:      constant.ChannelTypeOpenAI,
+			Status:    common.ChannelStatusEnabled,
+			Name:      "oai-with-proxy",
+			Key:       "sk-oai-proxy",
+			Models:    "gpt-5.4",
+			Group:     "default",
+			Setting:   &proxySetting,
+		}
+		require.NoError(t, model.DB.Create(&oaiCh).Error)
+
+		ctx := context.Background()
+		require.NoError(t, runner.Tick(ctx, savedCfg))
+		require.NoError(t, model.DB.Model(&model.Channel{}).Where("id = ?", oaiCh.Id).Update("group", "default,noahgrape-openai").Error)
+		require.NoError(t, runner.Tick(ctx, savedCfg))
+
+		mu.Lock()
+		defer mu.Unlock()
+		require.Len(t, capturedSettings, 1)
+		var sent map[string]any
+		require.NoError(t, common.UnmarshalJsonStr(capturedSettings[0], &sent))
+		assert.NotContains(t, sent, "proxy")
+		assert.NotContains(t, sent, "mode")
+		assert.Equal(t, true, sent["force_format"])
+	})
 }
 
 func TestBuildPayloadAzureClaudeToAnthropic(t *testing.T) {
