@@ -212,11 +212,11 @@ func TestSubmittedCredentialsAreRejected(t *testing.T) {
 
 	response, raw = update(`"type":1`)
 	assert.False(t, response.Success, raw)
-	assert.Equal(t, "Replace the plugin credentials in the key before changing the channel type or plugin", response.Message)
+	assert.Equal(t, "Provider plugin binding and URL configuration cannot be changed after channel creation", response.Message)
 
 	response, raw = update(`"setting":"{\"task_plugin_key\":\"another\"}"`)
 	assert.False(t, response.Success, raw)
-	assert.Equal(t, "Replace the plugin credentials in the key before changing the channel type or plugin", response.Message)
+	assert.Equal(t, "Provider plugin binding and URL configuration cannot be changed after channel creation", response.Message)
 
 	response, raw = update(fmt.Sprintf(`"key":%q,"models":"m,n"`, stored))
 	assert.True(t, response.Success, raw, "the stored credential may be sent back unchanged")
@@ -1010,6 +1010,12 @@ func TestKeylessPluginCreationKeepsOwnerAndDispatchRules(t *testing.T) {
 	for _, tc := range []struct{ user, role int }{{1, common.RoleRootUser}, {2, common.RoleAdminUser}} {
 		body := `{"mode":"single","channel":{"type":61,"name":"keyless","creator_id":999,"models":"m","group":"default","dispatch_info":"{\"forged\":true}","base_url":"https://saved.example","setting":"{\"task_plugin_key\":\"ctl-keyless-owner\"}"}}`
 		response, raw := callChannelAPIAs(t, tc.user, tc.role, "session", AddChannel, http.MethodPost, "/api/channel", body)
+		if tc.role < common.RoleRootUser {
+			// Settings, and with them the plugin binding, are server-only for suppliers.
+			assert.False(t, response.Success, raw)
+			assert.Equal(t, "task plugin key is required", response.Message)
+			continue
+		}
 		require.True(t, response.Success, raw)
 		var data struct {
 			IDs []int `json:"ids"`

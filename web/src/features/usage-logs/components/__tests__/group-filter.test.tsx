@@ -149,8 +149,8 @@ it('loads personal groups and filters choices without submitting until Search', 
   expect(api.get).not.toHaveBeenCalledWith('/api/group/')
 })
 
-it('loads all groups in the administrator view', async () => {
-  useAuthStore.getState().auth.setUser({ id: 1, username: 'admin', role: 10 })
+it('loads all groups in the root view', async () => {
+  useAuthStore.getState().auth.setUser({ id: 1, username: 'root', role: 100 })
   await renderFilter()
   await userEvent.click(screen.getByRole('combobox', { name: 'Group' }))
   expect(await screen.findByRole('option', { name: 'premium' })).toBeVisible()
@@ -269,7 +269,7 @@ it('lets mobile users select a long group name inside the filter drawer and subm
   )
 })
 
-it.each([1, 10])(
+it.each([1, 100])(
   'excludes only auto from group choices for role %s',
   async (role) => {
     useAuthStore.getState().auth.setUser({ id: 1, username: 'viewer', role })

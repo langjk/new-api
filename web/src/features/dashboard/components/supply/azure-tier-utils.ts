@@ -68,7 +68,7 @@ export function formatPercent(part: number, total: number): number {
 export function formatYesterdayDelta(
   todayCount: number,
   yesterdayCount: number,
-  locale: string,
+  locale: string | undefined,
   t: TFunction
 ): string {
   const diff = todayCount - yesterdayCount

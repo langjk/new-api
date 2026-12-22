@@ -20,6 +20,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -41,8 +42,13 @@ import (
 	"gorm.io/gorm/logger"
 )
 
+// securityEnrollmentClient gives every test its own client address: failure
+// audits are written at most 20 times a minute per address.
+var securityEnrollmentClient atomic.Uint32
+
 func setupSecurityEnrollmentTest(t *testing.T) (*model.User, service.AuthIdentity) {
 	t.Helper()
+	securityEnrollmentClient.Add(1)
 	require.NoError(t, i18n.Init())
 	gin.SetMode(gin.TestMode)
 	previousDB, previousLogDB := model.DB, model.LOG_DB
@@ -121,6 +127,8 @@ func securityEnrollmentRequest(method, path, body, proof string, identity servic
 	c.Request = httptest.NewRequest(method, path, strings.NewReader(body))
 	c.Request.Header.Set("Content-Type", "application/json")
 	c.Request.Header.Set("X-Security-Proof", proof)
+	client := securityEnrollmentClient.Load()
+	c.Request.RemoteAddr = fmt.Sprintf("10.0.%d.%d:1234", client>>8&0xff, client&0xff)
 	c.Set("id", identity.UserID)
 	c.Set("role", common.RoleCommonUser)
 	c.Set("session_id", identity.SessionID)

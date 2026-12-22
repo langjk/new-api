@@ -357,7 +357,11 @@ describe('dashboard sidebar entry', () => {
     const entry = await dashboardEntryFor(ROLE.ADMIN)
     expect(entry).toMatchObject({
       url: '/dashboard/totals',
-      activeUrls: ['/dashboard/supply'],
+      activeUrls: [
+        '/dashboard/settlements',
+        '/dashboard/statements',
+        '/dashboard/supply',
+      ],
     })
   })
 
@@ -366,6 +370,8 @@ describe('dashboard sidebar entry', () => {
     expect(entry).toMatchObject({
       url: '/dashboard/totals',
       activeUrls: [
+        '/dashboard/settlements',
+        '/dashboard/statements',
         '/dashboard/supply',
         '/dashboard/downstreams',
         '/dashboard/operations',

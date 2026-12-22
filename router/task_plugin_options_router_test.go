@@ -25,9 +25,15 @@ func TestGetTaskPluginOptionsAdminForbiddenRootAllowed(t *testing.T) {
 	sqlDB, err := db.DB()
 	require.NoError(t, err)
 	sqlDB.SetMaxOpenConns(1)
-	require.NoError(t, db.AutoMigrate(&model.CasbinRule{}, &model.AuthzRole{}))
+	require.NoError(t, db.AutoMigrate(&model.CasbinRule{}, &model.AuthzRole{}, &model.User{}, &model.AuditLog{}))
 	require.NoError(t, authz.Init(db))
-	t.Cleanup(func() { common.IsMasterNode = wasMaster })
+	// A denied request is audited, which reads the user and writes the log.
+	oldDB, oldLogDB, oldRedis := model.DB, model.LOG_DB, common.RedisEnabled
+	model.DB, model.LOG_DB, common.RedisEnabled = db, db, false
+	t.Cleanup(func() {
+		common.IsMasterNode = wasMaster
+		model.DB, model.LOG_DB, common.RedisEnabled = oldDB, oldLogDB, oldRedis
+	})
 
 	gin.SetMode(gin.TestMode)
 	for _, testCase := range []struct {

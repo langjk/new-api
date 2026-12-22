@@ -17,6 +17,12 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import {
+  createMemoryHistory,
+  createRootRoute,
+  createRouter,
+  RouterProvider,
+} from '@tanstack/react-router'
 import { cleanup, render, screen } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -70,6 +76,45 @@ describe('SupplyAnalyticsDashboard', () => {
               used_quota: 1_000_000,
             },
           ],
+          today: {
+            day_start: 1700000000,
+            total: 3,
+            enabled: 2,
+            auto_disabled: 0,
+            manually_disabled: 0,
+            staging: 1,
+            dead: 0,
+            yesterday_total: 1,
+            azure_total: 2,
+            azure_enabled: 2,
+            azure_auto_disabled: 0,
+            azure_manually_disabled: 0,
+            azure_staging: 0,
+            azure_dead: 0,
+            azure_probed: 1,
+            azure_ptu: 0,
+            azure_unprobed: 1,
+            azure_yesterday_total: 0,
+            by_type: [],
+            azure_tiers: [],
+            azure_regions: [],
+            hourly: [{ hour_start: 1700000000, added: 3, azure_added: 2 }],
+          },
+          by_type: [
+            {
+              type: 3,
+              total: 8,
+              enabled: 6,
+              auto_disabled: 1,
+              manually_disabled: 0,
+              staging: 2,
+              dead: 1,
+              added_today: 2,
+              added_in_window: 4,
+              used_quota: 1_000_000,
+            },
+          ],
+          by_creator: [],
           azure_tiers: [
             { tier: 'PTU', total: 2, enabled: 2, dead: 0 },
             { tier: 'T5', total: 4, enabled: 3, dead: 1 },
@@ -83,9 +128,7 @@ describe('SupplyAnalyticsDashboard', () => {
               channel_count: 2,
             },
           ],
-          lifecycle_trend: [
-            { day_start: 1699920000, added: 4, dead: 1 },
-          ],
+          lifecycle_trend: [{ day_start: 1699920000, added: 4, dead: 1 }],
         },
       },
     })
@@ -93,17 +136,22 @@ describe('SupplyAnalyticsDashboard', () => {
     const client = new QueryClient({
       defaultOptions: { queries: { retry: false } },
     })
+    const router = createRouter({
+      routeTree: createRootRoute({ component: SupplyAnalyticsDashboard }),
+      history: createMemoryHistory({ initialEntries: ['/'] }),
+    })
     const user = userEvent.setup()
 
     render(
       <QueryClientProvider client={client}>
-        <SupplyAnalyticsDashboard />
+        <RouterProvider router={router} />
       </QueryClientProvider>
     )
 
     expect(await screen.findByText('7 / 10')).toBeInTheDocument()
     expect(screen.getByText('6 / 8')).toBeInTheDocument()
-    expect(screen.getByText('gpt-azure')).toBeInTheDocument()
+    await user.click(screen.getByRole('tab', { name: 'By source' }))
+    expect(await screen.findByText('gpt-azure')).toBeInTheDocument()
     expect(screen.getByText('eastus2')).toBeInTheDocument()
     expect(screen.getByText('upstream 401 invalid key')).toBeInTheDocument()
     expect(
@@ -115,7 +163,9 @@ describe('SupplyAnalyticsDashboard', () => {
     await user.click(screen.getByRole('button', { name: '30 Days' }))
     expect(getSpy).toHaveBeenCalledWith(
       '/api/data/supply-analytics',
-      expect.objectContaining({ params: { days: 30 } })
+      expect.objectContaining({
+        params: expect.objectContaining({ days: 30 }),
+      })
     )
   })
 })

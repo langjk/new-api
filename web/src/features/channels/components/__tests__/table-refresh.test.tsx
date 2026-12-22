@@ -291,8 +291,9 @@ it('filters by primary vendors, masks labels when hidden, and resets cleanly', a
 
   await waitFor(() =>
     expect(
-      get.mock.calls.findLast(([url]) => url === '/api/channel/search')?.[1]
-        ?.params
+      get.mock.calls
+        .filter(([url]) => url === '/api/channel/search')
+        .at(-1)?.[1]?.params
     ).toMatchObject({ creator_parent_username: 'bob,alice', p: 1 })
   )
   expect(
@@ -357,7 +358,7 @@ it('restores selected primary and secondary vendors from the URL including value
     '/channels/?creator_parent_username=%5B%22charlie%22,%22alice%22%5D&creator_username=%5B%22sky_sub%22%5D'
   )
   expect(
-    get.mock.calls.findLast(([url]) => url === '/api/channel/search')?.[1]
+    get.mock.calls.filter(([url]) => url === '/api/channel/search').at(-1)?.[1]
       ?.params
   ).toMatchObject({
     creator_parent_username: 'charlie,alice',

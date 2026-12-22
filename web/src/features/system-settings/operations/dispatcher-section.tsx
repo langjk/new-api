@@ -100,7 +100,11 @@ function rowsToPrefixMap(rows: PrefixRow[]): Record<string, string> {
   return result
 }
 
-function formatUnixTime(ts: number, locale: string, neverText: string): string {
+function formatUnixTime(
+  ts: number,
+  locale: string | undefined,
+  neverText: string
+): string {
   if (!ts || ts <= 0) return neverText
   return new Date(ts * 1000).toLocaleString(locale)
 }
