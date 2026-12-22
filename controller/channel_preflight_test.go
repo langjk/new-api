@@ -36,7 +36,6 @@ func TestManualChannelTestAppliesDisablePolicy(t *testing.T) {
 	oldMain, oldLog := common.MainDatabaseType(), common.LogDatabaseType()
 	oldCache, oldRedis := common.MemoryCacheEnabled, common.RedisEnabled
 	oldDisable, oldEnable := common.AutomaticDisableChannelEnabled, common.AutomaticEnableChannelEnabled
-	oldThreshold := common.ChannelDisableThreshold
 	oldCodes, oldKeywords := operation_setting.AutomaticDisableStatusCodeRanges, operation_setting.AutomaticDisableKeywords
 	oldRatios, oldGroups := ratio_setting.ModelRatio2JSONString(), ratio_setting.GroupRatio2JSONString()
 	t.Cleanup(func() {
@@ -44,13 +43,11 @@ func TestManualChannelTestAppliesDisablePolicy(t *testing.T) {
 		common.SetDatabaseTypes(oldMain, oldLog)
 		common.MemoryCacheEnabled, common.RedisEnabled = oldCache, oldRedis
 		common.AutomaticDisableChannelEnabled, common.AutomaticEnableChannelEnabled = oldDisable, oldEnable
-		common.ChannelDisableThreshold = oldThreshold
 		operation_setting.AutomaticDisableStatusCodeRanges, operation_setting.AutomaticDisableKeywords = oldCodes, oldKeywords
 		require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(oldRatios))
 		require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(oldGroups))
 	})
 	common.MemoryCacheEnabled, common.RedisEnabled = false, false
-	common.ChannelDisableThreshold = 0
 	common.AutomaticEnableChannelEnabled = true
 	require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(`{"gpt-4o-mini":1}`))
 	require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(`{"default":1}`))
@@ -190,22 +187,22 @@ func TestChannelTestDisableDecisionReadsLiveRules(t *testing.T) {
 	operation_setting.AutomaticDisableKeywords = nil
 	operation_setting.AutomaticDisableStatusCodeRanges = []operation_setting.StatusCodeRange{{Start: 429, End: 429}}
 	result := testResult{newAPIError: types.NewOpenAIError(errors.New("test upstream failure"), types.ErrorCodeBadResponse, 401)}
-	disable, _ := channelTestDisableDecision(result, 1, 10000, common.AutomaticDisableChannelEnabled)
+	disable, _ := channelTestDisableDecision(result, common.AutomaticDisableChannelEnabled)
 	assert.False(t, disable, "401 is not hard-coded")
 	result.newAPIError.StatusCode = 429
-	disable, _ = channelTestDisableDecision(result, 1, 10000, common.AutomaticDisableChannelEnabled)
+	disable, _ = channelTestDisableDecision(result, common.AutomaticDisableChannelEnabled)
 	assert.True(t, disable)
 	operation_setting.AutomaticDisableStatusCodeRanges = nil
 	operation_setting.AutomaticDisableKeywords = []string{"test upstream failure"}
-	disable, _ = channelTestDisableDecision(result, 1, 10000, common.AutomaticDisableChannelEnabled)
+	disable, _ = channelTestDisableDecision(result, common.AutomaticDisableChannelEnabled)
 	assert.True(t, disable)
 	operation_setting.AutomaticDisableKeywords = nil
-	disable, _ = channelTestDisableDecision(result, 1, 10000, common.AutomaticDisableChannelEnabled)
+	disable, _ = channelTestDisableDecision(result, common.AutomaticDisableChannelEnabled)
 	assert.False(t, disable, "edits take effect without restart")
-	disable, _ = channelTestDisableDecision(testResult{}, 10001, 10000, common.AutomaticDisableChannelEnabled)
-	assert.True(t, disable, "response time threshold shared")
+	disable, _ = channelTestDisableDecision(testResult{}, common.AutomaticDisableChannelEnabled)
+	assert.False(t, disable, "healthy responses are never disabled")
 	common.AutomaticDisableChannelEnabled = false
-	disable, _ = channelTestDisableDecision(result, 10001, 10000, common.AutomaticDisableChannelEnabled)
+	disable, _ = channelTestDisableDecision(result, common.AutomaticDisableChannelEnabled)
 	assert.False(t, disable)
 }
 func TestPreflightRequiresRootBeforeTestingOrDisabling(t *testing.T) {

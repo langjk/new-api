@@ -1014,11 +1014,7 @@ func TestChannel(c *gin.Context) {
 	// A cancelled request or a local failure without a channel context must
 	// never disable a channel. Manual tests do not automatically re-enable it.
 	if requestCtx.Err() == nil && result.context != nil && channel.Status == common.ChannelStatusEnabled && channel.GetAutoBan() {
-		disableThreshold := int64(common.ChannelDisableThreshold * 1000)
-		if disableThreshold == 0 {
-			disableThreshold = 10000000 // Same disabled threshold as scheduled checks.
-		}
-		if disable, disableErr := channelTestDisableDecision(result, milliseconds, disableThreshold, true); disable {
+		if disable, disableErr := channelTestDisableDecision(result, true); disable {
 			service.DisableChannel(*types.NewChannelError(channel.Id, channel.Type, channel.Name, channel.ChannelInfo.IsMultiKey, usingKey, channel.GetAutoBan()),
 				disableErr.MaskSensitiveErrorWithStatusCode(common.UpstreamAddresses(result.context)...))
 		}
@@ -1092,32 +1088,16 @@ type channelTestSummary struct {
 	Enabled   int `json:"enabled"`
 }
 
-// channelTestDisableDecision applies error and latency policy to health checks.
+// channelTestDisableDecision applies the live error policy to health checks.
 // It reads the live policy on every decision, never a copied rule list.
-func channelTestDisableDecision(result testResult, milliseconds, disableThreshold int64, disableEnabled bool) (bool, *types.NewAPIError) {
-	shouldBanChannel := false
-	newAPIError := result.newAPIError
-	if disableEnabled && newAPIError != nil {
-		shouldBanChannel = service.MatchesChannelDisableRules(result.newAPIError)
+func channelTestDisableDecision(result testResult, disableEnabled bool) (bool, *types.NewAPIError) {
+	if !disableEnabled || result.newAPIError == nil {
+		return false, result.newAPIError
 	}
-
-	if disableEnabled && !shouldBanChannel {
-		if milliseconds > disableThreshold {
-			// The reason is stored with the channel and sent in the disable
-			// notice; no request states a language here.
-			err := errors.New(i18n.Translate("", i18n.MsgChannelResponseTimeExceeded, map[string]any{
-				"Seconds":   fmt.Sprintf("%.2f", float64(milliseconds)/1000.0),
-				"Threshold": fmt.Sprintf("%.2f", float64(disableThreshold)/1000.0),
-			}))
-			newAPIError = types.NewOpenAIError(err, types.ErrorCodeChannelResponseTimeExceeded, http.StatusRequestTimeout)
-			shouldBanChannel = true
-		}
-	}
-
-	return shouldBanChannel, newAPIError
+	return service.MatchesChannelDisableRules(result.newAPIError), result.newAPIError
 }
 
-func testChannelForHealthCheck(ctx context.Context, channel *model.Channel, testUserID int, allowDisable bool, disableThreshold int64) channelTestSummary {
+func testChannelForHealthCheck(ctx context.Context, channel *model.Channel, testUserID int, allowDisable bool) channelTestSummary {
 	summary := channelTestSummary{}
 	isChannelEnabled := channel.Status == common.ChannelStatusEnabled
 	tik := time.Now()
@@ -1129,7 +1109,7 @@ func testChannelForHealthCheck(ctx context.Context, channel *model.Channel, test
 
 	summary.Tested++
 
-	shouldBanChannel, newAPIError := channelTestDisableDecision(result, milliseconds, disableThreshold, common.AutomaticDisableChannelEnabled)
+	shouldBanChannel, newAPIError := channelTestDisableDecision(result, common.AutomaticDisableChannelEnabled)
 
 	if newAPIError == nil {
 		summary.Succeeded++
@@ -1251,16 +1231,12 @@ func performChannelTests(ctx context.Context, channels []*model.Channel, testUse
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	disableThreshold := int64(common.ChannelDisableThreshold * 1000)
-	if disableThreshold == 0 {
-		disableThreshold = 10000000 // an impossible value
-	}
 	return runChannelTestWorkers(
 		ctx,
 		channels,
 		concurrency,
 		func(ctx context.Context, channel *model.Channel) channelTestSummary {
-			return testChannelForHealthCheck(ctx, channel, testUserID, allowDisable, disableThreshold)
+			return testChannelForHealthCheck(ctx, channel, testUserID, allowDisable)
 		},
 		report,
 	)
