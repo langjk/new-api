@@ -155,7 +155,9 @@ func isDispatchUsageLedgerReadyTx(tx *gorm.DB) bool {
 }
 
 // RecordDispatchUsageLedgerDeltas atomically increments both the cumulative
-// total ledger and hourly bucket ledger for the given sync deltas.
+// total ledger and hourly bucket ledger for the given sync deltas. Usage read from
+// a downstream channel goes through ApplyDispatchUsageObservation instead, which
+// also stores the quota the delta was measured from.
 func RecordDispatchUsageLedgerDeltas(deltas []DispatchUsageLedgerDelta) error {
 	if DB == nil || len(deltas) == 0 {
 		return nil
@@ -168,6 +170,98 @@ func RecordDispatchUsageLedgerDeltas(deltas []DispatchUsageLedgerDelta) error {
 			return recordDispatchUsageLedgerDeltasTx(tx, deltas)
 		})
 	})
+}
+
+// DispatchUsageObservation is the latest state fetched for one downstream channel.
+type DispatchUsageObservation struct {
+	SyncedAt        int64
+	ChannelId       int
+	Downstream      string
+	DownstreamGroup string
+	RemoteChannelId int
+	UsedQuota       *int64
+	BanReason       *string
+	BanTime         *int64
+	// Status is the new local status; empty keeps the stored one.
+	Status string
+}
+
+// ApplyDispatchUsageObservation stores the observed usage of a downstream channel
+// and adds its increase to the usage ledger in one transaction, so an interrupted
+// sync can never advance one without the other. The increase is measured from the
+// stored quota, which is returned. The row is found by remote channel id because a
+// repush may have moved it from the mappings to the histories since it was read.
+func ApplyDispatchUsageObservation(obs DispatchUsageObservation) (*int64, error) {
+	var prev *int64
+	err := runWithDeadlockRetry(func() error {
+		return silentDB().Transaction(func(tx *gorm.DB) error {
+			var row struct {
+				Id        int
+				UsedQuota *int64
+			}
+			target := any(&DispatchMapping{})
+			for _, table := range []any{&DispatchMapping{}, &DispatchHistory{}} {
+				target = table
+				err := lockForUpdate(tx).Model(table).Select("id", "used_quota").
+					Where("channel_id = ? AND downstream = ? AND downstream_group = ? AND remote_channel_id = ?",
+						obs.ChannelId, obs.Downstream, obs.DownstreamGroup, obs.RemoteChannelId).
+					Order("id DESC").Limit(1).Scan(&row).Error
+				if err != nil {
+					return err
+				}
+				if row.Id != 0 {
+					break
+				}
+			}
+			if row.Id == 0 {
+				return gorm.ErrRecordNotFound
+			}
+			prev = row.UsedQuota
+
+			updates := map[string]any{"ban_reason": obs.BanReason, "ban_time": obs.BanTime}
+			if obs.UsedQuota != nil {
+				updates["used_quota"] = *obs.UsedQuota
+			}
+			if obs.Status != "" {
+				updates["status"] = obs.Status
+			}
+			if err := tx.Model(target).Where("id = ?", row.Id).Updates(updates).Error; err != nil {
+				return err
+			}
+
+			if obs.UsedQuota == nil {
+				return nil
+			}
+			delta := *obs.UsedQuota
+			if row.UsedQuota != nil {
+				delta -= *row.UsedQuota
+			}
+			if delta == 0 || !isDispatchUsageLedgerReadyTx(tx) {
+				return nil
+			}
+			var ch Channel
+			if err := tx.Select("id", "creator_id", "type", "base_url").Where("id = ?", obs.ChannelId).
+				Limit(1).Find(&ch).Error; err != nil {
+				return err
+			}
+			source := ""
+			if ch.Id != 0 {
+				baseURL := ""
+				if ch.BaseURL != nil {
+					baseURL = *ch.BaseURL
+				}
+				source = DispatchChannelSourceLabel(ch.Type, baseURL)
+			}
+			return recordDispatchUsageLedgerDeltasTx(tx, []DispatchUsageLedgerDelta{{
+				SyncedAt:   obs.SyncedAt,
+				UserId:     ch.CreatorId,
+				Source:     source,
+				Downstream: obs.Downstream,
+				DeltaQuota: delta,
+			}})
+		})
+	})
+	return prev, err
 }
 
 func recordDispatchUsageLedgerDeltasTx(tx *gorm.DB, deltas []DispatchUsageLedgerDelta) error {

@@ -1055,18 +1055,6 @@ func LiveDispatchHistoryRows() ([]DispatchHistory, error) {
 	return rows, err
 }
 
-func UpdateDispatchHistoryStats(historyID int, usedQuota *int64, banReason *string, banTime *int64, status string) error {
-	updates := map[string]any{
-		"ban_reason": banReason,
-		"ban_time":   banTime,
-		"status":     status,
-	}
-	if usedQuota != nil {
-		updates["used_quota"] = *usedQuota
-	}
-	return silentDB().Model(&DispatchHistory{}).Where("id = ?", historyID).Updates(updates).Error
-}
-
 func MarkDispatchWaiting(channelID int, reason string) error {
 	now := time.Now().Unix()
 	msg := truncateString(reason, 2000)
@@ -1399,19 +1387,6 @@ func SetDispatchRemoteID(channelID int, downstream string, group string, remoteI
 	return silentDB().Model(&DispatchMapping{}).
 		Where("channel_id = ? AND downstream = ? AND downstream_group = ?", channelID, downstream, group).
 		Updates(map[string]any{"remote_channel_id": remoteID, "updated_at": now}).Error
-}
-
-func SetDispatchStats(channelID int, downstream string, group string, usedQuota *int64, banReason *string, banTime *int64) error {
-	updates := map[string]any{
-		"ban_reason": banReason,
-		"ban_time":   banTime,
-	}
-	if usedQuota != nil {
-		updates["used_quota"] = *usedQuota
-	}
-	return silentDB().Model(&DispatchMapping{}).
-		Where("channel_id = ? AND downstream = ? AND downstream_group = ?", channelID, downstream, group).
-		Updates(updates).Error
 }
 
 func AllDispatchDisplayRows() ([]DispatchDisplayRow, []DispatchDisplayRow, error) {

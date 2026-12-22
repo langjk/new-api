@@ -1684,7 +1684,7 @@ func (r *Runner) repushOne(ctx context.Context, cfg model.DispatchConfig, cid in
 		if dsCfg, ok := cfg.DownstreamMap()[ds]; ok && dsCfg.Enabled {
 			if client, cErr := r.getClient(cfg, ds); cErr == nil {
 				if stats := client.GetChannelStats(ctx, *row.RemoteChannelId); stats != nil {
-					_ = model.SetDispatchStats(cid, ds, group, stats.UsedQuota, stats.BanReason, stats.BanTime)
+					r.recordUsageBeforeRepush(row, stats)
 				}
 			}
 		}
@@ -1729,6 +1729,37 @@ func (r *Runner) repushOne(ctx context.Context, cfg model.DispatchConfig, cid in
 		}),
 	})
 	return nil
+}
+
+// recordUsageBeforeRepush accounts the usage a downstream channel reached before a
+// repush archives it. Later syncs only see increases from this point on.
+func (r *Runner) recordUsageBeforeRepush(row *model.DispatchMapping, stats *ChannelStats) {
+	now := time.Now().Unix()
+	remoteID := *row.RemoteChannelId
+	prevQuota, applied := applyObservedUsage(now, row.ChannelId, row.Downstream, row.DownstreamGroup, remoteID, stats, "")
+	if !applied {
+		return
+	}
+	local := channelSyncLogLocalContext{
+		Phase:         "before_repush",
+		PrevStatus:    row.Status,
+		NextStatus:    row.Status,
+		PrevBanReason: row.BanReason,
+		PrevBanTime:   cloneInt64Ptr(row.BanTime),
+		MappingId:     row.Id,
+	}
+	if entry, ok := buildChannelSyncLog(now, row.ChannelId, row.Downstream, row.DownstreamGroup, remoteID, "dispatch", prevQuota, row.BanReason, row.BanTime, ChannelStatsFetch{Stats: stats}, stats, "", local, nil); ok {
+		entry.SyncType = model.DispatchSyncTypeUsage
+		entry.TriggerSource = model.DispatchSyncTriggerManual
+		persistChannelSyncLogs([]model.DispatchChannelSyncLog{entry})
+	}
+	totals, _, err := model.DispatchChannelTotalQuotasBatch([]int{row.ChannelId})
+	if err == nil {
+		_, err = model.UpdateChannelUsedQuotaBatch(totals)
+	}
+	if err != nil {
+		common.SysError(common.LogText("failed to update used quota of channel %d before repush: %s", row.ChannelId, err.Error()))
+	}
 }
 
 func (r *Runner) groupBeforeDead(cfg model.DispatchConfig, cid int, channelType int, ds string, group string) string {
@@ -1907,10 +1938,11 @@ func (r *Runner) scheduleUsageSync(ctx context.Context, cfg model.DispatchConfig
 			return
 		}
 		report, err := r.UsageSync(ctx, cfg, false, snapshot)
-		if ctx.Err() != nil || errors.Is(err, context.Canceled) {
+		if errors.Is(err, context.Canceled) {
 			common.SysLog(common.LogText("dispatcher usage sync cancelled due to shutdown"))
 			return
 		}
+		// A shutdown that arrives during UsageSync does not undo what it stored, so log it.
 		r.recordUsageSyncLog(model.DispatchSyncTypeUsage, model.DispatchSyncTriggerScheduled, started, report, err)
 		if err != nil {
 			common.SysError(common.LogText("dispatcher usage sync error: %s", err.Error()))
@@ -1998,10 +2030,11 @@ func (r *Runner) scheduleManUsageSync(ctx context.Context, cfg model.DispatchCon
 			return
 		}
 		report, err := r.UsageSync(ctx, cfg, false, snapshot)
-		if ctx.Err() != nil || errors.Is(err, context.Canceled) {
+		if errors.Is(err, context.Canceled) {
 			common.SysLog(common.LogText("dispatcher man usage sync cancelled due to shutdown"))
 			return
 		}
+		// A shutdown that arrives during UsageSync does not undo what it stored, so log it.
 		r.recordUsageSyncLog(model.DispatchSyncTypeManUsage, model.DispatchSyncTriggerScheduled, started, report, err)
 		if err != nil {
 			common.SysError(common.LogText("dispatcher man usage sync error: %s", err.Error()))
@@ -2509,6 +2542,28 @@ func deletedChannelDisabledStats(prevQuota *int64, prevBanReason *string, prevBa
 	}
 }
 
+// applyObservedUsage stores fetched stats together with their ledger increase and
+// returns the quota they replaced. On failure nothing is stored, so the next sync
+// measures the same increase again.
+func applyObservedUsage(syncedAt int64, channelID int, downstream string, group string, remoteID int, stats *ChannelStats, status string) (*int64, bool) {
+	prev, err := model.ApplyDispatchUsageObservation(model.DispatchUsageObservation{
+		SyncedAt:        syncedAt,
+		ChannelId:       channelID,
+		Downstream:      downstream,
+		DownstreamGroup: group,
+		RemoteChannelId: remoteID,
+		UsedQuota:       stats.UsedQuota,
+		BanReason:       stats.BanReason,
+		BanTime:         stats.BanTime,
+		Status:          status,
+	})
+	if err != nil {
+		common.SysError(common.LogText("failed to store dispatcher usage of channel %d on %s #%d: %s", channelID, downstream, remoteID, err.Error()))
+		return nil, false
+	}
+	return prev, true
+}
+
 func (r *Runner) UsageSync(ctx context.Context, cfg model.DispatchConfig, force bool, snapshot map[usageTarget]ChannelStatsFetch) (UsageSyncReport, error) {
 	report := UsageSyncReport{}
 	if err := ctx.Err(); err != nil {
@@ -2621,12 +2676,15 @@ func (r *Runner) UsageSync(ctx context.Context, cfg model.DispatchConfig, force 
 				delStats := deletedChannelDisabledStats(h.UsedQuota, h.BanReason, h.BanTime, fetch.Error, syncedAt)
 				observations[key] = delStats
 				channelSyncTimes[masterID] = max(channelSyncTimes[masterID], syncedAt)
-				_ = model.UpdateDispatchHistoryStats(h.Id, delStats.UsedQuota, delStats.BanReason, delStats.BanTime, "dead")
+				prevQuota, applied := applyObservedUsage(syncedAt, masterID, h.Downstream, h.DownstreamGroup, h.RemoteChannelId, delStats, "dead")
+				if !applied {
+					continue
+				}
 				if fErr := model.FinalizeDispatchSettlement(h.Downstream, h.RemoteChannelId, syncedAt); fErr == nil {
 					report.Finalized++
 				}
 				localHist.NextStatus = "dead"
-				if entry, ok := buildChannelSyncLog(syncedAt, masterID, h.Downstream, h.DownstreamGroup, h.RemoteChannelId, "dispatch_history", h.UsedQuota, h.BanReason, h.BanTime, fetch, delStats, model.DispatchChannelEventFinalized, localHist, nil); ok {
+				if entry, ok := buildChannelSyncLog(syncedAt, masterID, h.Downstream, h.DownstreamGroup, h.RemoteChannelId, "dispatch_history", prevQuota, h.BanReason, h.BanTime, fetch, delStats, model.DispatchChannelEventFinalized, localHist, nil); ok {
 					report.ChannelLogs = append(report.ChannelLogs, entry)
 				}
 				continue
@@ -2651,14 +2709,18 @@ func (r *Runner) UsageSync(ctx context.Context, cfg model.DispatchConfig, force 
 				nextStatus = "dead"
 				eventOverride = model.DispatchChannelEventMarkedDead
 			}
+			prevQuota := h.UsedQuota
 			if stDead || dispatchStatsChanged(h.UsedQuota, h.BanReason, h.BanTime, stats) {
-				_ = model.UpdateDispatchHistoryStats(h.Id, stats.UsedQuota, stats.BanReason, stats.BanTime, nextStatus)
+				var applied bool
+				if prevQuota, applied = applyObservedUsage(syncedAt, masterID, h.Downstream, h.DownstreamGroup, h.RemoteChannelId, stats, nextStatus); !applied {
+					continue
+				}
 				if !equalInt64Ptr(h.UsedQuota, stats.UsedQuota) || stDead {
 					recomputeCIDs[masterID] = true
 				}
 			}
 			localHist.NextStatus = nextStatus
-			if entry, ok := buildChannelSyncLog(syncedAt, masterID, h.Downstream, h.DownstreamGroup, h.RemoteChannelId, "dispatch_history", h.UsedQuota, h.BanReason, h.BanTime, fetch, stats, eventOverride, localHist, nil); ok {
+			if entry, ok := buildChannelSyncLog(syncedAt, masterID, h.Downstream, h.DownstreamGroup, h.RemoteChannelId, "dispatch_history", prevQuota, h.BanReason, h.BanTime, fetch, stats, eventOverride, localHist, nil); ok {
 				report.ChannelLogs = append(report.ChannelLogs, entry)
 			}
 		}
@@ -2717,13 +2779,16 @@ func (r *Runner) UsageSync(ctx context.Context, cfg model.DispatchConfig, force 
 				delStats := deletedChannelDisabledStats(leg.UsedQuota, leg.BanReason, leg.BanTime, fetch.Error, syncedAt)
 				observations[key] = delStats
 				channelSyncTimes[masterID] = max(channelSyncTimes[masterID], syncedAt)
-				_ = model.SetDispatchStats(masterID, leg.Downstream, leg.DownstreamGroup, delStats.UsedQuota, delStats.BanReason, delStats.BanTime)
+				prevQuota, applied := applyObservedUsage(syncedAt, masterID, leg.Downstream, leg.DownstreamGroup, *rid, delStats, "")
+				if !applied {
+					continue
+				}
 				_ = model.MarkDispatchDead(masterID, leg.Downstream, leg.DownstreamGroup)
 				if fErr := model.FinalizeDispatchSettlement(leg.Downstream, *rid, syncedAt); fErr == nil {
 					report.Finalized++
 				}
 				localLeg.NextStatus = "dead"
-				if entry, ok := buildChannelSyncLog(syncedAt, masterID, leg.Downstream, leg.DownstreamGroup, *rid, "dispatch", leg.UsedQuota, leg.BanReason, leg.BanTime, fetch, delStats, model.DispatchChannelEventFinalized, localLeg, nil); ok {
+				if entry, ok := buildChannelSyncLog(syncedAt, masterID, leg.Downstream, leg.DownstreamGroup, *rid, "dispatch", prevQuota, leg.BanReason, leg.BanTime, fetch, delStats, model.DispatchChannelEventFinalized, localLeg, nil); ok {
 					report.ChannelLogs = append(report.ChannelLogs, entry)
 				}
 				continue
@@ -2742,8 +2807,12 @@ func (r *Runner) UsageSync(ctx context.Context, cfg model.DispatchConfig, force 
 			}
 			channelSyncTimes[masterID] = max(channelSyncTimes[masterID], legSyncSec)
 			statsChanged := dispatchStatsChanged(leg.UsedQuota, leg.BanReason, leg.BanTime, stats)
+			prevQuota := leg.UsedQuota
 			if statsChanged {
-				_ = model.SetDispatchStats(masterID, leg.Downstream, leg.DownstreamGroup, stats.UsedQuota, stats.BanReason, stats.BanTime)
+				var applied bool
+				if prevQuota, applied = applyObservedUsage(syncedAt, masterID, leg.Downstream, leg.DownstreamGroup, *rid, stats, ""); !applied {
+					continue
+				}
 			}
 			recordKeywordAutoDisable(masterID, leg.Downstream, *rid, stats)
 			eventOverride := ""
@@ -2757,7 +2826,7 @@ func (r *Runner) UsageSync(ctx context.Context, cfg model.DispatchConfig, force 
 			if !equalInt64Ptr(leg.UsedQuota, stats.UsedQuota) || markedDead {
 				recomputeCIDs[masterID] = true
 			}
-			if entry, ok := buildChannelSyncLog(syncedAt, masterID, leg.Downstream, leg.DownstreamGroup, *rid, "dispatch", leg.UsedQuota, leg.BanReason, leg.BanTime, fetch, stats, eventOverride, localLeg, nil); ok {
+			if entry, ok := buildChannelSyncLog(syncedAt, masterID, leg.Downstream, leg.DownstreamGroup, *rid, "dispatch", prevQuota, leg.BanReason, leg.BanTime, fetch, stats, eventOverride, localLeg, nil); ok {
 				report.ChannelLogs = append(report.ChannelLogs, entry)
 			}
 		}
@@ -2813,11 +2882,11 @@ func (r *Runner) UsageSync(ctx context.Context, cfg model.DispatchConfig, force 
 			delStats := deletedChannelDisabledStats(h.UsedQuota, h.BanReason, h.BanTime, fetch.Error, nowSec)
 			observations[key] = delStats
 			channelSyncTimes[h.ChannelId] = max(channelSyncTimes[h.ChannelId], nowSec)
+			prevQuota := h.UsedQuota
 			if dispatchStatsChanged(h.UsedQuota, h.BanReason, h.BanTime, delStats) {
-				if h.SourceTable == "dispatch_history" {
-					_ = model.UpdateDispatchHistoryStats(h.HistoryId, delStats.UsedQuota, delStats.BanReason, delStats.BanTime, "dead")
-				} else {
-					_ = model.SetDispatchStats(h.ChannelId, h.Downstream, h.DownstreamGroup, delStats.UsedQuota, delStats.BanReason, delStats.BanTime)
+				var applied bool
+				if prevQuota, applied = applyObservedUsage(syncedAt, h.ChannelId, h.Downstream, h.DownstreamGroup, h.RemoteChannelId, delStats, ""); !applied {
+					continue
 				}
 			}
 			if fErr := model.FinalizeDispatchSettlement(h.Downstream, h.RemoteChannelId, nowSec); fErr == nil {
@@ -2825,7 +2894,7 @@ func (r *Runner) UsageSync(ctx context.Context, cfg model.DispatchConfig, force 
 				report.DeadRefreshed++
 				settlementCtx.RemoteDisabled = true
 				settlementCtx.Finalized = true
-				if entry, ok := buildChannelSyncLog(syncedAt, h.ChannelId, h.Downstream, h.DownstreamGroup, h.RemoteChannelId, h.SourceTable, h.UsedQuota, h.BanReason, h.BanTime, fetch, delStats, model.DispatchChannelEventFinalized, localDead, settlementCtx); ok {
+				if entry, ok := buildChannelSyncLog(syncedAt, h.ChannelId, h.Downstream, h.DownstreamGroup, h.RemoteChannelId, h.SourceTable, prevQuota, h.BanReason, h.BanTime, fetch, delStats, model.DispatchChannelEventFinalized, localDead, settlementCtx); ok {
 					report.ChannelLogs = append(report.ChannelLogs, entry)
 				}
 				continue
@@ -2865,11 +2934,11 @@ func (r *Runner) UsageSync(ctx context.Context, cfg model.DispatchConfig, force 
 		settlementCtx.RemoteActive = remoteActive
 		settlementCtx.UsageFinalEffective = usageFinal
 		settlementCtx.FallbackSettle = fallbackSettle
+		prevQuota := h.UsedQuota
 		if dispatchStatsChanged(h.UsedQuota, h.BanReason, h.BanTime, stats) {
-			if h.SourceTable == "dispatch_history" {
-				_ = model.UpdateDispatchHistoryStats(h.HistoryId, stats.UsedQuota, stats.BanReason, stats.BanTime, "dead")
-			} else {
-				_ = model.SetDispatchStats(h.ChannelId, h.Downstream, h.DownstreamGroup, stats.UsedQuota, stats.BanReason, stats.BanTime)
+			var applied bool
+			if prevQuota, applied = applyObservedUsage(syncedAt, h.ChannelId, h.Downstream, h.DownstreamGroup, h.RemoteChannelId, stats, ""); !applied {
+				continue
 			}
 		}
 		if h.SourceTable == "dispatch" {
@@ -2926,7 +2995,7 @@ func (r *Runner) UsageSync(ctx context.Context, cfg model.DispatchConfig, force 
 				}
 			}
 		}
-		if entry, ok := buildChannelSyncLog(syncedAt, h.ChannelId, h.Downstream, h.DownstreamGroup, h.RemoteChannelId, h.SourceTable, h.UsedQuota, h.BanReason, h.BanTime, fetch, stats, eventOverride, localDead, settlementCtx); ok {
+		if entry, ok := buildChannelSyncLog(syncedAt, h.ChannelId, h.Downstream, h.DownstreamGroup, h.RemoteChannelId, h.SourceTable, prevQuota, h.BanReason, h.BanTime, fetch, stats, eventOverride, localDead, settlementCtx); ok {
 			report.ChannelLogs = append(report.ChannelLogs, entry)
 		}
 	}
@@ -3600,14 +3669,24 @@ func (r *Runner) persistSyncLog(entry *model.DispatchSyncLog, channelLogs []mode
 		common.SysError(common.LogText("failed to record dispatcher sync log: %s", err.Error()))
 		return
 	}
+	for i := range channelLogs {
+		channelLogs[i].SyncLogId = entry.Id
+		channelLogs[i].SyncType = entry.SyncType
+		channelLogs[i].TriggerSource = entry.TriggerSource
+	}
+	persistChannelSyncLogs(channelLogs)
+	r.maybePruneSyncLogs(time.Now())
+}
+
+// persistChannelSyncLogs completes channel log entries with master channel
+// metadata and stores them. The usage ledger is not updated here: it changes
+// together with the stored usage in model.ApplyDispatchUsageObservation.
+func persistChannelSyncLogs(channelLogs []model.DispatchChannelSyncLog) {
 	if len(channelLogs) > 0 {
 		chIDSet := make(map[int]bool, len(channelLogs))
 		chIDs := make([]int, 0, len(channelLogs))
 		remotePairs := make([][2]any, 0, len(channelLogs))
 		for i := range channelLogs {
-			channelLogs[i].SyncLogId = entry.Id
-			channelLogs[i].SyncType = entry.SyncType
-			channelLogs[i].TriggerSource = entry.TriggerSource
 			if channelLogs[i].ChannelId > 0 && !chIDSet[channelLogs[i].ChannelId] {
 				chIDSet[channelLogs[i].ChannelId] = true
 				chIDs = append(chIDs, channelLogs[i].ChannelId)
@@ -3617,7 +3696,6 @@ func (r *Runner) persistSyncLog(entry *model.DispatchSyncLog, channelLogs []mode
 			}
 		}
 		chMeta, remoteNames := model.LookupDispatchChannelMetaAndRemoteNames(chIDs, remotePairs)
-		ledgerDeltas := make([]model.DispatchUsageLedgerDelta, 0, len(channelLogs))
 		for i := range channelLogs {
 			if meta, ok := chMeta[channelLogs[i].ChannelId]; ok {
 				if meta.Name != "" {
@@ -3686,25 +3764,11 @@ func (r *Runner) persistSyncLog(entry *model.DispatchSyncLog, channelLogs []mode
 					channelLogs[i].RemoteChannelName = rn
 				}
 			}
-			if channelLogs[i].DeltaQuota != 0 {
-				ledgerDeltas = append(ledgerDeltas, model.DispatchUsageLedgerDelta{
-					SyncedAt:   channelLogs[i].SyncedAt,
-					UserId:     channelLogs[i].CreatorId,
-					Source:     channelLogs[i].ChannelSource,
-					Downstream: channelLogs[i].Downstream,
-					DeltaQuota: channelLogs[i].DeltaQuota,
-				})
-			}
 		}
 		if err := model.CreateDispatchChannelSyncLogsBatch(channelLogs); err != nil {
 			common.SysError(common.LogText("failed to record dispatcher channel sync logs: %s", err.Error()))
-		} else if len(ledgerDeltas) > 0 {
-			if err := model.RecordDispatchUsageLedgerDeltas(ledgerDeltas); err != nil {
-				common.SysError(common.LogText("failed to update dispatcher usage ledger: %s", err.Error()))
-			}
 		}
 	}
-	r.maybePruneSyncLogs(time.Now())
 }
 
 func (r *Runner) recordUsageSyncLog(syncType string, triggerSource string, started time.Time, report UsageSyncReport, syncErr error) {

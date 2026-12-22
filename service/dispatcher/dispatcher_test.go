@@ -2875,6 +2875,104 @@ func TestUsageSyncLedgerIncrementSlimDetailsAnd60DayRetention(t *testing.T) {
 	assert.Equal(t, total+1, remaining)
 }
 
+func TestUsageLedgerStaysCompleteAcrossInterruptedSyncAndRepush(t *testing.T) {
+	setupDispatcherTestDB(t)
+
+	now := time.Now().Unix()
+	require.NoError(t, model.DB.Create(&model.Channel{
+		Id: 811, Name: "vertex-ch", Type: 41, Status: common.ChannelStatusEnabled,
+		Key: "sk-secret-811", Group: "ds-g", UsedQuota: 1000, CreatorId: 57,
+	}).Error)
+	rid := 911
+	quota := int64(1000)
+	require.NoError(t, model.DB.Create(&model.DispatchMapping{
+		ChannelId: 811, Downstream: "ds-ledger", DownstreamGroup: "g",
+		Status: "ok", RemoteChannelId: &rid, UsedQuota: &quota, CreatedAt: now, UpdatedAt: now,
+	}).Error)
+	require.NoError(t, model.EnsureDispatchUsageLedgerInitialized(false))
+
+	remoteQuota := 1450
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"success":true,"data":{"id":911,"status":1,"used_quota":%d,"name":"remote-911","group":"g"}}`, remoteQuota)
+	}))
+	defer srv.Close()
+	cfg := model.DefaultDispatchConfig()
+	cfg.Enabled = true
+	cfg.Downstreams = []model.DispatchDownstreamConfig{
+		{Name: "ds-ledger", BaseURL: srv.URL, AuthMode: "token", Token: "tok", UserID: "1", Enabled: true},
+	}
+	cfg.RoutePrefixes = map[string]string{"ds-ledger": "ds"}
+	runner := NewRunner()
+	defer runner.closeClients()
+
+	assertLedger := func(wantTotal int64) {
+		t.Helper()
+		totals, _, err := model.LoadDispatchUsageTotals([]int{57})
+		require.NoError(t, err)
+		require.Len(t, totals, 1)
+		assert.Equal(t, wantTotal, totals[0].Quota)
+		assert.Equal(t, "gemini-google-vertex", totals[0].Source)
+		hourly, err := model.LoadDispatchUsageHourly(now-now%3600, now-now%3600+3600, []int{57})
+		require.NoError(t, err)
+		var sum int64
+		for _, h := range hourly {
+			sum += h.Quota
+		}
+		assert.Equal(t, wantTotal-1000, sum)
+	}
+
+	// The process stops after UsageSync stored the new quota but before its sync log
+	// is written. The next sync sees no increase, so the ledger must already have it.
+	_, err := runner.UsageSync(context.Background(), cfg, true, nil)
+	require.NoError(t, err)
+	assertLedger(1450)
+
+	// Writing the log of a completed sync must not count its increase again.
+	remoteQuota = 1500
+	report, err := runner.UsageSync(context.Background(), cfg, true, nil)
+	require.NoError(t, err)
+	runner.recordUsageSyncLog(model.DispatchSyncTypeUsage, model.DispatchSyncTriggerManual, time.Now(), report, nil)
+	assertLedger(1500)
+
+	// A repush refreshes the old remote channel before archiving it.
+	remoteQuota = 1700
+	mapping, err := model.GetDispatchMapping(811, "ds-ledger", "g")
+	require.NoError(t, err)
+	client, err := runner.getClient(cfg, "ds-ledger")
+	require.NoError(t, err)
+	stats := client.GetChannelStats(context.Background(), rid)
+	require.NotNil(t, stats)
+	runner.recordUsageBeforeRepush(mapping, stats)
+	assertLedger(1700)
+	var ch model.Channel
+	require.NoError(t, model.DB.Select("used_quota").First(&ch, 811).Error)
+	assert.Equal(t, int64(1700), ch.UsedQuota)
+	_, _, summary, err := model.GetDispatchChannelSyncLogs(model.DispatchChannelSyncLogFilter{ChannelId: 811}, 0, 10)
+	require.NoError(t, err)
+	assert.Equal(t, int64(250), summary.TotalDeltaQuota) // 50 + 200; the interrupted sync has no log
+
+	// Usage read before the repush still lands on the archived channel, not its replacement.
+	require.NoError(t, model.ArchiveAndResetDispatchMapping(811, "ds-ledger", "g", nil))
+	late := int64(1720)
+	observation := model.DispatchUsageObservation{
+		SyncedAt: now, ChannelId: 811, Downstream: "ds-ledger", DownstreamGroup: "g", RemoteChannelId: rid, UsedQuota: &late,
+	}
+	prev, err := model.ApplyDispatchUsageObservation(observation)
+	require.NoError(t, err)
+	require.NotNil(t, prev)
+	assert.Equal(t, int64(1700), *prev)
+	assertLedger(1720)
+	mapping, err = model.GetDispatchMapping(811, "ds-ledger", "g")
+	require.NoError(t, err)
+	assert.Nil(t, mapping.UsedQuota)
+
+	observation.RemoteChannelId = 999
+	_, err = model.ApplyDispatchUsageObservation(observation)
+	require.Error(t, err)
+	assertLedger(1720)
+}
+
 func TestChannelLastSyncTimeUpdateAndBackfill(t *testing.T) {
 	setupDispatcherTestDB(t)
 
