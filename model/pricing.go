@@ -216,9 +216,9 @@ func appendPricingEndpoint(endpoints []string, endpoint string) []string {
 
 func updatePricing() {
 	//modelRatios := common.GetModelRatios()
-	enableAbilities, err := GetAllEnableAbilityWithChannels()
+	enableAbilities, err := GetEnabledPricingAbilities()
 	if err != nil {
-		common.SysLog(common.LogText("GetAllEnableAbilityWithChannels error: %v", err))
+		common.SysLog(common.LogText("GetEnabledPricingAbilities error: %v", err))
 		return
 	}
 	// 预加载模型元数据与供应商一次，避免循环查询

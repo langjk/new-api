@@ -292,3 +292,35 @@ func TestCacheUpdateChannelSyncsAdvancedCustomConfig(t *testing.T) {
 
 	assert.Nil(t, channel2advancedCustomConfig[401])
 }
+
+func TestEnabledPricingAbilitiesCollapseChannelsExceptRelayRoutedTypes(t *testing.T) {
+	resetPricingEndpointTestTables(t)
+	for _, channel := range []struct{ id, channelType int }{
+		{801, constant.ChannelTypeOpenAI},
+		{802, constant.ChannelTypeOpenAI},
+		{803, constant.ChannelTypeAnthropic},
+		{804, constant.ChannelTypeAdvancedCustom},
+		{805, constant.ChannelTypeAdvancedCustom},
+	} {
+		insertPricingEndpointChannel(t, channel.id, channel.channelType, dto.ChannelOtherSettings{})
+		insertPricingEndpointAbility(t, channel.id, "shared-model")
+	}
+	insertPricingEndpointAbility(t, 802, "second-model")
+	require.NoError(t, DB.Create(&Ability{Group: "vip", Model: "shared-model", ChannelId: 802, Enabled: true}).Error)
+	require.NoError(t, DB.Create(&Ability{Group: "default", Model: "disabled-model", ChannelId: 801}).Error)
+
+	abilities, err := GetEnabledPricingAbilities()
+	require.NoError(t, err)
+	rows := make([]string, 0, len(abilities))
+	for _, ability := range abilities {
+		rows = append(rows, fmt.Sprintf("%s/%s/%d/%d", ability.Group, ability.Model, ability.ChannelType, ability.ChannelId))
+	}
+	assert.ElementsMatch(t, []string{
+		fmt.Sprintf("default/shared-model/%d/801", constant.ChannelTypeOpenAI),
+		fmt.Sprintf("default/second-model/%d/802", constant.ChannelTypeOpenAI),
+		fmt.Sprintf("vip/shared-model/%d/802", constant.ChannelTypeOpenAI),
+		fmt.Sprintf("default/shared-model/%d/803", constant.ChannelTypeAnthropic),
+		fmt.Sprintf("default/shared-model/%d/804", constant.ChannelTypeAdvancedCustom),
+		fmt.Sprintf("default/shared-model/%d/805", constant.ChannelTypeAdvancedCustom),
+	}, rows)
+}

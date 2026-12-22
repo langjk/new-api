@@ -2,11 +2,13 @@ package model
 
 import (
 	"errors"
+	"fmt"
 	"sort"
 	"strings"
 	"sync"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 
@@ -30,12 +32,22 @@ type AbilityWithChannel struct {
 	ChannelType int `json:"channel_type"`
 }
 
-func GetAllEnableAbilityWithChannels() ([]AbilityWithChannel, error) {
+// GetEnabledPricingAbilities returns the enabled abilities that pricing tells
+// apart: one row per group, model and channel type, plus one per channel for the
+// types whose endpoints come from the channel's own relay routes. Only Group,
+// Model, ChannelId (the lowest one in the row) and ChannelType are set. Pricing
+// must not load the raw rows, which number channels x groups x models.
+func GetEnabledPricingAbilities() ([]AbilityWithChannel, error) {
+	groupCol := "abilities." + commonGroupCol
+	routedChannel := fmt.Sprintf("CASE WHEN channels.type IN (%d, %d) THEN abilities.channel_id ELSE 0 END",
+		constant.ChannelTypeAdvancedCustom, constant.ChannelTypeTaskPlugin)
 	var abilities []AbilityWithChannel
 	err := DB.Table("abilities").
-		Select("abilities.*, channels.type as channel_type").
+		Select(groupCol+", abilities.model, MIN(abilities.channel_id) AS channel_id, channels.type AS channel_type").
 		Joins("left join channels on abilities.channel_id = channels.id").
 		Where("abilities.enabled = ?", true).
+		Group(groupCol + ", abilities.model, channels.type, " + routedChannel).
+		Order("MIN(abilities.channel_id)").
 		Scan(&abilities).Error
 	return abilities, err
 }

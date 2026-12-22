@@ -539,53 +539,33 @@ func GetChannelsByTag(tag string, idSort bool, selectAll bool, sortOptions ...Ch
 	return channels, err
 }
 
-func SearchChannels(keyword string, group string, model string, idSort bool, sortOptions ...ChannelSortOptions) ([]*Channel, error) {
-	return SearchChannelsWithOwner(keyword, group, model, idSort, 0, true, sortOptions...)
-}
-
-// SearchChannelsWithOwner limits a non-root caller to the channels it may
-// read: its own and its sub-accounts'.
-func SearchChannelsWithOwner(keyword string, group string, model string, idSort bool, creatorId int, isRoot bool, sortOptions ...ChannelSortOptions) ([]*Channel, error) {
-	var channels []*Channel
+// ChannelSearchQuery matches channels by keyword, group, and model. It limits a
+// non-root caller to the channels it may read: its own and its sub-accounts'.
+// Callers select the columns they need, so that a broad match does not read
+// every wide text column of the table.
+func ChannelSearchQuery(keyword string, group string, model string, creatorId int, isRoot bool) *gorm.DB {
 	modelsCol := "`models`"
-
-	// 如果是 PostgreSQL，使用双引号
-	if common.UsingMainDatabase(common.DatabaseTypePostgreSQL) {
-		modelsCol = `"models"`
-	}
-
 	baseURLCol := "`base_url`"
 	// 如果是 PostgreSQL，使用双引号
 	if common.UsingMainDatabase(common.DatabaseTypePostgreSQL) {
+		modelsCol = `"models"`
 		baseURLCol = `"base_url"`
 	}
 
-	order := resolveChannelSortOptions(idSort, sortOptions)
-
-	// 构造基础查询
-	baseQuery := DB.Model(&Channel{}).Omit("key")
+	query := DB.Model(&Channel{})
 	if !isRoot {
-		baseQuery = WhereChannelOwnedBy(baseQuery, creatorId, true)
+		query = WhereChannelOwnedBy(query, creatorId, true)
 	}
 
 	// 构造WHERE子句：非 Root 管理员不得按 key 字段探测
-	var whereClause string
-	var args []any
 	if isRoot {
-		whereClause = "(id = ? OR name LIKE ? OR " + commonKeyCol + " = ? OR " + baseURLCol + " LIKE ?) AND " + modelsCol + " LIKE ?"
-		args = []any{common.String2Int(keyword), "%" + keyword + "%", keyword, "%" + keyword + "%", "%" + model + "%"}
+		query = query.Where("(id = ? OR name LIKE ? OR "+commonKeyCol+" = ? OR "+baseURLCol+" LIKE ?) AND "+modelsCol+" LIKE ?",
+			common.String2Int(keyword), "%"+keyword+"%", keyword, "%"+keyword+"%", "%"+model+"%")
 	} else {
-		whereClause = "(id = ? OR name LIKE ? OR " + baseURLCol + " LIKE ?) AND " + modelsCol + " LIKE ?"
-		args = []any{common.String2Int(keyword), "%" + keyword + "%", "%" + keyword + "%", "%" + model + "%"}
+		query = query.Where("(id = ? OR name LIKE ? OR "+baseURLCol+" LIKE ?) AND "+modelsCol+" LIKE ?",
+			common.String2Int(keyword), "%"+keyword+"%", "%"+keyword+"%", "%"+model+"%")
 	}
-	baseQuery = ApplyChannelGroupFilter(baseQuery.Where(whereClause, args...), group)
-
-	// 执行查询
-	err := order.Apply(baseQuery).Find(&channels).Error
-	if err != nil {
-		return nil, err
-	}
-	return channels, nil
+	return ApplyChannelGroupFilter(query, group)
 }
 
 // GetChannelById loads a channel directly from the database, bypassing the

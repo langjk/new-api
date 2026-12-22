@@ -400,11 +400,8 @@ func GetAllChannels(c *gin.Context) {
 		typeCounts[r.Type] = r.Count
 	}
 	// Regions, dispatch downstreams, and creators come from all channels visible to this caller, not just this page.
-	var metadataChannels []*model.Channel
-	if err := applyChannelOwnerFilter(model.DB.Model(&model.Channel{}), callerRole, callerId).
-		Select("azure_meta", "dispatch_info").
-		Where("(azure_meta IS NOT NULL AND azure_meta <> ?) OR (dispatch_info IS NOT NULL AND dispatch_info <> ?)", "", "").
-		Find(&metadataChannels).Error; err != nil {
+	facets, err := visibleChannelFacets(callerRole, callerId)
+	if err != nil {
 		common.ApiError(c, err)
 		return
 	}
@@ -414,8 +411,8 @@ func GetAllChannels(c *gin.Context) {
 		return
 	}
 	common.ApiSuccess(c, gin.H{
-		"azure_regions":        channelAzureRegions(metadataChannels),
-		"dispatch_downstreams": channelDispatchDownstreams(metadataChannels),
+		"azure_regions":        facets.azureRegions,
+		"dispatch_downstreams": facets.dispatchDownstreams,
 		"creator_usernames":    creatorUsernames,
 		"creator_parents":      creatorParents,
 		"items":                channelData,
@@ -569,6 +566,36 @@ func SearchChannels(c *gin.Context) {
 	callerRole := c.GetInt("role")
 	callerId := c.GetInt("id")
 	isRoot := callerRole >= common.RoleRootUser
+	typeFilter := -1
+	if typeParam := c.Query("type"); typeParam != "" {
+		if tp, err := strconv.Atoi(typeParam); err == nil {
+			typeFilter = tp
+		}
+	}
+	page, _ := strconv.Atoi(c.DefaultQuery("p", "1"))
+	pageSize, _ := strconv.Atoi(c.DefaultQuery("page_size", "20"))
+	if page < 1 {
+		page = 1
+	}
+	if pageSize <= 0 {
+		pageSize = 20
+	} else if pageSize > 100 {
+		pageSize = 100
+	}
+
+	// Without a keyword, model, group, or metadata filter the match is every
+	// channel the caller may read, so the database pages it.
+	if !enableTagMode && keyword == "" && modelKeyword == "" && model.NormalizeChannelGroupFilter(group) == "" &&
+		len(azureRegionFilter) == 0 && len(azureTierFilter) == 0 && len(openAITierFilter) == 0 &&
+		len(creatorParentFilter) == 0 && len(creatorFilter) == 0 &&
+		len(dispatchDownstreamFilter) == 0 && len(dispatchStatusFilter) == 0 && targetNumber == 0 {
+		respondUnfilteredChannelSearch(c, statusFilter, typeFilter, sortOptions, page, pageSize)
+		return
+	}
+
+	// Matching reads only the columns the filters below need; the requested page
+	// is loaded in full afterwards.
+	matchColumns := []string{"id", "type", "status", "creator_id", "azure_meta", "openai_meta", "dispatch_info"}
 	channelData := make([]*model.Channel, 0)
 	if enableTagMode {
 		tags, err := model.SearchTagsWithOwner(keyword, group, modelKeyword, idSort, callerId, isRoot)
@@ -580,7 +607,7 @@ func SearchChannels(c *gin.Context) {
 			if tag != nil && *tag != "" {
 				var tagChannels []*model.Channel
 				err := sortOptions.Apply(applyChannelOwnerFilter(buildChannelListQuery(group, -1, -1), callerRole, callerId).Where("tag = ?", *tag)).
-					Omit("key").
+					Select(matchColumns).
 					Find(&tagChannels).Error
 				if err != nil {
 					common.ApiError(c, err)
@@ -590,12 +617,12 @@ func SearchChannels(c *gin.Context) {
 			}
 		}
 	} else {
-		channels, err := model.SearchChannelsWithOwner(keyword, group, modelKeyword, idSort, callerId, isRoot, sortOptions)
-		if err != nil {
+		if err := sortOptions.Apply(model.ChannelSearchQuery(keyword, group, modelKeyword, callerId, isRoot)).
+			Select(matchColumns).
+			Find(&channelData).Error; err != nil {
 			common.ApiError(c, err)
 			return
 		}
-		channelData = channels
 	}
 
 	if err := model.AnnotateChannelCreators(channelData); err != nil {
@@ -690,14 +717,6 @@ func SearchChannels(c *gin.Context) {
 		typeCounts[int64(channel.Type)]++
 	}
 
-	typeParam := c.Query("type")
-	typeFilter := -1
-	if typeParam != "" {
-		if tp, err := strconv.Atoi(typeParam); err == nil {
-			typeFilter = tp
-		}
-	}
-
 	if typeFilter >= 0 {
 		filtered := make([]*model.Channel, 0, len(channelData))
 		for _, ch := range channelData {
@@ -708,17 +727,6 @@ func SearchChannels(c *gin.Context) {
 		channelData = filtered
 	}
 
-	page, _ := strconv.Atoi(c.DefaultQuery("p", "1"))
-	pageSize, _ := strconv.Atoi(c.DefaultQuery("page_size", "20"))
-	if page < 1 {
-		page = 1
-	}
-	if pageSize <= 0 {
-		pageSize = 20
-	} else if pageSize > 100 {
-		pageSize = 100
-	}
-
 	total := len(channelData)
 	startIdx := total
 	if page-1 <= total/pageSize {
@@ -726,7 +734,11 @@ func SearchChannels(c *gin.Context) {
 	}
 	endIdx := min(startIdx+pageSize, total)
 
-	pagedData := channelData[startIdx:endIdx]
+	pagedData, err := loadChannelPage(channelData[startIdx:endIdx])
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
 
 	if err := model.AnnotateChannelKeyDuplicates(pagedData, c.GetInt("role") >= common.RoleRootUser); err != nil {
 		common.ApiError(c, err)
@@ -754,6 +766,105 @@ func SearchChannels(c *gin.Context) {
 		},
 	})
 	return
+}
+
+// loadChannelPage loads the full rows, without keys, of already matched channels
+// and keeps their order. A channel deleted since the match is left out.
+func loadChannelPage(matched []*model.Channel) ([]*model.Channel, error) {
+	page := make([]*model.Channel, 0, len(matched))
+	if len(matched) == 0 {
+		return page, nil
+	}
+	ids := make([]int, 0, len(matched))
+	for _, channel := range matched {
+		ids = append(ids, channel.Id)
+	}
+	var channels []*model.Channel
+	if err := model.DB.Omit("key").Where("id IN ?", ids).Find(&channels).Error; err != nil {
+		return nil, err
+	}
+	byID := make(map[int]*model.Channel, len(channels))
+	for _, channel := range channels {
+		byID[channel.Id] = channel
+	}
+	for _, id := range ids {
+		if channel := byID[id]; channel != nil {
+			page = append(page, channel)
+		}
+	}
+	if err := model.AnnotateChannelCreators(page); err != nil {
+		return nil, err
+	}
+	return page, nil
+}
+
+// respondUnfilteredChannelSearch answers a search that narrows the caller's
+// channels by status and type at most.
+func respondUnfilteredChannelSearch(c *gin.Context, statusFilter, typeFilter int, sortOptions model.ChannelSortOptions, page, pageSize int) {
+	callerRole := c.GetInt("role")
+	callerId := c.GetInt("id")
+
+	var counts []struct {
+		Type  int64
+		Count int64
+	}
+	if err := applyChannelOwnerFilter(buildChannelListQuery("", statusFilter, -1), callerRole, callerId).
+		Select("type, count(*) as count").Group("type").Find(&counts).Error; err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	typeCounts := make(map[int64]int64, len(counts))
+	total := 0
+	for _, row := range counts {
+		typeCounts[row.Type] = row.Count
+		if typeFilter < 0 || row.Type == int64(typeFilter) {
+			total += int(row.Count)
+		}
+	}
+
+	items := make([]*model.Channel, 0)
+	// Comparing pages first keeps an oversized page number from overflowing the offset.
+	if page-1 <= total/pageSize {
+		if err := sortOptions.Apply(applyChannelOwnerFilter(buildChannelListQuery("", statusFilter, typeFilter), callerRole, callerId)).
+			Limit(pageSize).Offset((page - 1) * pageSize).Omit("key").Find(&items).Error; err != nil {
+			common.ApiError(c, err)
+			return
+		}
+	}
+	if err := model.AnnotateChannelCreators(items); err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	if err := model.AnnotateChannelKeyDuplicates(items, callerRole >= common.RoleRootUser); err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	for _, item := range items {
+		clearChannelInfo(item)
+		redactChannelDispatchInfo(c, item)
+		redactSubAccountChannel(c, item)
+	}
+	facets, err := visibleChannelFacets(callerRole, callerId)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	creatorUsernames, creatorParents, err := visibleChannelCreators(callerRole, callerId)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	common.ApiSuccess(c, gin.H{
+		"azure_regions":        facets.azureRegions,
+		"dispatch_downstreams": facets.dispatchDownstreams,
+		"creator_usernames":    creatorUsernames,
+		"creator_parents":      creatorParents,
+		"items":                items,
+		"total":                total,
+		"page":                 page,
+		"page_size":            pageSize,
+		"type_counts":          typeCounts,
+	})
 }
 
 func GetChannel(c *gin.Context) {

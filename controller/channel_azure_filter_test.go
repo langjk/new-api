@@ -111,6 +111,9 @@ func TestChannelAzureFiltersDatabase(t *testing.T) {
 		{"multi-select page two", "?azure_region=eastus,westus&azure_tier=2,4&status=enabled&id_sort=true&page_size=2&p=2", true, common.RoleAdminUser, 3, []int{channels[0].Id}},
 		{"PTU union with tier preserves tag and type filters", "?azure_region=eastus,westus&azure_tier=2,ptu&status=enabled&id_sort=true&type=3&tag_mode=true", false, common.RoleAdminUser, 2, []int{channels[5].Id, channels[0].Id}},
 		{"repeated parameters normalized and owner isolated", "?azure_region=&azure_region=%20EASTUS%20,eastus,private-region&azure_tier=2&azure_tier=%20PTU%20,2&status=enabled&id_sort=true", true, common.RoleAdminUser, 3, []int{channels[5].Id, channels[1].Id, channels[0].Id}},
+		{"unfiltered search pages in the database", "?type=3&status=enabled&id_sort=true&page_size=1&p=2", false, common.RoleAdminUser, 3, []int{channels[2].Id}},
+		{"unfiltered search past the last page", "?type=3&status=enabled&p=10000000000", false, common.RoleAdminUser, 3, []int{}},
+		{"keyword search loads the page in match order", "?keyword=azure-filter&status=enabled&id_sort=true&page_size=2&p=2", false, common.RoleAdminUser, 4, []int{channels[1].Id, channels[0].Id}},
 		{"empty selections remove filters", "?azure_region=,,&azure_tier=%20&status=enabled&id_sort=true", false, common.RoleAdminUser, 4, []int{channels[5].Id, channels[2].Id, channels[1].Id, channels[0].Id}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -140,6 +143,8 @@ func TestChannelAzureFiltersDatabase(t *testing.T) {
 			for _, channel := range response.Data.Items {
 				ids = append(ids, channel.Id)
 				assert.Empty(t, channel.Key)
+				assert.Equal(t, "gpt-test", channel.Models)
+				assert.Equal(t, "vip", channel.Group)
 			}
 			assert.Equal(t, tc.ids, ids)
 			assert.Contains(t, response.Data.Regions, "westus")
@@ -148,6 +153,9 @@ func TestChannelAzureFiltersDatabase(t *testing.T) {
 			}
 			if tc.name == "multi-select unions intersect before pagination" {
 				assert.Equal(t, map[int]int{3: 2, 14: 1}, response.Data.TypeCounts)
+			}
+			if tc.name == "unfiltered search pages in the database" {
+				assert.Equal(t, map[int]int{3: 3, 14: 1}, response.Data.TypeCounts)
 			}
 			if tc.name == "combined filters page one" {
 				assert.Equal(t, map[int]int{3: 1, 14: 1}, response.Data.TypeCounts)

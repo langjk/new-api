@@ -113,7 +113,7 @@
   "Get Task error: %v": "创建任务查询请求失败: %v",
   "Get Task marshal body error: %v": "序列化任务查询请求体失败: %v",
   "Get Task status code: %d": "任务查询返回状态码 %d",
-  "GetAllEnableAbilityWithChannels error: %v": "GetAllEnableAbilityWithChannels 出错: %v",
+  "GetEnabledPricingAbilities error: %v": "GetEnabledPricingAbilities 出错: %v",
   "GetPasskeyByCredentialID: database error for credential ID: %v": "GetPasskeyByCredentialID: 按凭证 ID 查询数据库出错: %v",
   "GetPasskeyByCredentialID: empty credential ID": "GetPasskeyByCredentialID: 凭证 ID 为空",
   "GetPasskeyByCredentialID: passkey not found for credential ID length %d": "GetPasskeyByCredentialID: 未找到凭证 ID 对应的通行密钥，凭证 ID 长度 %d",
