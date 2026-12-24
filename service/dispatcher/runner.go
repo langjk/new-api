@@ -32,7 +32,18 @@ const (
 	manUsageBatchSize           = 50
 	manUsageLiveQuota           = 40
 	modelWhitelistBlockedReason = "模型白名单过滤后无可用模型，暂不派发"
+	openAIPrePushProbeModel     = "gpt-6-luna"
+	openAIPrePushProbeTimeout   = 10 * time.Second
+	openAIPrePushProbeFreshness = 30 * time.Second
 )
+
+type openAIPrePushCacheEntry struct {
+	key           string
+	baseURL       string
+	proxyURL      string
+	upstreamModel string
+	probedAt      int64
+}
 
 type RuntimeStatus struct {
 	Enabled             bool             `json:"enabled"`
@@ -149,7 +160,9 @@ type Runner struct {
 	usageClient map[string]*DownstreamClient
 	proxyPool   proxyPoolCache
 
-	guardBlocked map[int][]guardBlockedEntry
+	guardBlocked       map[int][]guardBlockedEntry
+	openAIPrePushCache map[int]openAIPrePushCacheEntry
+	openAIProbeFn      func(ctx context.Context, baseURL string, key string, proxyURL string, modelName string, table model.OpenAITierTable, timeout time.Duration) OpenAIProbeResult
 
 	usageRunning    bool
 	manUsageRunning bool
@@ -210,12 +223,14 @@ func Global() *Runner {
 
 func NewRunner() *Runner {
 	return &Runner{
-		cfg:               model.DefaultDispatchConfig(),
-		clients:           make(map[string]*DownstreamClient),
-		usageClient:       make(map[string]*DownstreamClient),
-		guardBlocked:      make(map[int][]guardBlockedEntry),
-		manUsageAttempted: make(map[int]int64),
-		reload:            make(chan struct{}, 1),
+		cfg:                model.DefaultDispatchConfig(),
+		clients:            make(map[string]*DownstreamClient),
+		usageClient:        make(map[string]*DownstreamClient),
+		guardBlocked:       make(map[int][]guardBlockedEntry),
+		openAIPrePushCache: make(map[int]openAIPrePushCacheEntry),
+		openAIProbeFn:      ProbeOpenAI,
+		manUsageAttempted:  make(map[int]int64),
+		reload:             make(chan struct{}, 1),
 	}
 }
 
@@ -1044,6 +1059,7 @@ func (r *Runner) deliverCreate(ctx context.Context, cfg model.DispatchConfig, ds
 	var identity *model.DispatchIdentity
 	var sanitizedReq any
 	var whitelistSummary map[string]any
+	var prePushSummary map[string]any
 	var createRes *CreateResult
 	var remoteID *int
 	foundBeforePost := false
@@ -1054,7 +1070,7 @@ func (r *Runner) deliverCreate(ctx context.Context, cfg model.DispatchConfig, ds
 			rid = *remoteID
 		}
 		remoteName := ""
-		details := make(map[string]any, 7)
+		details := make(map[string]any, 8)
 		details["master_channel"] = map[string]any{
 			"id":     row.Id,
 			"name":   row.Name,
@@ -1064,6 +1080,9 @@ func (r *Runner) deliverCreate(ctx context.Context, cfg model.DispatchConfig, ds
 		}
 		if whitelistSummary != nil {
 			details["model_whitelist"] = whitelistSummary
+		}
+		if prePushSummary != nil {
+			details["pre_push_probe"] = prePushSummary
 		}
 		if identity != nil {
 			remoteName = identity.Name
@@ -1306,7 +1325,7 @@ func (r *Runner) deliverCreate(ctx context.Context, cfg model.DispatchConfig, ds
 			return
 		}
 		var current model.Channel
-		if err := model.DB.Select("id", "status", "type", "models").First(&current, item.ChannelId).Error; err != nil || current.Status != common.ChannelStatusEnabled {
+		if err := model.DB.First(&current, item.ChannelId).Error; err != nil || current.Status != common.ChannelStatusEnabled {
 			stage = "复核主站渠道状态"
 			msg := "主站渠道已禁用，不派发"
 			_ = model.MarkDispatchExhausted(item.ChannelId, item.Downstream, item.DownstreamGroup, msg)
@@ -1332,6 +1351,35 @@ func (r *Runner) deliverCreate(ctx context.Context, cfg model.DispatchConfig, ds
 				recordOutcome(model.DispatchPushEventBlocked, model.DispatchPushStatusSkipped, modelWhitelistBlockedReason, 0)
 			}
 			return
+		}
+
+		if current.Type == constant.ChannelTypeOpenAI {
+			stage = "推送前 gpt-6-luna 核查"
+			outcome, summary, errMsg := r.verifyOpenAIPrePush(ctx, &current)
+			prePushSummary = summary
+			if ctx.Err() != nil {
+				return
+			}
+			switch outcome {
+			case openAIPrePushPassed:
+				// Healthy; proceed to create downstream channel.
+			case openAIPrePushDisabled:
+				_ = model.MarkDispatchExhausted(item.ChannelId, item.Downstream, item.DownstreamGroup, errMsg)
+				recordOutcome(model.DispatchPushEventExhausted, model.DispatchPushStatusFailed, errMsg, 0)
+				return
+			case openAIPrePushRetry:
+				if item.Attempts+1 >= cfg.RetryMaxAttempts {
+					_ = model.MarkDispatchExhausted(item.ChannelId, item.Downstream, item.DownstreamGroup, errMsg)
+					recordOutcome(model.DispatchPushEventExhausted, model.DispatchPushStatusFailed, errMsg, 0)
+					return
+				}
+				delay := int64(cfg.RetryBaseDelaySeconds) * (1 << min(item.Attempts, 20))
+				delay = min(delay, int64(cfg.RetryMaxDelaySeconds))
+				nextAt := time.Now().Unix() + delay
+				_ = model.MarkDispatchRetry(item.ChannelId, item.Downstream, item.DownstreamGroup, errMsg, nextAt, true)
+				recordOutcome(model.DispatchPushEventRetry, model.DispatchPushStatusRetry, errMsg, nextAt)
+				return
+			}
 		}
 
 		okBegin, bErr := model.BeginDispatchIdentityPost(identity.Id, expectedProxy)
@@ -3500,34 +3548,12 @@ func (r *Runner) OpenAINewProbe(ctx context.Context, cfg model.DispatchConfig) e
 				if ctx.Err() != nil {
 					return
 				}
-				res := ProbeOpenAI(ctx, baseURL, probeKey, proxyURL, upstreamModel, table, 10*time.Second)
+				res := r.probeOpenAI(ctx, baseURL, probeKey, proxyURL, upstreamModel, table, 10*time.Second)
 				if ctx.Err() != nil {
 					return
 				}
 				results[i] = res
-				entry := map[string]any{
-					"model":     modelName,
-					"probed_at": time.Now().Unix(),
-				}
-				if res.Tier != nil {
-					entry["tier"] = *res.Tier
-				}
-				if res.TPM != nil {
-					entry["tpm"] = *res.TPM
-				}
-				if res.RPM != nil {
-					entry["rpm"] = *res.RPM
-				}
-				if res.Version != "" {
-					entry["version"] = res.Version
-				}
-				if res.Status != nil {
-					entry["status"] = *res.Status
-				}
-				if res.Error != "" {
-					entry["err"] = truncateString(res.Error, 2000)
-				}
-				entries[i] = entry
+				entries[i] = buildOpenAIProbeEntry(modelName, res, time.Now().Unix(), probeKey, baseURL)
 			})
 		}
 		wg.Wait()
@@ -3544,17 +3570,8 @@ func (r *Runner) OpenAINewProbe(ctx context.Context, cfg model.DispatchConfig) e
 				anyHealthy = true
 				break
 			}
-			if matchedIdx >= 0 || res.Status == nil || *res.Status < http.StatusBadRequest || *res.Status == http.StatusProxyAuthRequired {
-				continue
-			}
-			if operation_setting.ShouldDisableByStatusCode(*res.Status) {
+			if matchedIdx < 0 && openAIProbeMatchesDisableRules(res) {
 				matchedIdx = i
-				continue
-			}
-			if strings.TrimSpace(res.Error) != "" {
-				if matched, _ := service.AcSearch(strings.ToLower(res.Error), operation_setting.AutomaticDisableKeywords, true); matched {
-					matchedIdx = i
-				}
 			}
 		}
 		if !anyHealthy && matchedIdx >= 0 {
@@ -3565,17 +3582,7 @@ func (r *Runner) OpenAINewProbe(ctx context.Context, cfg model.DispatchConfig) e
 				current.Key == ch.Key &&
 				ptrStringValue(current.BaseURL) == ptrStringValue(ch.BaseURL) {
 				matchedRes := results[matchedIdx]
-				errDetail := strings.TrimSpace(matchedRes.Error)
-				if errDetail != "" {
-					errDetail = strings.ReplaceAll(errDetail, probeKey, "[redacted]")
-					if baseURL != "" {
-						errDetail = strings.ReplaceAll(errDetail, baseURL, "[redacted]")
-					}
-				}
-				reason := fmt.Sprintf("[OpenAI配额探测] %s HTTP %d", models[matchedIdx], *matchedRes.Status)
-				if errDetail != "" {
-					reason = fmt.Sprintf("%s: %s", reason, truncateString(errDetail, 1000))
-				}
+				reason := formatOpenAIProbeFailureReason("[OpenAI配额探测]", models[matchedIdx], matchedRes, probeKey, baseURL)
 				if _, dErr := model.AutoDisableMasterChannel(ch.Id, reason); dErr != nil {
 					common.SysError(fmt.Sprintf("Failed to auto-disable OpenAI channel %d after probe failure: %v", ch.Id, dErr))
 				}
@@ -3586,6 +3593,275 @@ func (r *Runner) OpenAINewProbe(ctx context.Context, cfg model.DispatchConfig) e
 	r.status.LastOpenAIProbeAt = time.Now().Unix()
 	r.statusMu.Unlock()
 	return nil
+}
+
+type openAIPrePushOutcome int
+
+const (
+	openAIPrePushPassed openAIPrePushOutcome = iota
+	openAIPrePushDisabled
+	openAIPrePushRetry
+)
+
+func (r *Runner) probeOpenAI(ctx context.Context, baseURL string, key string, proxyURL string, modelName string, table model.OpenAITierTable, timeout time.Duration) OpenAIProbeResult {
+	fn := r.openAIProbeFn
+	if fn == nil {
+		fn = ProbeOpenAI
+	}
+	return fn(ctx, baseURL, key, proxyURL, modelName, table, timeout)
+}
+
+func buildOpenAIProbeEntry(modelName string, res OpenAIProbeResult, probedAt int64, probeKey string, baseURL string) map[string]any {
+	entry := map[string]any{
+		"model":     modelName,
+		"probed_at": probedAt,
+	}
+	if res.Tier != nil {
+		entry["tier"] = *res.Tier
+	}
+	if res.TPM != nil {
+		entry["tpm"] = *res.TPM
+	}
+	if res.RPM != nil {
+		entry["rpm"] = *res.RPM
+	}
+	if res.Version != "" {
+		entry["version"] = res.Version
+	}
+	if res.Status != nil {
+		entry["status"] = *res.Status
+	}
+	if errDetail := redactOpenAIProbeError(res.Error, probeKey, baseURL); errDetail != "" {
+		entry["err"] = truncateString(errDetail, 2000)
+	}
+	return entry
+}
+
+func openAIProbeMatchesDisableRules(res OpenAIProbeResult) bool {
+	if res.Status == nil || *res.Status < http.StatusBadRequest || *res.Status == http.StatusProxyAuthRequired {
+		return false
+	}
+	if operation_setting.ShouldDisableByStatusCode(*res.Status) {
+		return true
+	}
+	if strings.TrimSpace(res.Error) != "" {
+		if matched, _ := service.AcSearch(strings.ToLower(res.Error), operation_setting.AutomaticDisableKeywords, true); matched {
+			return true
+		}
+	}
+	return false
+}
+
+func redactOpenAIProbeError(raw string, probeKey string, baseURL string) string {
+	errDetail := strings.TrimSpace(raw)
+	if errDetail == "" {
+		return ""
+	}
+	if probeKey != "" {
+		errDetail = strings.ReplaceAll(errDetail, probeKey, "[redacted]")
+	}
+	if baseURL != "" {
+		errDetail = strings.ReplaceAll(errDetail, baseURL, "[redacted]")
+	}
+	return errDetail
+}
+
+func formatOpenAIProbeFailureReason(prefix string, modelName string, res OpenAIProbeResult, probeKey string, baseURL string) string {
+	errDetail := redactOpenAIProbeError(res.Error, probeKey, baseURL)
+	var head string
+	if res.Status != nil {
+		head = fmt.Sprintf("%s %s HTTP %d", prefix, modelName, *res.Status)
+	} else {
+		head = fmt.Sprintf("%s %s 探测失败", prefix, modelName)
+	}
+	if errDetail != "" {
+		return fmt.Sprintf("%s: %s", head, truncateString(errDetail, 1000))
+	}
+	return head
+}
+
+func freshOpenAIMetaProbePass(meta *string, modelName string, now int64, windowSeconds int64) (int64, int, bool) {
+	entries, err := model.ParseOpenAIMetaEntries(meta)
+	if err != nil || len(entries) == 0 {
+		return 0, 0, false
+	}
+	var latestAt int64
+	latestStatus := 0
+	found := false
+	for _, entry := range entries {
+		name, _ := entry["model"].(string)
+		if !strings.EqualFold(strings.TrimSpace(name), modelName) {
+			continue
+		}
+		var ts int64
+		switch v := entry["probed_at"].(type) {
+		case float64:
+			ts = int64(v)
+		case int64:
+			ts = v
+		case int:
+			ts = int64(v)
+		}
+		if ts <= 0 || (found && ts <= latestAt) {
+			continue
+		}
+		status := 0
+		switch v := entry["status"].(type) {
+		case float64:
+			status = int(v)
+		case int64:
+			status = int(v)
+		case int:
+			status = v
+		}
+		latestAt = ts
+		latestStatus = status
+		found = true
+	}
+	if !found || latestStatus < http.StatusOK || latestStatus >= http.StatusMultipleChoices {
+		return 0, 0, false
+	}
+	if now < latestAt || now-latestAt >= windowSeconds {
+		return 0, 0, false
+	}
+	return latestAt, latestStatus, true
+}
+
+func (r *Runner) verifyOpenAIPrePush(ctx context.Context, ch *model.Channel) (openAIPrePushOutcome, map[string]any, string) {
+	probeKey := firstNonEmptyKey(ch.Key)
+	if probeKey == "" {
+		msg := "[推送前gpt-6-luna核查] OpenAI 渠道缺少有效 API Key，不派发"
+		return openAIPrePushDisabled, map[string]any{
+			"model":  openAIPrePushProbeModel,
+			"cached": false,
+			"error":  "缺少有效 API Key",
+		}, msg
+	}
+	baseURL := strings.TrimSpace(ptrStringValue(ch.BaseURL))
+	proxyURL := strings.TrimSpace(ch.GetSetting().Proxy)
+	upstreamModel := openAIPrePushProbeModel
+	if ch.ModelMapping != nil && strings.TrimSpace(*ch.ModelMapping) != "" {
+		var modelMapping map[string]string
+		if common.UnmarshalJsonStr(*ch.ModelMapping, &modelMapping) == nil {
+			if mapped := strings.TrimSpace(modelMapping[openAIPrePushProbeModel]); mapped != "" {
+				upstreamModel = mapped
+			}
+		}
+	}
+
+	now := time.Now().Unix()
+	freshWindow := int64(openAIPrePushProbeFreshness.Seconds())
+
+	r.mu.Lock()
+	cached, hasCached := r.openAIPrePushCache[ch.Id]
+	r.mu.Unlock()
+	if hasCached &&
+		cached.key == probeKey &&
+		cached.baseURL == baseURL &&
+		cached.proxyURL == proxyURL &&
+		cached.upstreamModel == upstreamModel &&
+		now >= cached.probedAt &&
+		now-cached.probedAt < freshWindow {
+		return openAIPrePushPassed, map[string]any{
+			"model":          openAIPrePushProbeModel,
+			"upstream_model": upstreamModel,
+			"cached":         true,
+			"cache_source":   "memory",
+			"probed_at":      cached.probedAt,
+		}, ""
+	}
+
+	if metaAt, metaStatus, ok := freshOpenAIMetaProbePass(ch.OpenAIMeta, openAIPrePushProbeModel, now, freshWindow); ok {
+		return openAIPrePushPassed, map[string]any{
+			"model":          openAIPrePushProbeModel,
+			"upstream_model": upstreamModel,
+			"cached":         true,
+			"cache_source":   "openai_meta",
+			"probed_at":      metaAt,
+			"status":         metaStatus,
+		}, ""
+	}
+
+	table, err := model.GetOpenAITierTable()
+	if err != nil {
+		table = model.OpenAITierTable{}
+	}
+	started := time.Now()
+	res := r.probeOpenAI(ctx, baseURL, probeKey, proxyURL, upstreamModel, table, openAIPrePushProbeTimeout)
+	if ctx.Err() != nil {
+		return openAIPrePushRetry, nil, ""
+	}
+	probedAt := time.Now().Unix()
+	entry := buildOpenAIProbeEntry(openAIPrePushProbeModel, res, probedAt, probeKey, baseURL)
+	if _, saveErr := model.UpsertOpenAIModelProbeMetadata(ch.Id, entry); saveErr != nil {
+		common.SysError(fmt.Sprintf("Failed to upsert OpenAI pre-push probe metadata for channel %d: %v", ch.Id, saveErr))
+	}
+
+	summary := map[string]any{
+		"model":          openAIPrePushProbeModel,
+		"upstream_model": upstreamModel,
+		"cached":         false,
+		"probed_at":      probedAt,
+		"latency_ms":     max(0, time.Since(started).Milliseconds()),
+	}
+	if res.Status != nil {
+		summary["status"] = *res.Status
+	}
+	if res.Tier != nil {
+		summary["tier"] = *res.Tier
+	}
+	if res.TPM != nil {
+		summary["tpm"] = *res.TPM
+	}
+	if res.RPM != nil {
+		summary["rpm"] = *res.RPM
+	}
+	if errDetail := redactOpenAIProbeError(res.Error, probeKey, baseURL); errDetail != "" {
+		summary["error"] = truncateString(errDetail, 500)
+	}
+
+	if res.Status != nil && *res.Status >= http.StatusOK && *res.Status < http.StatusMultipleChoices {
+		r.mu.Lock()
+		if r.openAIPrePushCache == nil {
+			r.openAIPrePushCache = make(map[int]openAIPrePushCacheEntry)
+		}
+		if len(r.openAIPrePushCache) > 2048 {
+			for cid, item := range r.openAIPrePushCache {
+				if probedAt-item.probedAt >= freshWindow {
+					delete(r.openAIPrePushCache, cid)
+				}
+			}
+		}
+		r.openAIPrePushCache[ch.Id] = openAIPrePushCacheEntry{
+			key:           probeKey,
+			baseURL:       baseURL,
+			proxyURL:      proxyURL,
+			upstreamModel: upstreamModel,
+			probedAt:      probedAt,
+		}
+		r.mu.Unlock()
+		return openAIPrePushPassed, summary, ""
+	}
+
+	reason := formatOpenAIProbeFailureReason("[推送前gpt-6-luna核查]", openAIPrePushProbeModel, res, probeKey, baseURL)
+	if openAIProbeMatchesDisableRules(res) {
+		var latest model.Channel
+		if err := model.DB.First(&latest, ch.Id).Error; err == nil &&
+			latest.Status == common.ChannelStatusEnabled &&
+			latest.GetAutoBan() &&
+			latest.Key == ch.Key &&
+			ptrStringValue(latest.BaseURL) == ptrStringValue(ch.BaseURL) {
+			disabled, dErr := model.AutoDisableMasterChannel(ch.Id, reason)
+			if dErr != nil {
+				common.SysError(fmt.Sprintf("Failed to auto-disable OpenAI channel %d after pre-push probe failure: %v", ch.Id, dErr))
+			} else {
+				summary["auto_disabled"] = disabled
+			}
+		}
+		return openAIPrePushDisabled, summary, reason
+	}
+
+	return openAIPrePushRetry, summary, reason
 }
 
 func (r *Runner) startDashboardSync(ctx context.Context, cfg model.DispatchConfig) {

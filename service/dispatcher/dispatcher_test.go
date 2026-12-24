@@ -398,6 +398,7 @@ func TestNoahAzureDeliveryPriorityAndWeightOverride(t *testing.T) {
 
 		runner := NewRunner()
 		defer runner.closeClients()
+		runner.openAIProbeFn = stubHealthyOpenAIProbe
 		runner.clients["noahgrape"] = &DownstreamClient{
 			baseURL:        "http://mock-noahgrape.local",
 			authMode:       "token",
@@ -614,6 +615,7 @@ func TestRunnerEndToEndDeliveryRepushBindingAndHealthLinkage(t *testing.T) {
 
 	runner := NewRunner()
 	defer runner.closeClients()
+	runner.openAIProbeFn = stubHealthyOpenAIProbe
 	mockClient := &DownstreamClient{
 		baseURL:        "http://mock-ds.local",
 		authMode:       "token",
@@ -2139,6 +2141,7 @@ func TestDispatchPushLogPersistenceRedactionAndPruning(t *testing.T) {
 	}
 
 	runner := NewRunner()
+	runner.openAIProbeFn = stubHealthyOpenAIProbe
 	runner.clients["ds"] = client
 
 	require.NoError(t, runner.tick(context.Background(), savedCfg, model.DispatchSyncTriggerManual))
@@ -3562,6 +3565,7 @@ func TestDispatchModelWhitelistConfigPayloadAndAutoRecovery(t *testing.T) {
 
 		runner := NewRunner()
 		defer runner.closeClients()
+		runner.openAIProbeFn = stubHealthyOpenAIProbe
 		runner.clients["alpha"] = makeClient("alpha")
 		runner.clients["beta"] = makeClient("beta")
 		runner.clients["gamma"] = makeClient("gamma")
@@ -3664,4 +3668,308 @@ func TestDispatchModelWhitelistConfigPayloadAndAutoRecovery(t *testing.T) {
 		assert.Equal(t, "ok", betaMappingAfter.Status)
 		assert.NotNil(t, betaMappingAfter.RemoteChannelId)
 	})
+}
+
+func stubHealthyOpenAIProbe(_ context.Context, _ string, _ string, _ string, _ string, _ model.OpenAITierTable, _ time.Duration) OpenAIProbeResult {
+	status := http.StatusOK
+	return OpenAIProbeResult{Status: &status}
+}
+
+func TestOpenAIPrePushLunaProbe(t *testing.T) {
+	setupDispatcherTestDB(t)
+	now := time.Now().Unix()
+
+	oldRatios := ratio_setting.GetGroupRatioCopy()
+	t.Cleanup(func() {
+		raw, _ := common.Marshal(oldRatios)
+		_ = ratio_setting.UpdateGroupRatioByJSONString(string(raw))
+	})
+	require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(`{"default":1,"man-openai":1,"noah-openai":1,"noah-vertex":1}`))
+
+	oldCodes := operation_setting.AutomaticDisableStatusCodeRanges
+	oldKeywords := operation_setting.AutomaticDisableKeywords
+	operation_setting.AutomaticDisableStatusCodeRanges = []operation_setting.StatusCodeRange{{Start: 401, End: 401}}
+	operation_setting.AutomaticDisableKeywords = []string{
+		"your access was terminated due to violation of our policies",
+		"you have no credits remaining",
+	}
+	t.Cleanup(func() {
+		operation_setting.AutomaticDisableStatusCodeRanges = oldCodes
+		operation_setting.AutomaticDisableKeywords = oldKeywords
+	})
+
+	var probeMu sync.Mutex
+	probeCountByAuth := map[string]int{}
+	probedModelsByAuth := map[string][]string{}
+	transientRecovered := false
+
+	openaiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		var payload map[string]any
+		_ = common.Unmarshal(body, &payload)
+		modelName, _ := payload["model"].(string)
+		auth := r.Header.Get("Authorization")
+
+		probeMu.Lock()
+		probeCountByAuth[auth]++
+		probedModelsByAuth[auth] = append(probedModelsByAuth[auth], modelName)
+		recovered := transientRecovered
+		probeMu.Unlock()
+
+		w.Header().Set("Content-Type", "application/json")
+		switch auth {
+		case "Bearer sk-live-noluna", "Bearer sk-mapped", "Bearer sk-fresh-meta":
+			w.Header().Set("x-ratelimit-limit-tokens", "2000000")
+			w.Header().Set("x-ratelimit-limit-requests", "5000")
+			_, _ = w.Write([]byte(`{"id":"chatcmpl-ok","model":"` + modelName + `"}`))
+		case "Bearer sk-dead-401":
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"error":{"code":"invalid_api_key","message":"The OpenAI account associated with this API key sk-dead-401 has been deactivated."}}`))
+		case "Bearer sk-dead-429":
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`{"error":{"code":"access_terminated","message":"Your access was terminated due to violation of our policies."}}`))
+		case "Bearer sk-transient":
+			if !recovered {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = w.Write([]byte(`{"error":{"message":"upstream temporarily unavailable"}}`))
+				return
+			}
+			w.Header().Set("x-ratelimit-limit-tokens", "2000000")
+			_, _ = w.Write([]byte(`{"id":"chatcmpl-recovered","model":"gpt-6-luna"}`))
+		default:
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"id":"ok"}`))
+		}
+	}))
+	defer openaiSrv.Close()
+
+	var postMu sync.Mutex
+	postedKeys := map[string][]string{}
+	nextRemoteID := 70000
+	makeDownstreamClient := func(dsName string) *DownstreamClient {
+		return &DownstreamClient{
+			baseURL:        "http://mock-" + dsName + ".local",
+			authMode:       "token",
+			token:          "tok",
+			userID:         "1",
+			sendUserHeader: true,
+			httpClient: &http.Client{
+				Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+					rec := httptest.NewRecorder()
+					if req.Method == http.MethodPost && req.URL.Path == "/api/channel/" {
+						raw, _ := io.ReadAll(req.Body)
+						var body map[string]any
+						_ = common.Unmarshal(raw, &body)
+						chObj, _ := body["channel"].(map[string]any)
+						key, _ := chObj["key"].(string)
+						postMu.Lock()
+						nextRemoteID++
+						rid := nextRemoteID
+						postedKeys[dsName] = append(postedKeys[dsName], key)
+						postMu.Unlock()
+						_, _ = rec.WriteString(fmt.Sprintf(`{"success":true,"data":{"id":%d}}`, rid))
+					} else {
+						rec.WriteHeader(http.StatusNotFound)
+					}
+					return rec.Result(), nil
+				}),
+			},
+		}
+	}
+
+	cfg := model.DefaultDispatchConfig()
+	cfg.Enabled = true
+	cfg.RetryBaseDelaySeconds = 1
+	cfg.RetryMaxDelaySeconds = 60
+	cfg.RoutePrefixes = map[string]string{"man": "man", "noah": "noah"}
+	cfg.Downstreams = []model.DispatchDownstreamConfig{
+		{Name: "man", BaseURL: "http://mock-man.local", AuthMode: "token", Token: "t1", UserID: "1", SendUserHeader: true, Enabled: true, StatisticsMode: "none"},
+		{Name: "noah", BaseURL: "http://mock-noah.local", AuthMode: "token", Token: "t2", UserID: "1", SendUserHeader: true, Enabled: true, StatisticsMode: "none"},
+	}
+	savedCfg, err := model.SaveDispatchConfig(cfg, false)
+	require.NoError(t, err)
+
+	runner := NewRunner()
+	defer runner.closeClients()
+	runner.clients["man"] = makeDownstreamClient("man")
+	runner.clients["noah"] = makeDownstreamClient("noah")
+	require.NoError(t, runner.ensureInitialized())
+
+	baseURL := openaiSrv.URL
+	autoBan := 1
+	existingOtherMeta := fmt.Sprintf(`[{"model":"gpt-5.4","probed_at":%d,"status":200,"tpm":1000000,"tier":3}]`, now-600)
+	freshMeta := fmt.Sprintf(`[{"model":"gpt-6-luna","probed_at":%d,"status":200,"tpm":2000000}]`, now-5)
+	mappingJSON := `{"gpt-6-luna":"gpt-6-luna-custom"}`
+
+	// 1. Live OpenAI channel WITHOUT gpt-6-luna in Models -> force-probed once for both legs, preserves existing openai_meta.
+	liveNoLuna := model.Channel{
+		Type:        constant.ChannelTypeOpenAI,
+		Status:      common.ChannelStatusEnabled,
+		Name:        "oai-live-noluna",
+		BaseURL:     &baseURL,
+		Key:         "sk-live-noluna",
+		Models:      "gpt-5.4,gpt-image-2",
+		Group:       "default",
+		AutoBan:     &autoBan,
+		OpenAIMeta:  &existingOtherMeta,
+		CreatedTime: now - 600,
+	}
+	// 2. Dead key (HTTP 401) routed to both man and noah -> blocked before POST, auto-disabled, second leg skips without re-probing.
+	dead401 := model.Channel{
+		Type:        constant.ChannelTypeOpenAI,
+		Status:      common.ChannelStatusEnabled,
+		Name:        "oai-dead-401",
+		BaseURL:     &baseURL,
+		Key:         "sk-dead-401",
+		Models:      "gpt-6-luna",
+		Group:       "default",
+		AutoBan:     &autoBan,
+		CreatedTime: now - 600,
+	}
+	// 3. Dead key (HTTP 429 access_terminated keyword) -> blocked before POST and auto-disabled.
+	dead429 := model.Channel{
+		Type:        constant.ChannelTypeOpenAI,
+		Status:      common.ChannelStatusEnabled,
+		Name:        "oai-dead-429",
+		BaseURL:     &baseURL,
+		Key:         "sk-dead-429",
+		Models:      "gpt-6-luna",
+		Group:       "default",
+		AutoBan:     &autoBan,
+		CreatedTime: now - 600,
+	}
+	// 4. Transient 503 -> retries without disabling master channel, delivers after recovery.
+	transientCh := model.Channel{
+		Type:        constant.ChannelTypeOpenAI,
+		Status:      common.ChannelStatusEnabled,
+		Name:        "oai-transient",
+		BaseURL:     &baseURL,
+		Key:         "sk-transient",
+		Models:      "gpt-6-luna",
+		Group:       "default",
+		AutoBan:     &autoBan,
+		CreatedTime: now - 600,
+	}
+	// 5. Fresh openai_meta (<30s, status 200) -> skips live probe and delivers directly.
+	freshMetaCh := model.Channel{
+		Type:        constant.ChannelTypeOpenAI,
+		Status:      common.ChannelStatusEnabled,
+		Name:        "oai-fresh-meta",
+		BaseURL:     &baseURL,
+		Key:         "sk-fresh-meta",
+		Models:      "gpt-6-luna",
+		Group:       "default",
+		OpenAIMeta:  &freshMeta,
+		CreatedTime: now - 10,
+	}
+	// 6. ModelMapping for gpt-6-luna -> probes mapped upstream model name.
+	mappedCh := model.Channel{
+		Type:         constant.ChannelTypeOpenAI,
+		Status:       common.ChannelStatusEnabled,
+		Name:         "oai-mapped",
+		BaseURL:      &baseURL,
+		Key:          "sk-mapped",
+		Models:       "gpt-5.4",
+		ModelMapping: &mappingJSON,
+		Group:        "default",
+		CreatedTime:  now - 600,
+	}
+	// 7. Non-OpenAI channel (Vertex AI) -> never triggers OpenAI pre-push probe.
+	vertexCh := model.Channel{
+		Type:        constant.ChannelTypeVertexAi,
+		Status:      common.ChannelStatusEnabled,
+		Name:        "vertex-ch",
+		Key:         `{"type":"service_account"}`,
+		Models:      "gemini-4-neon",
+		Group:       "default",
+		CreatedTime: now - 600,
+	}
+
+	for _, ch := range []*model.Channel{&liveNoLuna, &dead401, &dead429, &transientCh, &freshMetaCh, &mappedCh, &vertexCh} {
+		require.NoError(t, model.DB.Create(ch).Error)
+	}
+
+	ctx := context.Background()
+	require.NoError(t, runner.Tick(ctx, savedCfg))
+
+	require.NoError(t, model.DB.Model(&model.Channel{}).Where("id = ?", liveNoLuna.Id).Update("group", "default,man-openai,noah-openai").Error)
+	require.NoError(t, model.DB.Model(&model.Channel{}).Where("id = ?", dead401.Id).Update("group", "default,man-openai,noah-openai").Error)
+	require.NoError(t, model.DB.Model(&model.Channel{}).Where("id = ?", dead429.Id).Update("group", "default,man-openai").Error)
+	require.NoError(t, model.DB.Model(&model.Channel{}).Where("id = ?", transientCh.Id).Update("group", "default,man-openai").Error)
+	require.NoError(t, model.DB.Model(&model.Channel{}).Where("id = ?", freshMetaCh.Id).Update("group", "default,man-openai").Error)
+	require.NoError(t, model.DB.Model(&model.Channel{}).Where("id = ?", mappedCh.Id).Update("group", "default,man-openai").Error)
+	require.NoError(t, model.DB.Model(&model.Channel{}).Where("id = ?", vertexCh.Id).Update("group", "default,noah-vertex").Error)
+
+	require.NoError(t, runner.Tick(ctx, savedCfg))
+
+	probeMu.Lock()
+	// liveNoLuna was routed to both man and noah, but probed only ONCE thanks to the 30s cache, forcing gpt-6-luna.
+	assert.Equal(t, 1, probeCountByAuth["Bearer sk-live-noluna"])
+	assert.Equal(t, []string{"gpt-6-luna"}, probedModelsByAuth["Bearer sk-live-noluna"])
+	// dead401 was routed to both man and noah, probed once -> auto-disabled -> second leg skipped without re-probing.
+	assert.Equal(t, 1, probeCountByAuth["Bearer sk-dead-401"])
+	assert.Equal(t, 1, probeCountByAuth["Bearer sk-dead-429"])
+	assert.Equal(t, 1, probeCountByAuth["Bearer sk-transient"])
+	// freshMetaCh already had a <30s 200 OK gpt-6-luna entry -> skipped live probe.
+	assert.Equal(t, 0, probeCountByAuth["Bearer sk-fresh-meta"])
+	// mappedCh probed the mapped upstream model name.
+	assert.Equal(t, []string{"gpt-6-luna-custom"}, probedModelsByAuth["Bearer sk-mapped"])
+	probeMu.Unlock()
+
+	postMu.Lock()
+	assert.ElementsMatch(t, []string{"sk-live-noluna", "sk-fresh-meta", "sk-mapped"}, postedKeys["man"])
+	assert.ElementsMatch(t, []string{"sk-live-noluna", `{"type":"service_account"}`}, postedKeys["noah"])
+	postMu.Unlock()
+
+	// Verify liveNoLuna preserved existing gpt-5.4 entry and upserted gpt-6-luna entry in openai_meta.
+	var savedLive model.Channel
+	require.NoError(t, model.DB.First(&savedLive, liveNoLuna.Id).Error)
+	liveEntries, err := model.ParseOpenAIMetaEntries(savedLive.OpenAIMeta)
+	require.NoError(t, err)
+	require.Len(t, liveEntries, 2)
+	entryModels := []string{liveEntries[0]["model"].(string), liveEntries[1]["model"].(string)}
+	assert.ElementsMatch(t, []string{"gpt-5.4", "gpt-6-luna"}, entryModels)
+
+	// Verify dead401 and dead429 were auto-disabled and their keys redacted in push logs.
+	var savedDead401, savedDead429 model.Channel
+	require.NoError(t, model.DB.First(&savedDead401, dead401.Id).Error)
+	require.NoError(t, model.DB.First(&savedDead429, dead429.Id).Error)
+	assert.Equal(t, common.ChannelStatusAutoDisabled, savedDead401.Status)
+	assert.Equal(t, common.ChannelStatusAutoDisabled, savedDead429.Status)
+	if savedDead401.OpenAIMeta != nil {
+		assert.NotContains(t, *savedDead401.OpenAIMeta, "sk-dead-401")
+	}
+
+	deadLogs, _, _, err := model.GetDispatchPushLogs(model.DispatchPushLogFilter{ChannelId: dead401.Id}, 0, 10)
+	require.NoError(t, err)
+	require.Len(t, deadLogs, 2)
+	for _, lg := range deadLogs {
+		assert.Equal(t, model.DispatchPushStatusFailed, lg.Status)
+		assert.NotContains(t, lg.ErrorMessage, "sk-dead-401")
+		assert.NotContains(t, string(lg.Details), "sk-dead-401")
+	}
+
+	// Verify transientCh stayed enabled, marked retry (not exhausted), and succeeds on next tick after recovery.
+	var savedTransient model.Channel
+	require.NoError(t, model.DB.First(&savedTransient, transientCh.Id).Error)
+	assert.Equal(t, common.ChannelStatusEnabled, savedTransient.Status)
+	transMapping, err := model.GetDispatchMapping(transientCh.Id, "man", "openai")
+	require.NoError(t, err)
+	require.NotNil(t, transMapping)
+	assert.Equal(t, "failed", transMapping.Status)
+	assert.False(t, transMapping.Exhausted)
+	assert.Greater(t, transMapping.NextAttemptAt, int64(0))
+
+	probeMu.Lock()
+	transientRecovered = true
+	probeMu.Unlock()
+	require.NoError(t, model.DB.Model(&model.DispatchMapping{}).
+		Where("id = ?", transMapping.Id).Update("next_attempt_at", 0).Error)
+	require.NoError(t, runner.Tick(ctx, savedCfg))
+
+	transMappingAfter, err := model.GetDispatchMapping(transientCh.Id, "man", "openai")
+	require.NoError(t, err)
+	require.NotNil(t, transMappingAfter)
+	assert.Equal(t, "ok", transMappingAfter.Status)
+	require.NotNil(t, transMappingAfter.RemoteChannelId)
 }

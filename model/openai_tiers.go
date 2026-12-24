@@ -143,6 +143,101 @@ func openAIEntryHasQuota(entry map[string]any) bool {
 	return ok && tpm > 0
 }
 
+func mergeOpenAIProbeEntry(prev map[string]any, hasPrev bool, fresh map[string]any) map[string]any {
+	modelName, _ := fresh["model"].(string)
+	if hasPrev {
+		prevAt, _ := azureEntryInt64(prev["probed_at"])
+		freshAt, _ := azureEntryInt64(fresh["probed_at"])
+		if prevAt > freshAt {
+			return prev
+		}
+		if !openAIEntryHasQuota(fresh) && openAIEntryHasQuota(prev) {
+			kept := maps.Clone(prev)
+			kept["model"] = modelName
+			kept["probed_at"] = fresh["probed_at"]
+			if status, ok := fresh["status"]; ok {
+				kept["status"] = status
+			} else {
+				delete(kept, "status")
+			}
+			if errMsg, ok := fresh["err"]; ok {
+				kept["err"] = errMsg
+			} else {
+				delete(kept, "err")
+			}
+			return kept
+		}
+	}
+	return fresh
+}
+
+// UpsertOpenAIModelProbeMetadata atomically updates a single model entry in
+// openai_meta while preserving all other models' entries and prior valid quota
+// details when a probe does not return quota headers.
+func UpsertOpenAIModelProbeMetadata(channelID int, fresh map[string]any) (bool, error) {
+	if fresh == nil {
+		return false, nil
+	}
+	modelName, _ := fresh["model"].(string)
+	targetKey := strings.ToLower(strings.TrimSpace(modelName))
+	if targetKey == "" {
+		return false, nil
+	}
+	for range 5 {
+		var current Channel
+		if err := silentDB().Select("id", "type", "openai_meta").First(&current, channelID).Error; err != nil {
+			return false, err
+		}
+		if current.Type != constant.ChannelTypeOpenAI {
+			return false, nil
+		}
+		existing, _ := ParseOpenAIMetaEntries(current.OpenAIMeta)
+		merged := make([]map[string]any, 0, len(existing)+1)
+		var prevMatch map[string]any
+		hasPrev := false
+		for _, prev := range existing {
+			name, _ := prev["model"].(string)
+			key := strings.ToLower(strings.TrimSpace(name))
+			if key == targetKey {
+				prevAt, _ := azureEntryInt64(prev["probed_at"])
+				if !hasPrev {
+					prevMatch = prev
+					hasPrev = true
+				} else {
+					oldAt, _ := azureEntryInt64(prevMatch["probed_at"])
+					if prevAt > oldAt {
+						prevMatch = prev
+					}
+				}
+				continue
+			}
+			merged = append(merged, prev)
+		}
+		merged = append(merged, mergeOpenAIProbeEntry(prevMatch, hasPrev, fresh))
+		encoded, err := common.Marshal(merged)
+		if err != nil {
+			return false, err
+		}
+		if current.OpenAIMeta != nil && *current.OpenAIMeta == string(encoded) {
+			return false, nil
+		}
+		query := silentDB().Model(&Channel{}).Where("id = ? AND type = ?", channelID, constant.ChannelTypeOpenAI)
+		if current.OpenAIMeta == nil {
+			query = query.Where("openai_meta IS NULL")
+		} else {
+			query = query.Where("openai_meta = ?", *current.OpenAIMeta)
+		}
+		result := query.Update("openai_meta", string(encoded))
+		if result.Error != nil {
+			return false, result.Error
+		}
+		if result.RowsAffected == 1 {
+			return true, nil
+		}
+	}
+	return false, errors.New("OpenAI metadata changed concurrently; retry probe")
+}
+
 // SaveOpenAIProbeMetadata atomically updates openai_meta from a full-model probe
 // batch while preserving newer concurrent manual test results and keeping prior
 // valid quota details if a refresh probe fails to retrieve usable quota.
@@ -187,32 +282,7 @@ func SaveOpenAIProbeMetadata(channelID int, probedEntries []map[string]any) (boo
 				continue
 			}
 			prev, hasPrev := existingByModel[key]
-			if hasPrev {
-				prevAt, _ := azureEntryInt64(prev["probed_at"])
-				freshAt, _ := azureEntryInt64(fresh["probed_at"])
-				if prevAt > freshAt {
-					merged = append(merged, prev)
-					continue
-				}
-				if !openAIEntryHasQuota(fresh) && openAIEntryHasQuota(prev) {
-					kept := maps.Clone(prev)
-					kept["model"] = modelName
-					kept["probed_at"] = fresh["probed_at"]
-					if status, ok := fresh["status"]; ok {
-						kept["status"] = status
-					} else {
-						delete(kept, "status")
-					}
-					if errMsg, ok := fresh["err"]; ok {
-						kept["err"] = errMsg
-					} else {
-						delete(kept, "err")
-					}
-					merged = append(merged, kept)
-					continue
-				}
-			}
-			merged = append(merged, fresh)
+			merged = append(merged, mergeOpenAIProbeEntry(prev, hasPrev, fresh))
 		}
 		if len(merged) == 0 {
 			return false, nil
