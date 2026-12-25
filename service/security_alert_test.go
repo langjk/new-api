@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/setting/system_setting"
 	"github.com/stretchr/testify/assert"
@@ -1083,4 +1084,48 @@ func TestSecurityAlertIntrusionSigns(t *testing.T) {
 		}
 		assert.Equal(t, []AnonymousProbeFinding{{Scope: "site", Count: securityProbeSiteAddresses}}, found)
 	})
+}
+
+func TestFeishuSecurityCardContent(t *testing.T) {
+	require.NoError(t, i18n.Init())
+	previousAddress, previousLanguage := system_setting.ServerAddress, common.DefaultLanguage
+	common.DefaultLanguage = ""
+	system_setting.ServerAddress = "https://hub.example.com/"
+	t.Cleanup(func() { system_setting.ServerAddress, common.DefaultLanguage = previousAddress, previousLanguage })
+	const feishu, lark = "https://open.feishu.cn/open-apis/bot/v2/hook/x", "https://open.larksuite.com/open-apis/bot/v2/hook/x"
+	keyView := SecurityAlertEvent{
+		Rule: "secret_disclosure", Severity: SecuritySeverityCritical, Action: "channel.key_view", Username: "root", ActorRole: common.RoleRootUser,
+		AuthMethod: "access_token", IP: "8.8.8.8", Method: "POST", Route: "/api/channel/:id/key", Success: true, Params: map[string]any{"name": "azure-01", "id": 7},
+	}
+	for name, tc := range map[string]struct {
+		url      string
+		event    SecurityAlertEvent
+		title    string
+		contains []string
+		excludes []string
+	}{
+		"operation in Chinese": {feishu, keyView, "🔴 [严重] 查看渠道密钥",
+			[]string{"root (超级管理员)", "2023-11-15 06:13:20 (UTC+8)", "8.8.8.8 (美国)", "azure-01 (ID 7)", "✅ 成功", "访问令牌", "处理建议", "https://hub.example.com/usage-logs/audit"}, nil},
+		"operation for Lark": {lark, keyView, "🔴 [Critical] Viewed a channel key", []string{"8.8.8.8 (United States)", "What to do"}, nil},
+		"unknown action keeps its summary": {feishu, SecurityAlertEvent{Rule: "x", Severity: SecuritySeverityHigh, Action: "new.action", Summary: "Did something", Success: true},
+			"🟠 [高危] new.action", []string{"Did something"}, nil},
+		"attempted name cannot mention the chat": {feishu, SecurityAlertEvent{Rule: "failure_burst", Severity: SecuritySeverityHigh, Action: "login.failed", Count: 5, WindowMin: 5,
+			Params: map[string]any{"attempted_username": "<at id=all></at>**x**"}}, "🟠 [高危] 登录失败：5 分钟 5 次", []string{"&#60;at id=all&#62;", "❌ 失败"}, []string{"<at", "**x**"}},
+		"site scan": {feishu, SecurityAlertEvent{Rule: "anonymous_probe", Severity: SecuritySeverityHigh, Action: model.AuditActionAnonymousProbe,
+			Params: map[string]any{"scope": "site", "count": 30, "window_minutes": 60}}, "🟠 [高危] 30 个 IP 未登录扫描接口", []string{"60 分钟 30 个 IP", "🛡️ 已拒绝"}, nil},
+		"heartbeat": {feishu, SecurityAlertEvent{Rule: "heartbeat", Severity: SecuritySeverityInfo, Count: 7, Params: map[string]any{"undelivered": int64(2)}},
+			"✅ 安全告警运行正常", []string{"24 小时高危事件**\n7", "未送达告警**\n2"}, []string{"处理建议"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			card := buildFeishuSecurityCard(tc.url, SecurityAlertWebhookPayload{Timestamp: 1700000000, Event: tc.event})
+			assert.Equal(t, tc.title, card["header"].(map[string]any)["title"].(map[string]any)["content"])
+			body := fmt.Sprint(card["elements"])
+			for _, want := range tc.contains {
+				assert.Contains(t, body, want)
+			}
+			for _, unwanted := range append(tc.excludes, "<no value>", "<nil>", "****") {
+				assert.NotContains(t, body, unwanted)
+			}
+		})
+	}
 }

@@ -145,6 +145,13 @@ func TestLocalesRenderEveryKey(t *testing.T) {
 		}
 		slices.Sort(keysByLang[lang])
 	}
+	// Alert card texts are looked up by rule and action, so they have no constant.
+	for _, key := range keysByLang[LangEn] {
+		if strings.HasPrefix(key, "security.card.") {
+			declared = append(declared, key)
+		}
+	}
+	slices.Sort(declared)
 	for _, lang := range SupportedLanguages() {
 		assert.Equal(t, declared, keysByLang[lang], lang)
 		for _, key := range keysByLang[lang] {

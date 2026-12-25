@@ -644,16 +644,7 @@ func (e *securityAlertEngine) sendTest(actorName, ip string) (int, error) {
 }
 
 func renderSecurityAlertMessage(lang string, event SecurityAlertEvent) (string, string) {
-	actor := event.Username
-	if actor == "" {
-		if attempted := model.AuditParamString(event.Params["attempted_username"]); attempted != "" {
-			actor = attempted
-		} else if event.UserID > 0 {
-			actor = fmt.Sprintf("user#%d", event.UserID)
-		} else {
-			actor = "anonymous"
-		}
-	}
+	actor := securityAlertActor(event)
 	result := "success"
 	if !event.Success {
 		result = "failed"
@@ -723,6 +714,20 @@ func renderSecurityAlertMessage(lang string, event SecurityAlertEvent) (string, 
 	}
 }
 
+// securityAlertActor names who caused the event, or whose account was tried.
+func securityAlertActor(event SecurityAlertEvent) string {
+	switch attempted := model.AuditParamString(event.Params["attempted_username"]); {
+	case event.Username != "":
+		return event.Username
+	case attempted != "":
+		return attempted
+	case event.UserID > 0:
+		return fmt.Sprintf("user#%d", event.UserID)
+	default:
+		return "anonymous"
+	}
+}
+
 func securityRoleLabel(role int) string {
 	switch role {
 	case common.RoleRootUser:
@@ -752,17 +757,6 @@ func generateFeishuBotSignature(secret string, timestamp int64) string {
 	return base64.StdEncoding.EncodeToString(mac.Sum(nil))
 }
 
-func feishuCardHeaderTemplate(severity string) string {
-	switch strings.ToLower(strings.TrimSpace(severity)) {
-	case SecuritySeverityCritical, SecuritySeverityHigh:
-		return "red"
-	case SecuritySeverityMedium:
-		return "orange"
-	default:
-		return "blue"
-	}
-}
-
 func marshalSecurityWebhookPayload(webhookURL, secret string, payload SecurityAlertWebhookPayload) ([]byte, bool, error) {
 	if !isFeishuBotWebhookURL(webhookURL) {
 		data, err := common.Marshal(payload)
@@ -774,45 +768,10 @@ func marshalSecurityWebhookPayload(webhookURL, secret string, payload SecurityAl
 		ts = time.Now().Unix()
 	}
 
-	footerParts := []string{
-		fmt.Sprintf("Time: %s", time.Unix(ts, 0).UTC().Format(time.RFC3339)),
-	}
-	if payload.Event.Node != "" {
-		footerParts = append(footerParts, "Node: "+payload.Event.Node)
-	}
-	if payload.Event.EventID != "" {
-		footerParts = append(footerParts, "Event ID: "+payload.Event.EventID)
-	}
-
+	payload.Timestamp = ts
 	body := map[string]any{
 		"msg_type": "interactive",
-		"card": map[string]any{
-			"config": map[string]any{
-				"wide_screen_mode": true,
-			},
-			"header": map[string]any{
-				"template": feishuCardHeaderTemplate(payload.Event.Severity),
-				"title": map[string]any{
-					"tag":     "plain_text",
-					"content": payload.Title,
-				},
-			},
-			"elements": []any{
-				map[string]any{
-					"tag":     "markdown",
-					"content": payload.Content,
-				},
-				map[string]any{
-					"tag": "note",
-					"elements": []any{
-						map[string]any{
-							"tag":     "plain_text",
-							"content": strings.Join(footerParts, " | "),
-						},
-					},
-				},
-			},
-		},
+		"card":     buildFeishuSecurityCard(webhookURL, payload),
 	}
 	if secret != "" {
 		body["timestamp"] = strconv.FormatInt(ts, 10)
