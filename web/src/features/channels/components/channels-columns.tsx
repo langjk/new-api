@@ -101,6 +101,7 @@ import type { Channel } from '../types'
 import { AzureQuotaBadge } from './azure-quota-badge'
 import { OpenAIQuotaBadge } from './openai-quota-badge'
 import { ChannelBalanceDetails } from './channel-balance-details'
+import { ChannelCreatedAtCell } from './channel-created-at-cell'
 import { ChannelRowActionsLayoutContext } from './channel-row-actions-context'
 import { TaskPluginChannelBadge } from './channel-type-badge'
 import { useChannels } from './channels-provider'
@@ -1172,7 +1173,7 @@ export function useChannelsColumns(
         enableSorting: false,
       },
 
-      // Created time column（渠道新建时间，原数据直接展示）
+      // Created time column（渠道新建时间 + 存活时间）
       {
         accessorKey: 'created_time',
         header: t('Created At'),
@@ -1180,12 +1181,7 @@ export function useChannelsColumns(
           if (isTagAggregateRow(row.original)) {
             return null
           }
-          const ts = row.getValue('created_time') as number
-          return ts ? (
-            <span className='text-muted-foreground text-xs whitespace-nowrap'>
-              {formatTimestampToDate(ts)}
-            </span>
-          ) : null
+          return <ChannelCreatedAtCell channel={row.original} />
         },
         size: 180,
         minSize: 150,
