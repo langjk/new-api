@@ -1774,7 +1774,7 @@
       "get": {
         "summary": "获取所有用户",
         "deprecated": false,
-        "description": "👨‍💼 需要管理员权限（Admin）",
+        "description": "👨‍💼 需要管理员权限（Admin）。Root 返回全部；其他管理员只返回自己和子账号的基本信息",
         "tags": [
           "用户管理"
         ],
@@ -4362,7 +4362,7 @@
       "get": {
         "summary": "获取日志统计",
         "deprecated": false,
-        "description": "👨‍💼 需要管理员权限（Admin）",
+        "description": "👨‍💼 需要管理员权限（Admin）。Root 返回全部；其他管理员只统计自己和子账号的日志",
         "tags": [
           "日志"
         ],

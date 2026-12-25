@@ -108,7 +108,12 @@ func TestLogExportDatabaseMatrix(t *testing.T) {
 				mainType = common.DatabaseTypeSQLite
 			}
 			useLogExportDatabases(t, mainDB, db, mainType, tc.typ)
-			require.NoError(t, mainDB.AutoMigrate(&model.Channel{}))
+			require.NoError(t, mainDB.AutoMigrate(&model.Channel{}, &model.User{}))
+			require.NoError(t, mainDB.Create(&[]model.User{
+				{Id: 1, Username: "alice", Role: common.RoleAdminUser, AffCode: "a1", Email: "alice@example.com", Remark: "root note"},
+				{Id: 2, Username: "bob", Role: common.RoleAdminUser, AffCode: "a2", ParentId: 1},
+				{Id: 3, Username: "carol", Role: common.RoleAdminUser, AffCode: "a3"},
+			}).Error)
 			if tc.kind == "clickhouse" {
 				t.Setenv("LOG_SQL_DSN", isolatedDSN)
 				require.NoError(t, model.InitLogDB())
@@ -148,6 +153,40 @@ func TestLogExportDatabaseMatrix(t *testing.T) {
 			listed = callLogHandler(t, GetAllLogs, 3, common.RoleAdminUser, query+"&channel=9")[0]
 			require.Equal(t, true, listed["success"])
 			assert.EqualValues(t, 0, listed["data"].(map[string]any)["total"], "another user's test on the channel stays hidden")
+
+			// Log statistics and the user list cover the supplier and its sub-accounts.
+			for _, stat := range []struct {
+				userID, role int
+				filter       string
+				quota        int
+			}{
+				{3, common.RoleRootUser, "", 30},
+				{1, common.RoleAdminUser, "", 30},
+				{1, common.RoleAdminUser, "&username=bob", 20},
+				{1, common.RoleAdminUser, "&channel=8", 0},
+				{2, common.RoleAdminUser, "", 20},
+				{2, common.RoleAdminUser, "&username=alice", 0},
+				{3, common.RoleAdminUser, "&username=al%25&creator_username=alice", 0},
+			} {
+				got := callLogHandler(t, GetLogsStat, stat.userID, stat.role, query+stat.filter)[0]
+				require.Equal(t, true, got["success"])
+				assert.EqualValues(t, stat.quota, got["data"].(map[string]any)["quota"], "user %d %s", stat.userID, stat.filter)
+			}
+			for userID, want := range map[int][]string{1: {"bob", "alice"}, 2: {"bob"}, 3: {"carol"}} {
+				got := callLogHandler(t, GetAllUsers, userID, common.RoleAdminUser, "")[0]
+				require.Equal(t, true, got["success"])
+				page := got["data"].(map[string]any)
+				assert.EqualValues(t, len(want), page["total"])
+				names := make([]string, 0, len(want))
+				for _, item := range page["items"].([]any) {
+					user := item.(map[string]any)
+					names = append(names, user["username"].(string))
+					for _, field := range []string{"email", "remark", "setting", "quota", "password"} {
+						assert.NotContains(t, user, field)
+					}
+				}
+				assert.Equal(t, want, names)
+			}
 
 			own := callLogHandler(t, ExportUserLogs, 1, common.RoleCommonUser, query)
 			require.Len(t, own, 3)

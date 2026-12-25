@@ -592,8 +592,21 @@ func Register(c *gin.Context) {
 	return
 }
 
+// GetAllUsers lists every user for root. Any other administrator gets basic
+// information about their own account and its sub-accounts.
 func GetAllUsers(c *gin.Context) {
 	pageInfo := common.GetPageQuery(c)
+	if c.GetInt("role") < common.RoleRootUser {
+		users, total, err := model.ListSupervisedUsers(c.GetInt("id"), pageInfo.GetStartIdx(), pageInfo.GetPageSize())
+		if err != nil {
+			common.ApiError(c, err)
+			return
+		}
+		pageInfo.SetTotal(int(total))
+		pageInfo.SetItems(users)
+		common.ApiSuccess(c, pageInfo)
+		return
+	}
 	sortOptions := model.NewUserSortOptions(c.Query("sort_by"), c.Query("sort_order"))
 	users, total, err := model.GetAllUsers(pageInfo, sortOptions)
 	if err == nil {

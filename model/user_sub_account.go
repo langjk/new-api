@@ -51,6 +51,36 @@ func SupervisedUserIDs(userID int) ([]int, error) {
 	return append([]int{userID}, ids...), nil
 }
 
+// SupervisedUser is the basic view of an account in a supplier's user list. It
+// leaves out contact, login binding, balance, setting and remark fields.
+type SupervisedUser struct {
+	Id          int    `json:"id"`
+	Username    string `json:"username"`
+	DisplayName string `json:"display_name"`
+	Role        int    `json:"role"`
+	Status      int    `json:"status"`
+	Group       string `json:"group"`
+	ParentId    int    `json:"parent_id"`
+	CreatedAt   int64  `json:"created_at"`
+	LastLoginAt int64  `json:"last_login_at"`
+}
+
+// ListSupervisedUsers returns one page of userID's own account and its live
+// sub-accounts, newest first, with the total number of them.
+func ListSupervisedUsers(userID int, startIdx int, num int) ([]SupervisedUser, int64, error) {
+	users := make([]SupervisedUser, 0)
+	if userID <= 0 {
+		return users, 0, nil
+	}
+	query := DB.Model(&User{}).Where("id = ? OR parent_id = ?", userID, userID)
+	var total int64
+	if err := query.Session(&gorm.Session{}).Count(&total).Error; err != nil {
+		return nil, 0, err
+	}
+	err := query.Session(&gorm.Session{}).Order("id desc").Limit(num).Offset(startIdx).Find(&users).Error
+	return users, total, err
+}
+
 // SubAccountParentIDs maps every supplier sub-account id, soft-deleted ones
 // included, to the id of its top-level supplier.
 func SubAccountParentIDs() (map[int]int, error) {

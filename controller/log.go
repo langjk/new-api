@@ -265,13 +265,31 @@ func GetLogByKey(c *gin.Context) {
 	})
 }
 
+// GetLogsStat sums every user's consumption for root. Any other administrator
+// gets only the consumption of their own account and its sub-accounts.
 func GetLogsStat(c *gin.Context) {
-	filter, err := logFilterFromQuery(c, true)
+	isRoot := c.GetInt("role") >= common.RoleRootUser
+	filter, err := logFilterFromQuery(c, isRoot)
 	if err != nil {
 		common.ApiError(c, err)
 		return
 	}
-	stat, err := model.SumUsedQuotaWithFilter(filter)
+	var stat model.Stat
+	if isRoot {
+		stat, err = model.SumUsedQuotaWithFilter(filter)
+	} else {
+		// Both only narrow the caller's own scope.
+		filter.Username = c.Query("username")
+		filter.Channel, _ = strconv.Atoi(c.Query("channel"))
+		if filter.StartTimestamp, err = limitLogTimeRange(filter.StartTimestamp, filter.EndTimestamp); err != nil {
+			common.ApiError(c, err)
+			return
+		}
+		var userIDs []int
+		if userIDs, err = model.SupervisedUserIDs(c.GetInt("id")); err == nil {
+			stat, err = model.SumUsersUsedQuota(userIDs, filter)
+		}
+	}
 	if err != nil {
 		common.ApiError(c, err)
 		return

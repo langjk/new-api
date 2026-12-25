@@ -681,11 +681,20 @@ type Stat struct {
 }
 
 func SumUsedQuota(logType int, startTimestamp int64, endTimestamp int64, modelName string, username string, tokenName string, channel int, group string) (stat Stat, err error) {
-	return sumUsedQuota(0, logType, startTimestamp, endTimestamp, modelName, username, tokenName, channel, group, nil, nil, false)
+	return sumUsedQuota(nil, logType, startTimestamp, endTimestamp, modelName, username, tokenName, channel, group, nil, nil, false)
 }
 
 func SumUsedQuotaWithFilter(filter LogFilter) (stat Stat, err error) {
-	return sumUsedQuota(0, filter.Type, filter.StartTimestamp, filter.EndTimestamp, filter.ModelName, filter.Username, filter.TokenName, filter.Channel, filter.Group, filter.CreatorIds, filter.ChannelIds, filter.ForceEmpty)
+	return sumUsedQuota(nil, filter.Type, filter.StartTimestamp, filter.EndTimestamp, filter.ModelName, filter.Username, filter.TokenName, filter.Channel, filter.Group, filter.CreatorIds, filter.ChannelIds, filter.ForceEmpty)
+}
+
+// SumUsersUsedQuota aggregates the consumption matching filter strictly for
+// userIDs. No user IDs means no consumption.
+func SumUsersUsedQuota(userIDs []int, filter LogFilter) (stat Stat, err error) {
+	if len(userIDs) == 0 {
+		return stat, nil
+	}
+	return sumUsedQuota(userIDs, filter.Type, filter.StartTimestamp, filter.EndTimestamp, filter.ModelName, filter.Username, filter.TokenName, filter.Channel, filter.Group, filter.CreatorIds, filter.ChannelIds, filter.ForceEmpty)
 }
 
 // SumUserUsedQuota aggregates consumption strictly for userId without
@@ -694,10 +703,10 @@ func SumUserUsedQuota(userId int, logType int, startTimestamp int64, endTimestam
 	if userId <= 0 {
 		return stat, nil
 	}
-	return sumUsedQuota(userId, logType, startTimestamp, endTimestamp, modelName, "", tokenName, 0, group, nil, nil, false)
+	return sumUsedQuota([]int{userId}, logType, startTimestamp, endTimestamp, modelName, "", tokenName, 0, group, nil, nil, false)
 }
 
-func sumUsedQuota(userId int, logType int, startTimestamp int64, endTimestamp int64, modelName string, username string, tokenName string, channel int, group string, creatorIds []int, channelIds []int, forceEmpty bool) (stat Stat, err error) {
+func sumUsedQuota(userIDs []int, logType int, startTimestamp int64, endTimestamp int64, modelName string, username string, tokenName string, channel int, group string, creatorIds []int, channelIds []int, forceEmpty bool) (stat Stat, err error) {
 	if forceEmpty {
 		return stat, nil
 	}
@@ -706,16 +715,15 @@ func sumUsedQuota(userId int, logType int, startTimestamp int64, endTimestamp in
 	// 为rpm和tpm创建单独的查询
 	rpmTpmQuery := LOG_DB.Table("logs").Select("count(*) rpm, COALESCE(sum(prompt_tokens), 0) + COALESCE(sum(completion_tokens), 0) tpm")
 
-	if userId > 0 {
-		tx = tx.Where("user_id = ?", userId)
-		rpmTpmQuery = rpmTpmQuery.Where("user_id = ?", userId)
-	} else {
-		if tx, err = applyExplicitLogTextFilter(tx, "username", username); err != nil {
-			return stat, err
-		}
-		if rpmTpmQuery, err = applyExplicitLogTextFilter(rpmTpmQuery, "username", username); err != nil {
-			return stat, err
-		}
+	if len(userIDs) > 0 {
+		tx = tx.Where("user_id IN ?", userIDs)
+		rpmTpmQuery = rpmTpmQuery.Where("user_id IN ?", userIDs)
+	}
+	if tx, err = applyExplicitLogTextFilter(tx, "username", username); err != nil {
+		return stat, err
+	}
+	if rpmTpmQuery, err = applyExplicitLogTextFilter(rpmTpmQuery, "username", username); err != nil {
+		return stat, err
 	}
 	if tokenName != "" {
 		tx = tx.Where("token_name = ?", tokenName)

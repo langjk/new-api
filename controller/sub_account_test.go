@@ -123,6 +123,7 @@ func TestSupplierSubAccountLifecycle(t *testing.T) {
 		recorder := httptest.NewRecorder()
 		c, _ := gin.CreateTestContext(recorder)
 		c.Request = httptest.NewRequest(http.MethodGet, "/api/user/?"+query, nil)
+		c.Set("role", common.RoleRootUser)
 		handler(c)
 		var response struct {
 			Success bool   `json:"success"`

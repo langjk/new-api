@@ -151,10 +151,13 @@ func SetApiRouter(router *gin.Engine) {
 				selfRoute.DELETE("/oauth/bindings/:provider_id", controller.UnbindCustomOAuth)
 			}
 
+			// Root sees every user; other administrators see only their own account
+			// and its sub-accounts.
+			userRoute.GET("/", middleware.DisableCache(), middleware.AdminAuth(), controller.GetAllUsers)
+
 			adminRoute := userRoute.Group("/")
 			adminRoute.Use(middleware.RootAuth())
 			{
-				adminRoute.GET("/", controller.GetAllUsers)
 				adminRoute.GET("/topup", controller.GetAllTopUps)
 				adminRoute.POST("/topup/complete", controller.AdminCompleteTopUp)
 				adminRoute.GET("/search", controller.SearchUsers)
@@ -372,7 +375,8 @@ func SetApiRouter(router *gin.Engine) {
 		logRoute := apiRouter.Group("/log")
 		// Root sees every log; other administrators see only their own account's.
 		logRoute.GET("/", middleware.AdminAuth(), controller.GetAllLogs)
-		logRoute.GET("/stat", middleware.RootAuth(), controller.GetLogsStat)
+		// Root sums every log; other administrators also count their sub-accounts.
+		logRoute.GET("/stat", middleware.AdminAuth(), controller.GetLogsStat)
 		logRoute.GET("/self/stat", middleware.UserAuth(), controller.GetLogsSelfStat)
 		logRoute.GET("/channel_affinity_usage_cache", middleware.RootAuth(), controller.GetChannelAffinityUsageCacheStats)
 		logRoute.GET("/search", middleware.RootAuth(), controller.SearchAllLogs)

@@ -290,7 +290,7 @@ func TestP0ManagementRoutesRequireRoot(t *testing.T) {
 		path   string
 		rootOK bool
 	}{
-		{http.MethodGet, "/api/user/", true},
+		{http.MethodGet, "/api/user/search", true},
 		{http.MethodGet, "/api/user/topup", true},
 		{http.MethodPost, "/api/user/topup/complete", false},
 		{http.MethodDelete, "/api/user/999/2fa", false},
@@ -369,11 +369,10 @@ func TestP1GlobalLogAndDataRoutesRequireRoot(t *testing.T) {
 		return raw
 	}
 
-	adminToken := issueToken("p1-admin", common.RoleAdminUser, []string{"log:read", "usage:read"})
-	rootToken := issueToken("p1-root", common.RoleRootUser, []string{"log:read", "usage:read"})
+	adminToken := issueToken("p1-admin", common.RoleAdminUser, []string{"log:read", "usage:read", "user:read"})
+	rootToken := issueToken("p1-root", common.RoleRootUser, []string{"log:read", "usage:read", "user:read"})
 
 	for _, path := range []string{
-		"/api/log/stat",
 		"/api/log/search",
 		"/api/log/export",
 		"/api/data/users",
@@ -422,8 +421,8 @@ func TestP1GlobalLogAndDataRoutesRequireRoot(t *testing.T) {
 	var admin model.User
 	require.NoError(t, model.DB.Where("username = ?", "p1-admin").First(&admin).Error)
 	require.NoError(t, model.DB.Create(&[]model.Log{
-		{UserId: admin.Id, Username: "p1-admin", CreatedAt: time.Now().Unix(), Type: model.LogTypeConsume, ChannelId: 9, RequestId: "own-test"},
-		{UserId: admin.Id + 1, Username: "p1-root", CreatedAt: time.Now().Unix(), Type: model.LogTypeConsume, ChannelId: 9, RequestId: "root-test"},
+		{UserId: admin.Id, Username: "p1-admin", CreatedAt: time.Now().Unix(), Type: model.LogTypeConsume, ChannelId: 9, Quota: 3, RequestId: "own-test"},
+		{UserId: admin.Id + 1, Username: "p1-root", CreatedAt: time.Now().Unix(), Type: model.LogTypeConsume, ChannelId: 9, Quota: 7, RequestId: "root-test"},
 	}).Error)
 	require.NoError(t, model.CreateUserSession(&model.UserSession{
 		SID: "sid-p1-admin", UserID: admin.Id, Version: 1, UserAuthVersion: admin.AuthVersion,
@@ -450,8 +449,10 @@ func TestP1GlobalLogAndDataRoutesRequireRoot(t *testing.T) {
 	lists := []struct{ path, own, others string }{
 		{"/api/log/?channel=9&username=p1-root", "own-test", "root-test"},
 		{fmt.Sprintf("/api/data/?username=p1-root&start_timestamp=%d&end_timestamp=%d", time.Now().Unix()-3600, time.Now().Unix()+60), "own-model", "root-model"},
+		{"/api/user/", "p1-admin", "p1-root"},
+		{"/api/log/stat?username=p1-%25", `"quota":3`, `"quota":10`},
 	}
-	commonToken := issueToken("p1-common", common.RoleCommonUser, []string{"log:read", "usage:read"})
+	commonToken := issueToken("p1-common", common.RoleCommonUser, []string{"log:read", "usage:read", "user:read"})
 	usageToken := issueToken("p1-usage", common.RoleAdminUser, []string{"usage:read"})
 	for _, list := range lists {
 		assert.Equal(t, http.StatusUnauthorized, get(list.path, "").Code, list.path)
@@ -467,7 +468,7 @@ func TestP1GlobalLogAndDataRoutesRequireRoot(t *testing.T) {
 		assert.Equal(t, http.StatusOK, rootRec.Code, list.path)
 		assert.Contains(t, rootRec.Body.String(), list.others)
 	}
-	for _, path := range []string{"/api/log/stat", "/api/log/search", "/api/log/export", "/api/data/users", "/api/data/flow"} {
+	for _, path := range []string{"/api/log/search", "/api/log/export", "/api/data/users", "/api/data/flow"} {
 		assert.Equal(t, http.StatusForbidden, get(path, adminJWT).Code, path)
 	}
 
