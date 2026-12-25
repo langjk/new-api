@@ -411,7 +411,8 @@ func SetApiRouter(router *gin.Engine) {
 		handlePermissionRoute(dataRoute.Group("", middleware.AdminAuth(), middleware.DisableCache()), http.MethodGet, "/daily-statements", authz.ChannelRead, controller.GetDailyStatements)
 		handlePermissionRoute(dataRoute.Group("", middleware.AdminAuth(), middleware.DisableCache()), http.MethodGet, "/supply-analytics", authz.ChannelRead, controller.GetHubSupplyAnalytics)
 		dataRoute.GET("/perf-metrics/summary", middleware.DisableCache(), middleware.RootAuth(), controller.GetDashboardPerfMetricsSummary)
-		dataRoute.GET("/", middleware.RootAuth(), controller.GetAllQuotaDates)
+		// Root sees everyone's usage; other administrators see only their own.
+		dataRoute.GET("/", middleware.AdminAuth(), controller.GetAllQuotaDates)
 		dataRoute.GET("/users", middleware.RootAuth(), controller.GetQuotaDatesByUser)
 		dataRoute.GET("/self", middleware.UserAuth(), controller.GetUserQuotaDates)
 		dataRoute.GET("/flow", middleware.RootAuth(), controller.GetAllFlowQuotaDates)

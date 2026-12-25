@@ -1,6 +1,7 @@
 package router
 
 import (
+	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
@@ -375,7 +376,6 @@ func TestP1GlobalLogAndDataRoutesRequireRoot(t *testing.T) {
 		"/api/log/stat",
 		"/api/log/search",
 		"/api/log/export",
-		"/api/data/",
 		"/api/data/users",
 		"/api/data/flow",
 		"/api/data/perf-metrics/summary",
@@ -417,8 +417,8 @@ func TestP1GlobalLogAndDataRoutesRequireRoot(t *testing.T) {
 		})
 	}
 
-	// A supplier reads the log list of its own account, not the other global log
-	// routes. The same holds for a token that kept log:read from a former role.
+	// A supplier reads the logs and usage of its own account, not the other
+	// global log and data routes. The same holds for a token that kept log:read from a former role.
 	var admin model.User
 	require.NoError(t, model.DB.Where("username = ?", "p1-admin").First(&admin).Error)
 	require.NoError(t, model.DB.Create(&[]model.Log{
@@ -434,7 +434,11 @@ func TestP1GlobalLogAndDataRoutesRequireRoot(t *testing.T) {
 		UserID: admin.Id, SessionID: "sid-p1-admin", UserAuthVersion: admin.AuthVersion, SessionVersion: 1,
 	})
 	require.NoError(t, err)
-	getLogs := func(path string, credential string) *httptest.ResponseRecorder {
+	require.NoError(t, model.DB.Create(&[]model.QuotaData{
+		{UserID: admin.Id, Username: "p1-admin", ModelName: "own-model", CreatedAt: time.Now().Unix() - 60, Count: 1, Quota: 5},
+		{UserID: admin.Id + 1, Username: "p1-root", ModelName: "root-model", CreatedAt: time.Now().Unix() - 60, Count: 1, Quota: 7},
+	}).Error)
+	get := func(path string, credential string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest(http.MethodGet, path, nil)
 		if credential != "" {
 			req.Header.Set("Authorization", "Bearer "+credential)
@@ -443,23 +447,28 @@ func TestP1GlobalLogAndDataRoutesRequireRoot(t *testing.T) {
 		engine.ServeHTTP(rec, req)
 		return rec
 	}
-	const logList = "/api/log/?channel=9&username=p1-root"
-	assert.Equal(t, http.StatusUnauthorized, getLogs(logList, "").Code)
-	commonToken := issueToken("p1-common", common.RoleCommonUser, []string{"log:read", "usage:read"})
-	assert.Equal(t, http.StatusForbidden, getLogs(logList, commonToken).Code)
-	usageToken := issueToken("p1-usage", common.RoleAdminUser, []string{"usage:read"})
-	assert.Equal(t, http.StatusForbidden, getLogs(logList, usageToken).Code)
-	for _, credential := range []string{adminJWT, adminToken} {
-		rec := getLogs(logList, credential)
-		assert.Equal(t, http.StatusOK, rec.Code)
-		assert.Contains(t, rec.Body.String(), "own-test")
-		assert.NotContains(t, rec.Body.String(), "root-test")
+	lists := []struct{ path, own, others string }{
+		{"/api/log/?channel=9&username=p1-root", "own-test", "root-test"},
+		{fmt.Sprintf("/api/data/?username=p1-root&start_timestamp=%d&end_timestamp=%d", time.Now().Unix()-3600, time.Now().Unix()+60), "own-model", "root-model"},
 	}
-	rootRec := getLogs(logList, rootToken)
-	assert.Equal(t, http.StatusOK, rootRec.Code)
-	assert.Contains(t, rootRec.Body.String(), "root-test")
-	for _, path := range []string{"/api/log/stat", "/api/log/search", "/api/log/export"} {
-		assert.Equal(t, http.StatusForbidden, getLogs(path, adminJWT).Code, path)
+	commonToken := issueToken("p1-common", common.RoleCommonUser, []string{"log:read", "usage:read"})
+	usageToken := issueToken("p1-usage", common.RoleAdminUser, []string{"usage:read"})
+	for _, list := range lists {
+		assert.Equal(t, http.StatusUnauthorized, get(list.path, "").Code, list.path)
+		assert.Equal(t, http.StatusForbidden, get(list.path, commonToken).Code, list.path)
+		assert.Equal(t, http.StatusForbidden, get(list.path, usageToken).Code, list.path)
+		for _, credential := range []string{adminJWT, adminToken} {
+			rec := get(list.path, credential)
+			assert.Equal(t, http.StatusOK, rec.Code, list.path)
+			assert.Contains(t, rec.Body.String(), list.own)
+			assert.NotContains(t, rec.Body.String(), list.others)
+		}
+		rootRec := get(list.path, rootToken)
+		assert.Equal(t, http.StatusOK, rootRec.Code, list.path)
+		assert.Contains(t, rootRec.Body.String(), list.others)
+	}
+	for _, path := range []string{"/api/log/stat", "/api/log/search", "/api/log/export", "/api/data/users", "/api/data/flow"} {
+		assert.Equal(t, http.StatusForbidden, get(path, adminJWT).Code, path)
 	}
 
 	// Admin PAT catalog must not expose Root-only log:read scope.

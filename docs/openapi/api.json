@@ -4542,7 +4542,7 @@
       "get": {
         "summary": "获取所有额度数据",
         "deprecated": false,
-        "description": "👨‍💼 需要管理员权限（Admin）",
+        "description": "👨‍💼 需要管理员权限（Admin）。Root 返回所有用户的汇总数据；其他管理员只返回自己账号的数据",
         "tags": [
           "数据统计"
         ],
