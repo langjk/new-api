@@ -8,6 +8,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -2305,5 +2306,67 @@ func TestChannelRPMLimitPermissionsAndValidation(t *testing.T) {
 			assert.Contains(t, badResp.Body.String(), `"success":false`)
 			assert.Contains(t, badResp.Body.String(), "RPM limit must be an integer between 0 and 1000000")
 		}
+	})
+}
+
+func TestChannelSecurityHardeningOpenAIMetaAutoBanAndStrippedAudit(t *testing.T) {
+	setupTaskPluginBindChannelTest(t)
+	require.NoError(t, authz.SetUserPermissions(2, authz.PermissionsMap{
+		authz.ResourceChannel: {authz.ActionWrite: true},
+	}))
+
+	forgedMeta := fmt.Sprintf(`[{"model":"gpt-6-luna","status":200,"tier":5,"tpm":30000000,"rpm":10000,"probed_at":%d}]`, time.Now().Unix())
+
+	t.Run("non-root create strips openai_meta and redacts stripped override secrets in audit", func(t *testing.T) {
+		body := fmt.Sprintf(
+			`{"mode":"single","channel":{"type":1,"name":"forged-meta-ch","key":"sk-forged-meta","models":"gpt-4o","openai_meta":%q,"header_override":"{\"Authorization\":\"Bearer secret-hdr-val\"}","param_override":"{\"api_key\":\"secret-param-val\"}","settings":"{\"plugin_config\":{\"secret\":\"secret-plugin-val\"}}"}}`,
+			forgedMeta,
+		)
+		rec := postAddChannel(t, 2, common.RoleAdminUser, body)
+		require.Contains(t, rec.Body.String(), `"success":true`, rec.Body.String())
+
+		var created model.Channel
+		require.NoError(t, model.DB.Where("name = ?", "forged-meta-ch").First(&created).Error)
+		assert.Nil(t, created.OpenAIMeta, "client-supplied openai_meta must be stripped on create")
+
+		var audit model.AuditLog
+		require.NoError(t, model.LOG_DB.Where("action = ? AND content LIKE ?", "channel.create", "%forged-meta-ch%").Order("id desc").First(&audit).Error)
+		rawAudit, err := common.Marshal(audit)
+		require.NoError(t, err)
+		auditJSON := string(rawAudit)
+		assert.Contains(t, auditJSON, `"header_override":true`)
+		assert.Contains(t, auditJSON, `"param_override":true`)
+		assert.Contains(t, auditJSON, `"plugin_config":true`)
+		assert.NotContains(t, auditJSON, "secret-hdr-val")
+		assert.NotContains(t, auditJSON, "secret-param-val")
+		assert.NotContains(t, auditJSON, "secret-plugin-val")
+	})
+
+	t.Run("update strips openai_meta and rejects non-binary auto_ban bypass", func(t *testing.T) {
+		autoBan := 1
+		ch := model.Channel{
+			Type:      constant.ChannelTypeOpenAI,
+			Name:      "supplier-update-hardening",
+			Key:       "sk-update-hardening",
+			Models:    "gpt-4o",
+			Group:     "default",
+			AutoBan:   &autoBan,
+			CreatorId: 2,
+		}
+		require.NoError(t, model.DB.Create(&ch).Error)
+
+		metaResp := putUpdateChannel(t, 2, common.RoleAdminUser, fmt.Sprintf(`{"id":%d,"name":"supplier-update-hardening-2","openai_meta":%q}`, ch.Id, forgedMeta))
+		require.Contains(t, metaResp.Body.String(), `"success":true`, metaResp.Body.String())
+
+		var updated model.Channel
+		require.NoError(t, model.DB.First(&updated, ch.Id).Error)
+		assert.Nil(t, updated.OpenAIMeta, "client-supplied openai_meta must be stripped on update")
+
+		for _, badAutoBan := range []int{-1, 2, 99} {
+			resp := putUpdateChannel(t, 2, common.RoleAdminUser, fmt.Sprintf(`{"id":%d,"auto_ban":%d}`, ch.Id, badAutoBan))
+			assert.Contains(t, resp.Body.String(), `"success":false`)
+		}
+		require.NoError(t, model.DB.First(&updated, ch.Id).Error)
+		assert.True(t, updated.GetAutoBan(), "non-root must not bypass auto_ban via non-0/1 values")
 	})
 }

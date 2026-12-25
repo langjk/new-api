@@ -7,6 +7,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/pquerna/otp"
 	"github.com/pquerna/otp/totp"
@@ -34,16 +35,40 @@ func GenerateTOTPSecret(accountName string) (*otp.Key, error) {
 	})
 }
 
+const totpPeriodSeconds = 30
+
+// ValidateTOTPCodeStep validates a 6-digit TOTP code across the ±1 step window
+// around now and returns the matched 30-second time step so callers can enforce
+// single-use replay protection (OWASP ASVS v5.0 V6.5.4).
+func ValidateTOTPCodeStep(secret, code string, now time.Time) (int64, bool) {
+	cleanCode := strings.ReplaceAll(code, " ", "")
+	if len(cleanCode) != 6 || secret == "" {
+		return 0, false
+	}
+	opts := totp.ValidateOpts{
+		Period:    totpPeriodSeconds,
+		Skew:      0,
+		Digits:    otp.DigitsSix,
+		Algorithm: otp.AlgorithmSHA1,
+	}
+	baseStep := now.UTC().Unix() / totpPeriodSeconds
+	for _, offset := range []int64{-1, 0, 1} {
+		step := baseStep + offset
+		if step < 0 {
+			continue
+		}
+		ok, err := totp.ValidateCustom(cleanCode, secret, time.Unix(step*totpPeriodSeconds, 0).UTC(), opts)
+		if err == nil && ok {
+			return step, true
+		}
+	}
+	return 0, false
+}
+
 // ValidateTOTPCode 验证TOTP验证码
 func ValidateTOTPCode(secret, code string) bool {
-	// 清理验证码格式
-	cleanCode := strings.ReplaceAll(code, " ", "")
-	if len(cleanCode) != 6 {
-		return false
-	}
-
-	// 验证验证码
-	return totp.Validate(cleanCode, secret)
+	_, ok := ValidateTOTPCodeStep(secret, code, time.Now())
+	return ok
 }
 
 // GenerateBackupCodes 生成备用恢复码

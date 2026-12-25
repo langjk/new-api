@@ -46,6 +46,8 @@ export function getPaymentErrorTranslation(
   return getServerMessage(body)
 }
 
+import { isSafeHttpUrl } from '@/lib/utils'
+
 /**
  * Check if browser is Safari
  */
@@ -62,14 +64,18 @@ function isSafariBrowser(): boolean {
 export function submitPaymentForm(
   url: string,
   params: Record<string, unknown>
-): void {
+): boolean {
+  if (!isSafeHttpUrl(url)) {
+    return false
+  }
   const form = document.createElement('form')
-  form.action = url
+  form.action = url.trim()
   form.method = 'POST'
 
   // Don't open in new tab for Safari
   if (!isSafariBrowser()) {
     form.target = '_blank'
+    form.rel = 'noopener noreferrer'
   }
 
   // Add form parameters
@@ -84,6 +90,7 @@ export function submitPaymentForm(
   document.body.appendChild(form)
   form.submit()
   document.body.removeChild(form)
+  return true
 }
 
 /**

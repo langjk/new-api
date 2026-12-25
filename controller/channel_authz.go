@@ -404,6 +404,7 @@ func clearChannelReadOnlyFields(channel *PatchChannel) {
 	channel.DispatchInfo = ""
 	channel.LastSyncTime = 0
 	channel.AzureMeta = nil
+	channel.OpenAIMeta = nil
 	channel.CreatorId = 0
 }
 
@@ -426,6 +427,7 @@ func clearNewChannelServerFields(channel *model.Channel) {
 	channel.DispatchInfo = ""
 	channel.LastSyncTime = 0
 	channel.AzureMeta = nil
+	channel.OpenAIMeta = nil
 	channel.CreatorUsername = ""
 	channel.CreatorParentUsername = ""
 	channel.KeyDuplicate = false
@@ -922,10 +924,10 @@ func sanitizeNonRootChannelCreate(c *gin.Context, channel *model.Channel) map[st
 		stripped["weight"] = origWeight
 	}
 	if origHeader := normalizedOptionalText(channel.HeaderOverride); origHeader != "" {
-		stripped["header_override"] = origHeader
+		stripped["header_override"] = true
 	}
 	if origParam := normalizedOptionalText(channel.ParamOverride); origParam != "" {
-		stripped["param_override"] = origParam
+		stripped["param_override"] = true
 	}
 	if origStatusMap := normalizedOptionalText(channel.StatusCodeMapping); origStatusMap != "" {
 		stripped["status_code_mapping"] = origStatusMap
@@ -1047,10 +1049,10 @@ func sanitizeNonRootChannelCreate(c *gin.Context, channel *model.Channel) map[st
 				strippedOther["tool_loss_policy"] = parsed.ToolLossPolicy
 			}
 			if parsed.AdvancedCustom != nil {
-				strippedOther["advanced_custom"] = parsed.AdvancedCustom
+				strippedOther["advanced_custom"] = true
 			}
 			if trimmedCfg := strings.TrimSpace(string(parsed.PluginConfig)); trimmedCfg != "" && trimmedCfg != "null" && trimmedCfg != "{}" {
-				strippedOther["plugin_config"] = trimmedCfg
+				strippedOther["plugin_config"] = true
 			}
 			if len(parsed.PluginRoutes) > 0 {
 				strippedOther["plugin_routes"] = parsed.PluginRoutes

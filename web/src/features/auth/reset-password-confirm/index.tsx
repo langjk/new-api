@@ -77,13 +77,9 @@ export function ResetPasswordConfirm({
         setNewPassword(password)
         const copySuccess = await copyToClipboard(password)
         if (copySuccess) {
-          toast.success(
-            t('Password reset and copied to clipboard: {{password}}', {
-              password,
-            })
-          )
+          toast.success(t('Password has been copied to clipboard'))
         } else {
-          toast.success(t('Password reset: {{password}}', { password }))
+          toast.success(t('auth.resetPasswordConfirm.success'))
         }
       } else {
         handleServerError(createServerError(res.data, t('Request failed')))
@@ -101,11 +97,7 @@ export function ResetPasswordConfirm({
     const copySuccess = await copyToClipboard(newPassword)
     if (copySuccess) {
       setCopied(true)
-      toast.success(
-        t('Password copied to clipboard: {{password}}', {
-          password: newPassword,
-        })
-      )
+      toast.success(t('Password has been copied to clipboard'))
       setTimeout(() => setCopied(false), 2000)
     }
   }

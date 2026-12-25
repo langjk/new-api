@@ -258,7 +258,7 @@ func TestPasswordResetUsesStoredEmailAndSingleUseToken(t *testing.T) {
 	require.NoError(t, i18n.Init())
 	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
 	require.NoError(t, err)
-	require.NoError(t, db.AutoMigrate(&model.User{}, &model.UserSession{}))
+	require.NoError(t, db.AutoMigrate(&model.User{}, &model.UserSession{}, &model.UserAccessToken{}))
 	previousDB, previousRedis, previousServerAddress, previousValidMinutes := model.DB, common.RedisEnabled, system_setting.ServerAddress, common.VerificationValidMinutes
 	model.DB, common.RedisEnabled, system_setting.ServerAddress = db, false, "https://gateway.example"
 	t.Cleanup(func() {
@@ -362,11 +362,13 @@ func TestPasswordResetUsesStoredEmailAndSingleUseToken(t *testing.T) {
 	require.NoError(t, common.Unmarshal(resp.Body.Bytes(), &resetResp))
 	require.True(t, resetResp.Success)
 	require.NotEmpty(t, resetResp.Data)
+	assert.Contains(t, resp.Header().Get("Cache-Control"), "no-store")
 
 	var updated model.User
 	require.NoError(t, db.First(&updated, victim.Id).Error)
 	assert.True(t, common.ValidatePasswordAndHash(resetResp.Data, updated.Password))
 	assert.False(t, common.ValidatePasswordAndHash("OriginalPass123!", updated.Password))
+	assert.True(t, updated.MustChangePassword)
 	assert.Equal(t, int64(2), updated.AuthVersion)
 
 	// 5. Replaying the same token is rejected.

@@ -483,7 +483,7 @@ func FetchUpstreamModels(c *gin.Context) {
 		return
 	}
 
-	ids, err := fetchChannelUpstreamModelIDs(channel)
+	ids, err := fetchChannelUpstreamModelIDsWithContext(outboundRequestContext(c), channel)
 	if err != nil {
 		errMsg := err.Error()
 		if redactErr {
@@ -1860,9 +1860,13 @@ func UpdateChannel(c *gin.Context) {
 		})
 		return
 	}
+	if channel.AutoBan != nil && *channel.AutoBan != 0 && *channel.AutoBan != 1 {
+		common.ApiErrorT(c, "Invalid parameters")
+		return
+	}
 	// New channels require automatic disabling; non-root admins cannot turn it off.
 	if c.GetInt("role") < common.RoleRootUser &&
-		channel.AutoBan != nil && *channel.AutoBan == 0 && originChannel.GetAutoBan() {
+		channel.AutoBan != nil && *channel.AutoBan != 1 && originChannel.GetAutoBan() {
 		common.ApiErrorT(c, "Unauthorized, insufficient privileges")
 		return
 	}
@@ -2423,7 +2427,7 @@ func FetchModels(c *gin.Context) {
 		return
 	}
 
-	models, err := fetchChannelUpstreamModelIDs(channel)
+	models, err := fetchChannelUpstreamModelIDsWithContext(outboundRequestContext(c), channel)
 	if err != nil {
 		common.ApiErrorT(c, "Failed to fetch models: {{error}}", map[string]any{"error": err.Error()})
 		return
@@ -3140,7 +3144,7 @@ func OllamaPullModel(c *gin.Context) {
 	}
 
 	key := strings.Split(channel.Key, "\n")[0]
-	err = ollama.PullOllamaModel(baseURL, key, req.ModelName)
+	err = ollama.PullOllamaModel(outboundRequestContext(c), baseURL, key, req.ModelName, channel.GetSetting())
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{
 			"success": false,
@@ -3213,7 +3217,6 @@ func OllamaPullModelStream(c *gin.Context) {
 	c.Header("Content-Type", "text/event-stream")
 	c.Header("Cache-Control", "no-cache")
 	c.Header("Connection", "keep-alive")
-	c.Header("Access-Control-Allow-Origin", "*")
 
 	key := strings.Split(channel.Key, "\n")[0]
 
@@ -3225,7 +3228,7 @@ func OllamaPullModelStream(c *gin.Context) {
 	}
 
 	// 执行拉取
-	err = ollama.PullOllamaModelStream(baseURL, key, req.ModelName, progressCallback)
+	err = ollama.PullOllamaModelStream(outboundRequestContext(c), baseURL, key, req.ModelName, channel.GetSetting(), progressCallback)
 
 	if err != nil {
 		errorData, _ := json.Marshal(gin.H{
@@ -3299,7 +3302,7 @@ func OllamaDeleteModel(c *gin.Context) {
 	}
 
 	key := strings.Split(channel.Key, "\n")[0]
-	err = ollama.DeleteOllamaModel(baseURL, key, req.ModelName)
+	err = ollama.DeleteOllamaModel(outboundRequestContext(c), baseURL, key, req.ModelName, channel.GetSetting())
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{
 			"success": false,
@@ -3352,7 +3355,7 @@ func OllamaVersion(c *gin.Context) {
 	}
 
 	key := strings.Split(channel.Key, "\n")[0]
-	version, err := ollama.FetchOllamaVersion(baseURL, key)
+	version, err := ollama.FetchOllamaVersion(outboundRequestContext(c), baseURL, key, channel.GetSetting())
 	if err != nil {
 		common.ApiErrorT(c, "Failed to fetch Ollama version: {{error}}", map[string]any{"error": err.Error()})
 		return

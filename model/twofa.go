@@ -273,32 +273,45 @@ func disableTwoFAWithAuthVersion(userId int, identity *AuthSessionIdentity) erro
 	return PublishUserAuthCache(userId)
 }
 
-// ValidateTOTPAndUpdateUsage 验证TOTP并更新使用记录
+// ValidateTOTPAndUpdateUsage 验证TOTP并原子消费对应时间步（防窗口内重放，OWASP ASVS v5.0 V6.5.4）
 func (t *TwoFA) ValidateTOTPAndUpdateUsage(code string) (bool, error) {
 	// 检查是否被锁定
 	if t.IsLocked() {
 		return false, fmt.Errorf("the account is locked, retry after %v", t.LockedUntil.Format("2006-01-02 15:04:05"))
 	}
 
-	// 验证TOTP码
-	if !common.ValidateTOTPCode(t.Secret, code) {
-		// 增加失败次数
+	// 验证TOTP码并获取匹配的时间步
+	step, ok := common.ValidateTOTPCodeStep(t.Secret, code, time.Now())
+	if !ok {
 		if err := t.IncrementFailedAttempts(); err != nil {
 			return false, err
 		}
 		return false, nil
 	}
 
-	// 验证成功，重置失败次数并更新最后使用时间
-	now := time.Now()
-	t.FailedAttempts = 0
-	t.LockedUntil = nil
-	t.LastUsedAt = &now
-
-	if err := t.updateUsageState(); err != nil {
-		return false, err
+	stepTime := time.Unix(step*30, 0).UTC()
+	// 原子推进 last_used_at：只有当 last_used_at 为空或严格早于当前匹配步时才放行，
+	// 确保同一时间步（以及更早时间步）的验证码无法在多节点或并发请求中重放。
+	result := DB.Model(&TwoFA{}).
+		Where("id = ? AND (last_used_at IS NULL OR last_used_at < ?)", t.Id, stepTime).
+		Updates(map[string]any{
+			"failed_attempts": 0,
+			"locked_until":    nil,
+			"last_used_at":    stepTime,
+		})
+	if result.Error != nil {
+		return false, result.Error
+	}
+	if result.RowsAffected == 0 {
+		if err := t.IncrementFailedAttempts(); err != nil {
+			return false, err
+		}
+		return false, nil
 	}
 
+	t.FailedAttempts = 0
+	t.LockedUntil = nil
+	t.LastUsedAt = &stepTime
 	return true, nil
 }
 

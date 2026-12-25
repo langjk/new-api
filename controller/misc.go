@@ -259,6 +259,13 @@ func SendPasswordResetEmail(c *gin.Context) {
 		return
 	}
 	if user, err := model.GetUniqueUserByEmail(email); err == nil {
+		if user.Status != common.UserStatusEnabled {
+			c.JSON(http.StatusOK, gin.H{
+				"success": true,
+				"message": "",
+			})
+			return
+		}
 		if active, parentErr := model.SubAccountActiveForRole(user.Id, user.Role); parentErr != nil || !active {
 			c.JSON(http.StatusOK, gin.H{
 				"success": true,
@@ -309,6 +316,7 @@ type PasswordResetRequest struct {
 }
 
 func ResetPassword(c *gin.Context) {
+	setAuthNoStore(c)
 	var req PasswordResetRequest
 	err := common.DecodeJson(c.Request.Body, &req)
 	if err != nil {
@@ -329,6 +337,14 @@ func ResetPassword(c *gin.Context) {
 		return
 	}
 	if targetUser, lookupErr := model.GetUniqueUserByEmail(req.Email); lookupErr == nil && targetUser != nil {
+		if targetUser.Status != common.UserStatusEnabled {
+			recordSecurityFailureAudit(c, targetUser.Id, targetUser.Role, targetUser.Username, model.AuditCategorySecurity, "user.password_reset", http.StatusOK, map[string]any{
+				"email":          maskEmailForAudit(req.Email),
+				"failure_reason": "user_disabled",
+			})
+			common.ApiErrorT(c, "Password reset link is invalid or has expired")
+			return
+		}
 		if active, parentErr := model.SubAccountActiveForRole(targetUser.Id, targetUser.Role); parentErr != nil || !active {
 			recordSecurityFailureAudit(c, targetUser.Id, targetUser.Role, targetUser.Username, model.AuditCategorySecurity, "user.password_reset", http.StatusOK, map[string]any{
 				"email":          maskEmailForAudit(req.Email),

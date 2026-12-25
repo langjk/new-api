@@ -87,6 +87,13 @@ func pluginReportsBalance(plugin *jsplugin.LoadedPlugin) bool {
 // one. enabledOnly skips the disabled keys of a multi-key channel. err is the
 // failure when every queried key failed.
 func updatePluginChannelBalance(channel *model.Channel, plugin *jsplugin.LoadedPlugin, enabledOnly bool) ([]pluginKeyBalance, *model.ChannelBalanceDetail, error) {
+	return updatePluginChannelBalanceWithContext(context.Background(), channel, plugin, enabledOnly)
+}
+
+func updatePluginChannelBalanceWithContext(parentCtx context.Context, channel *model.Channel, plugin *jsplugin.LoadedPlugin, enabledOnly bool) ([]pluginKeyBalance, *model.ChannelBalanceDetail, error) {
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
 	keys := []string{strings.TrimSpace(channel.Key)}
 	if channel.ChannelInfo.IsMultiKey {
 		keys = channel.GetKeys()
@@ -98,7 +105,7 @@ func updatePluginChannelBalance(channel *model.Channel, plugin *jsplugin.LoadedP
 				continue
 			}
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), balanceQueryTimeout)
+		ctx, cancel := context.WithTimeout(parentCtx, balanceQueryTimeout)
 		result, err := queryPluginKeyBalance(ctx, channel, plugin, index, key)
 		cancel()
 		if err != nil {

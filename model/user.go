@@ -127,16 +127,17 @@ type User struct {
 
 func (user *User) ToBaseUser() *UserBase {
 	cache := &UserBase{
-		Id:          user.Id,
-		Group:       user.Group,
-		Quota:       user.Quota,
-		Status:      user.Status,
-		Role:        user.Role,
-		Username:    user.Username,
-		Setting:     user.Setting,
-		Email:       user.Email,
-		AuthVersion: user.AuthVersion,
-		CacheSchema: userCacheSchemaVersion,
+		Id:                 user.Id,
+		Group:              user.Group,
+		Quota:              user.Quota,
+		Status:             user.Status,
+		Role:               user.Role,
+		Username:           user.Username,
+		Setting:            user.Setting,
+		Email:              user.Email,
+		MustChangePassword: user.MustChangePassword,
+		AuthVersion:        user.AuthVersion,
+		CacheSchema:        userCacheSchemaVersion,
 	}
 	return cache
 }
@@ -928,6 +929,8 @@ func (user *User) EditWithTx(tx *gorm.DB, updatePassword bool) error {
 	if updatePassword {
 		updates["password"] = newUser.Password
 		updates["must_change_password"] = true
+		updates["access_token"] = nil
+		updates["access_token_created_at"] = nil
 	}
 
 	current := User{}
@@ -938,6 +941,11 @@ func (user *User) EditWithTx(tx *gorm.DB, updatePassword bool) error {
 	if authChanged {
 		newUser.AuthVersion, err = IncrementUserAuthVersionWithTx(tx, user.Id)
 		if err != nil {
+			return err
+		}
+	}
+	if updatePassword {
+		if _, err := DeleteUserAccessTokensWithTx(tx, user.Id); err != nil {
 			return err
 		}
 	}
@@ -1278,7 +1286,15 @@ func ResetUserPasswordByEmail(email string, password string) error {
 		if _, err := IncrementUserAuthVersionWithTx(tx, user.Id); err != nil {
 			return err
 		}
-		return tx.Model(&User{}).Where("id = ?", user.Id).Update("password", hashedPassword).Error
+		if _, err := DeleteUserAccessTokensWithTx(tx, user.Id); err != nil {
+			return err
+		}
+		return tx.Model(&User{}).Where("id = ?", user.Id).Updates(map[string]any{
+			"password":                hashedPassword,
+			"must_change_password":    true,
+			"access_token":            nil,
+			"access_token_created_at": nil,
+		}).Error
 	}); err != nil {
 		return err
 	}

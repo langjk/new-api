@@ -2,6 +2,7 @@ package model
 
 import (
 	"errors"
+	"fmt"
 	"net/url"
 	"slices"
 	"strconv"
@@ -366,13 +367,32 @@ func SaveDispatchConfig(cfg DispatchConfig, preserveMissingTokens bool) (Dispatc
 			return ErrDispatchConfigConflict
 		}
 		if preserveMissingTokens {
-			existingTokens := make(map[string]string, len(current.Downstreams))
+			existingByName := make(map[string]DispatchDownstreamConfig, len(current.Downstreams))
 			for _, ds := range current.Downstreams {
-				existingTokens[ds.Name] = ds.Token
+				existingByName[ds.Name] = ds
 			}
 			for i := range cfg.Downstreams {
 				if cfg.Downstreams[i].Token == "" && cfg.Downstreams[i].TokenConfigured {
-					cfg.Downstreams[i].Token = existingTokens[cfg.Downstreams[i].Name]
+					existing, ok := existingByName[cfg.Downstreams[i].Name]
+					if !ok || existing.Token == "" {
+						continue
+					}
+					savedBaseURL := strings.TrimRight(strings.TrimSpace(existing.BaseURL), "/")
+					nextBaseURL := strings.TrimRight(strings.TrimSpace(cfg.Downstreams[i].BaseURL), "/")
+					savedProxy := strings.TrimSpace(existing.Proxy)
+					nextProxy := strings.TrimSpace(cfg.Downstreams[i].Proxy)
+					savedAuthMode := strings.TrimSpace(existing.AuthMode)
+					if savedAuthMode == "" {
+						savedAuthMode = "token"
+					}
+					nextAuthMode := strings.TrimSpace(cfg.Downstreams[i].AuthMode)
+					if nextAuthMode == "" {
+						nextAuthMode = "token"
+					}
+					if nextBaseURL != savedBaseURL || nextProxy != savedProxy || nextAuthMode != savedAuthMode {
+						return fmt.Errorf("%w: token is required when changing downstream base_url, proxy, or auth_mode", ErrDispatchConfigInvalid)
+					}
+					cfg.Downstreams[i].Token = existing.Token
 				}
 			}
 		}

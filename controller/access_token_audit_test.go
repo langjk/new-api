@@ -151,7 +151,7 @@ func issueAccessTokenUpdateProof(t *testing.T, identity service.AuthIdentity, to
 	t.Helper()
 	context, err := common.Marshal(service.AccessTokenUpdateContext{TokenID: tokenID, Scopes: scopes})
 	require.NoError(t, err)
-	return issueSecurityEnrollmentProof(t, identity, service.VerificationOperation{Scope: service.VerificationScopeAccessTokenUpdate, Context: context}, "password")
+	return issueSecurityEnrollmentProof(t, identity, service.VerificationOperation{Scope: service.VerificationScopeAccessTokenUpdate, Context: context}, "2fa")
 }
 
 // setLegacyAccessTokenRetireAt moves the stored transition deadline the way an
@@ -444,6 +444,13 @@ func TestAccessTokenUpdateRenamesFreelyAndChangesGrantOnlyWithProof(t *testing.T
 	require.NoError(t, err)
 	assert.Equal(t, "renamed", stored.Name)
 	assert.Equal(t, []string{"profile:read"}, stored.GetScopes(), "a rename keeps the grant")
+
+	// Changing scopes without 2FA enabled must be rejected (OWASP ASVS / 2FA policy).
+	response = accessTokenRequest(router, "PATCH", tokenPath, browser, "", `{"name":"ci","scopes":["usage:read"]}`)
+	assert.Equal(t, http.StatusForbidden, response.Code)
+	assert.Contains(t, response.Body.String(), `"code":"TWOFA_NOT_ENABLED"`)
+
+	require.NoError(t, model.DB.Create(&model.TwoFA{UserId: user.Id, Secret: "JBSWY3DPEHPK3PXP", IsEnabled: true}).Error)
 
 	response = accessTokenRequest(router, "PATCH", tokenPath, browser, "", `{"name":"ci","scopes":["usage:read"]}`)
 	assert.Equal(t, http.StatusForbidden, response.Code)

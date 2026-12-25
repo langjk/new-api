@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
@@ -9,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/i18n"
@@ -52,6 +54,99 @@ func GetPasswordEncryptionKey(c *gin.Context) {
 	})
 }
 
+const (
+	accountLoginMaxFailures = 10
+	accountLoginWindow      = 15 * time.Minute
+	accountLoginMaxEntries  = 10000
+)
+
+type accountLoginFailureWindow struct {
+	count     int
+	expiresAt time.Time
+}
+
+var (
+	accountLoginFailuresMu sync.Mutex
+	accountLoginFailures   = make(map[string]*accountLoginFailureWindow)
+)
+
+func normalizeLoginAccountKey(username string) string {
+	return strings.ToLower(strings.TrimSpace(username))
+}
+
+func isAccountLoginThrottled(accountKey string) bool {
+	if accountKey == "" {
+		return false
+	}
+	if common.RedisEnabled {
+		val, err := common.RedisGet("login:fail:" + accountKey)
+		if err == nil && common.String2Int(val) >= accountLoginMaxFailures {
+			return true
+		}
+		return false
+	}
+	now := time.Now()
+	accountLoginFailuresMu.Lock()
+	defer accountLoginFailuresMu.Unlock()
+	w, ok := accountLoginFailures[accountKey]
+	if !ok {
+		return false
+	}
+	if !now.Before(w.expiresAt) {
+		delete(accountLoginFailures, accountKey)
+		return false
+	}
+	return w.count >= accountLoginMaxFailures
+}
+
+func recordAccountLoginFailure(accountKey string) {
+	if accountKey == "" {
+		return
+	}
+	if common.RedisEnabled && common.RDB != nil {
+		ctx := context.Background()
+		key := "login:fail:" + accountKey
+		if count, err := common.RDB.Incr(ctx, key).Result(); err == nil {
+			if count == 1 {
+				_ = common.RDB.Expire(ctx, key, accountLoginWindow).Err()
+			}
+		}
+		return
+	}
+	now := time.Now()
+	accountLoginFailuresMu.Lock()
+	defer accountLoginFailuresMu.Unlock()
+	if len(accountLoginFailures) >= accountLoginMaxEntries {
+		for k, w := range accountLoginFailures {
+			if !now.Before(w.expiresAt) {
+				delete(accountLoginFailures, k)
+			}
+		}
+	}
+	w, ok := accountLoginFailures[accountKey]
+	if !ok || !now.Before(w.expiresAt) {
+		accountLoginFailures[accountKey] = &accountLoginFailureWindow{
+			count:     1,
+			expiresAt: now.Add(accountLoginWindow),
+		}
+		return
+	}
+	w.count++
+}
+
+func clearAccountLoginFailures(accountKey string) {
+	if accountKey == "" {
+		return
+	}
+	if common.RedisEnabled {
+		_ = common.RedisDelKey("login:fail:" + accountKey)
+		return
+	}
+	accountLoginFailuresMu.Lock()
+	delete(accountLoginFailures, accountKey)
+	accountLoginFailuresMu.Unlock()
+}
+
 func Login(c *gin.Context) {
 	if !common.PasswordLoginEnabled {
 		common.ApiErrorT(c, "Password login has been disabled by administrator")
@@ -65,6 +160,16 @@ func Login(c *gin.Context) {
 	}
 	username := loginRequest.Username
 	password := loginRequest.Password
+	accountKey := normalizeLoginAccountKey(username)
+	if accountKey != "" && isAccountLoginThrottled(accountKey) {
+		recordSecurityFailureAudit(c, 0, 0, "", model.AuditCategoryLogin, "login.failed", http.StatusOK, map[string]any{
+			"method":             "password",
+			"attempted_username": truncateAuditIdentifier(username, 64),
+			"failure_reason":     "account_rate_limited",
+		})
+		common.ApiErrorT(c, "Username or password is incorrect, or user has been banned")
+		return
+	}
 	if common.PasswordLoginEncryptionEnabled {
 		if loginRequest.PasswordEncrypted == "" || loginRequest.EncryptionKeyID == "" {
 			common.ApiErrorT(c, "Invalid parameters")
@@ -72,6 +177,7 @@ func Login(c *gin.Context) {
 		}
 		password, err = common.DecryptPassword(loginRequest.PasswordEncrypted, loginRequest.EncryptionKeyID)
 		if err != nil {
+			recordAccountLoginFailure(accountKey)
 			recordSecurityFailureAudit(c, 0, 0, "", model.AuditCategoryLogin, "login.failed", http.StatusOK, map[string]any{
 				"method":             "password",
 				"attempted_username": truncateAuditIdentifier(username, 64),
@@ -98,6 +204,7 @@ func Login(c *gin.Context) {
 		case errors.Is(err, model.ErrUserEmptyCredentials):
 			common.ApiErrorT(c, "Invalid parameters")
 		default:
+			recordAccountLoginFailure(accountKey)
 			recordSecurityFailureAudit(c, 0, 0, "", model.AuditCategoryLogin, "login.failed", http.StatusOK, map[string]any{
 				"method":             "password",
 				"attempted_username": truncateAuditIdentifier(username, 64),
@@ -107,6 +214,8 @@ func Login(c *gin.Context) {
 		}
 		return
 	}
+	clearAccountLoginFailures(accountKey)
+	clearAccountLoginFailures(normalizeLoginAccountKey(user.Username))
 
 	active, parentErr := model.SubAccountActiveForRole(user.Id, user.Role)
 	if parentErr != nil {
@@ -331,7 +440,7 @@ func Register(c *gin.Context) {
 			common.ApiErrorT(c, "Email verification is enabled, please enter email address and verification code")
 			return
 		}
-		if !common.VerifyCodeWithKey(user.Email, user.VerificationCode, common.EmailVerificationPurpose) {
+		if !common.ConsumeCodeWithKey(user.Email, user.VerificationCode, common.EmailVerificationPurpose) {
 			common.ApiErrorT(c, "Verification code is incorrect or has expired")
 			return
 		}

@@ -252,13 +252,16 @@ func channelGroupFilterCondition() string {
 	return `(',' || ` + commonGroupCol + ` || ',') LIKE ? ESCAPE '!'`
 }
 
-func channelGroupFilterPattern(group string) string {
-	group = strings.NewReplacer(
+func escapeLikePattern(value string) string {
+	return strings.NewReplacer(
 		"!", "!!",
 		"%", "!%",
 		"_", "!_",
-	).Replace(group)
-	return "%," + group + ",%"
+	).Replace(value)
+}
+
+func channelGroupFilterPattern(group string) string {
+	return "%," + escapeLikePattern(group) + ",%"
 }
 
 func ApplyChannelGroupFilter(query *gorm.DB, group string) *gorm.DB {
@@ -558,12 +561,14 @@ func ChannelSearchQuery(keyword string, group string, model string, creatorId in
 	}
 
 	// 构造WHERE子句：非 Root 管理员不得按 key 字段探测
+	keywordLike := "%" + escapeLikePattern(keyword) + "%"
+	modelLike := "%" + escapeLikePattern(model) + "%"
 	if isRoot {
-		query = query.Where("(id = ? OR name LIKE ? OR "+commonKeyCol+" = ? OR "+baseURLCol+" LIKE ?) AND "+modelsCol+" LIKE ?",
-			common.String2Int(keyword), "%"+keyword+"%", keyword, "%"+keyword+"%", "%"+model+"%")
+		query = query.Where("(id = ? OR name LIKE ? ESCAPE '!' OR "+commonKeyCol+" = ? OR "+baseURLCol+" LIKE ? ESCAPE '!') AND "+modelsCol+" LIKE ? ESCAPE '!'",
+			common.String2Int(keyword), keywordLike, keyword, keywordLike, modelLike)
 	} else {
-		query = query.Where("(id = ? OR name LIKE ? OR "+baseURLCol+" LIKE ?) AND "+modelsCol+" LIKE ?",
-			common.String2Int(keyword), "%"+keyword+"%", "%"+keyword+"%", "%"+model+"%")
+		query = query.Where("(id = ? OR name LIKE ? ESCAPE '!' OR "+baseURLCol+" LIKE ? ESCAPE '!') AND "+modelsCol+" LIKE ? ESCAPE '!'",
+			common.String2Int(keyword), keywordLike, keywordLike, modelLike)
 	}
 	return ApplyChannelGroupFilter(query, group)
 }
@@ -1243,12 +1248,14 @@ func SearchTagsWithOwner(keyword string, group string, model string, idSort bool
 	// 构造WHERE子句：非 Root 管理员不得按 key 字段探测
 	var whereClause string
 	var args []any
+	keywordLike := "%" + escapeLikePattern(keyword) + "%"
+	modelLike := "%" + escapeLikePattern(model) + "%"
 	if isRoot {
-		whereClause = "(id = ? OR name LIKE ? OR " + commonKeyCol + " = ? OR " + baseURLCol + " LIKE ?) AND " + modelsCol + " LIKE ?"
-		args = []any{common.String2Int(keyword), "%" + keyword + "%", keyword, "%" + keyword + "%", "%" + model + "%"}
+		whereClause = "(id = ? OR name LIKE ? ESCAPE '!' OR " + commonKeyCol + " = ? OR " + baseURLCol + " LIKE ? ESCAPE '!') AND " + modelsCol + " LIKE ? ESCAPE '!'"
+		args = []any{common.String2Int(keyword), keywordLike, keyword, keywordLike, modelLike}
 	} else {
-		whereClause = "(id = ? OR name LIKE ? OR " + baseURLCol + " LIKE ?) AND " + modelsCol + " LIKE ?"
-		args = []any{common.String2Int(keyword), "%" + keyword + "%", "%" + keyword + "%", "%" + model + "%"}
+		whereClause = "(id = ? OR name LIKE ? ESCAPE '!' OR " + baseURLCol + " LIKE ? ESCAPE '!') AND " + modelsCol + " LIKE ? ESCAPE '!'"
+		args = []any{common.String2Int(keyword), keywordLike, keywordLike, modelLike}
 	}
 	baseQuery = ApplyChannelGroupFilter(baseQuery.Where(whereClause, args...), group)
 

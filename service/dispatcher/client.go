@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -20,6 +21,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/service"
 	"golang.org/x/net/proxy"
 )
 
@@ -141,9 +143,22 @@ type DownstreamClient struct {
 	lastUsageWarning string
 }
 
+type ssrfContextDialerAdapter struct {
+	dialContext func(ctx context.Context, network, addr string) (net.Conn, error)
+}
+
+func (a ssrfContextDialerAdapter) Dial(network, addr string) (net.Conn, error) {
+	return a.dialContext(context.Background(), network, addr)
+}
+
+func (a ssrfContextDialerAdapter) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	return a.dialContext(ctx, network, addr)
+}
+
 func buildHTTPClient(proxyRaw string, timeout time.Duration, allowRedirect bool) (*http.Client, error) {
+	baseDialer := (&net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}).DialContext
 	transport := &http.Transport{
-		DialContext:           (&net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+		DialContext:           service.WrapSSRFCheckDialer(baseDialer, false),
 		TLSHandshakeTimeout:   15 * time.Second,
 		ResponseHeaderTimeout: timeout,
 		MaxIdleConns:          16,
@@ -157,13 +172,17 @@ func buildHTTPClient(proxyRaw string, timeout time.Duration, allowRedirect bool)
 		switch parsed.Scheme {
 		case "http", "https":
 			transport.Proxy = http.ProxyURL(parsed)
+			transport.DialContext = service.WrapSSRFCheckDialer(baseDialer, true)
 		case "socks5", "socks5h":
 			var auth *proxy.Auth
 			if parsed.User != nil {
 				pwd, _ := parsed.User.Password()
 				auth = &proxy.Auth{User: parsed.User.Username(), Password: pwd}
 			}
-			dialer, err := proxy.SOCKS5("tcp", parsed.Host, auth, &net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second})
+			forwardDialer := ssrfContextDialerAdapter{
+				dialContext: service.WrapSSRFCheckDialer(baseDialer, true),
+			}
+			dialer, err := proxy.SOCKS5("tcp", parsed.Host, auth, forwardDialer)
 			if err != nil {
 				return nil, newDispatchError("代理初始化失败")
 			}
@@ -293,6 +312,9 @@ func (c *DownstreamClient) doRequest(ctx context.Context, method string, fullURL
 	data, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
 	if err != nil {
 		return resp, nil, err
+	}
+	if len(c.token) >= 6 && bytes.Contains(data, []byte(c.token)) {
+		data = bytes.ReplaceAll(data, []byte(c.token), []byte("[REDACTED]"))
 	}
 	return resp, data, nil
 }
@@ -621,11 +643,11 @@ func isSensitiveSyncKey(key string) bool {
 		return false
 	}
 	switch k {
-	case "key", "keys", "api_key", "apikey", "access_key", "secret_key", "private_key", "private_key_id",
+	case "key", "keys", "api_key", "api-key", "apikey", "access_key", "secret_key", "private_key", "private_key_id",
 		"secret", "client_secret", "signing_secret", "token", "access_token", "refresh_token", "id_token",
 		"auth_token", "password", "passwd", "pwd", "authorization", "proxy-authorization", "cookie",
-		"set-cookie", "session", "session_id", "x-api-key", "x-goog-api-key", "credentials",
-		"service_account", "vertex_credentials", "aws_secret_access_key", "aws_access_key_id", "sk":
+		"set-cookie", "session", "session_id", "x-api-key", "x-goog-api-key", "ocp-apim-subscription-key",
+		"credentials", "service_account", "vertex_credentials", "aws_secret_access_key", "aws_access_key_id", "sk":
 		return true
 	}
 	for _, suffix := range []string{"_secret", "_password", "_passwd", "_api_key", "_access_key", "_secret_key", "_private_key", "_token"} {
@@ -638,7 +660,7 @@ func isSensitiveSyncKey(key string) bool {
 
 func isEmbeddedJSONKey(key string) bool {
 	switch strings.ToLower(strings.TrimSpace(key)) {
-	case "other_info", "setting", "channel_info", "security_gateway", "model_mapping",
+	case "other_info", "setting", "settings", "channel_info", "security_gateway", "model_mapping",
 		"status_code_mapping", "param_override", "header_override", "azure_meta", "openai_meta",
 		"dispatch_info", "channel_display_quota":
 		return true
@@ -646,6 +668,11 @@ func isEmbeddedJSONKey(key string) bool {
 		return false
 	}
 }
+
+var (
+	inlineBearerRe   = regexp.MustCompile(`(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{6,}`)
+	inlineURLCredsRe = regexp.MustCompile(`(?i)\b((?:https?|socks5h?)://)([^/\s@]+)@`)
+)
 
 func sanitizeSyncString(s string) string {
 	trimmed := strings.TrimSpace(s)
@@ -656,12 +683,14 @@ func sanitizeSyncString(s string) string {
 		return "[REDACTED]"
 	}
 	if strings.Contains(trimmed, "://") && strings.Contains(trimmed, "@") {
-		if parsed, err := url.Parse(trimmed); err == nil && parsed.User != nil {
+		if parsed, err := url.Parse(trimmed); err == nil && parsed.User != nil && parsed.Host != "" {
 			parsed.User = url.User("REDACTED")
 			return parsed.String()
 		}
 	}
-	return s
+	out := inlineBearerRe.ReplaceAllString(s, "Bearer [REDACTED]")
+	out = inlineURLCredsRe.ReplaceAllString(out, "${1}REDACTED@")
+	return out
 }
 
 func sanitizeDownstreamValue(v any, key string, depth int) any {
@@ -1395,8 +1424,27 @@ func redactCreationSecrets(message string, payload map[string]any) string {
 				if field == "key" {
 					for line := range strings.SplitSeq(val, "\n") {
 						line = strings.TrimSpace(line)
-						if line != "" {
-							message = strings.ReplaceAll(message, line, "[redacted]")
+						if line == "" {
+							continue
+						}
+						message = strings.ReplaceAll(message, line, "[redacted]")
+						if strings.Contains(line, "|") {
+							for part := range strings.SplitSeq(line, "|") {
+								part = strings.TrimSpace(part)
+								if len(part) >= 6 {
+									message = strings.ReplaceAll(message, part, "[redacted]")
+								}
+							}
+						}
+						if strings.HasPrefix(line, "{") {
+							var cred map[string]any
+							if common.UnmarshalJsonStr(line, &cred) == nil && cred != nil {
+								for _, secretField := range []string{"private_key", "private_key_id", "access_token", "refresh_token", "client_secret"} {
+									if sv, ok := cred[secretField].(string); ok && len(strings.TrimSpace(sv)) >= 6 {
+										message = strings.ReplaceAll(message, sv, "[redacted]")
+									}
+								}
+							}
 						}
 					}
 				}
@@ -1547,7 +1595,7 @@ func ProbeAzure(ctx context.Context, baseURL string, key string, modelName strin
 	if useEmbeddings {
 		targetURL = fmt.Sprintf("%s/openai/deployments/%s/embeddings?api-version=%s", strings.TrimRight(baseURL, "/"), url.PathEscape(modelName), url.QueryEscape(apiVersion))
 	}
-	client, err := buildHTTPClient("", timeout, true)
+	client, err := buildHTTPClient("", timeout, false)
 	if err != nil {
 		out.Error = SafeFailure(err)
 		return out
@@ -1687,7 +1735,7 @@ func ProbeOpenAI(ctx context.Context, baseURL string, key string, proxyURL strin
 		}
 	}
 
-	client, err := buildHTTPClient(strings.TrimSpace(proxyURL), timeout, true)
+	client, err := buildHTTPClient(strings.TrimSpace(proxyURL), timeout, false)
 	if err != nil {
 		out.Error = SafeFailure(err)
 		return out

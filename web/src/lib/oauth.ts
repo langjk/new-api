@@ -16,6 +16,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import { isSafeHttpUrl } from '@/lib/utils'
 import type { SystemStatus } from '@/features/auth/types'
 
 // ============================================================================
@@ -67,6 +68,9 @@ export function buildOIDCOAuthUrl(
   clientId: string,
   state: string
 ): string {
+  if (!isSafeHttpUrl(authUrl)) {
+    throw new Error('Invalid OAuth authorization URL.')
+  }
   const url = new URL(authUrl)
   url.searchParams.set('client_id', clientId)
   url.searchParams.set('redirect_uri', `${window.location.origin}/oauth/oidc`)
@@ -118,6 +122,9 @@ export function buildOAuthAuthorizationUrl(
         (candidate) => candidate.slug === provider
       )
       if (custom) {
+        if (!isSafeHttpUrl(custom.authorization_endpoint)) {
+          throw new Error('Invalid OAuth authorization URL.')
+        }
         const url = new URL(custom.authorization_endpoint)
         url.searchParams.set('client_id', custom.client_id)
         url.searchParams.set(

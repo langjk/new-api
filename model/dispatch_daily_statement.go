@@ -3,11 +3,14 @@ package model
 import (
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
+
+var dailyStatementSettleMu sync.Mutex
 
 const (
 	DailyStatementTZName           = "Asia/Shanghai"
@@ -112,6 +115,8 @@ func SettleDailyStatementForDate(dateStr string, now int64, force bool) error {
 	if DB == nil {
 		return nil
 	}
+	dailyStatementSettleMu.Lock()
+	defer dailyStatementSettleMu.Unlock()
 	if !silentDB().Migrator().HasTable(&DispatchDailyStatementRun{}) ||
 		!silentDB().Migrator().HasTable(&DispatchDailyStatement{}) ||
 		!silentDB().Migrator().HasTable(&DispatchUsageHourly{}) {
@@ -188,27 +193,35 @@ func SettleDailyStatementForDate(dateStr string, now int64, force bool) error {
 		Version:       1,
 	}
 
-	return silentDB().Transaction(func(tx *gorm.DB) error {
-		if !force {
-			var existing DispatchDailyStatementRun
-			if err := tx.Where("statement_date = ?", dateStr).First(&existing).Error; err == nil {
-				return nil
-			} else if !errors.Is(err, gorm.ErrRecordNotFound) {
+	return runWithDeadlockRetry(func() error {
+		return silentDB().Transaction(func(tx *gorm.DB) error {
+			if !force {
+				var existing DispatchDailyStatementRun
+				if err := lockForUpdate(tx).Where("statement_date = ?", dateStr).First(&existing).Error; err == nil {
+					return nil
+				} else if !errors.Is(err, gorm.ErrRecordNotFound) {
+					return err
+				}
+			}
+			if err := tx.Where("statement_date = ?", dateStr).Delete(&DispatchDailyStatement{}).Error; err != nil {
 				return err
 			}
-		}
-		if err := tx.Where("statement_date = ?", dateStr).Delete(&DispatchDailyStatement{}).Error; err != nil {
-			return err
-		}
-		if len(rows) > 0 {
-			if err := tx.CreateInBatches(rows, 200).Error; err != nil {
-				return err
+			if len(rows) > 0 {
+				if err := tx.CreateInBatches(rows, 200).Error; err != nil {
+					return err
+				}
 			}
-		}
-		return tx.Clauses(clause.OnConflict{
-			Columns:   []clause.Column{{Name: "statement_date"}},
-			DoUpdates: clause.AssignmentColumns([]string{"day_start", "day_end", "total_quota", "settled_at", "version"}),
-		}).Create(&run).Error
+			if !force {
+				return tx.Clauses(clause.OnConflict{
+					Columns:   []clause.Column{{Name: "statement_date"}},
+					DoNothing: true,
+				}).Create(&run).Error
+			}
+			return tx.Clauses(clause.OnConflict{
+				Columns:   []clause.Column{{Name: "statement_date"}},
+				DoUpdates: clause.AssignmentColumns([]string{"day_start", "day_end", "total_quota", "settled_at", "version"}),
+			}).Create(&run).Error
+		})
 	})
 }
 

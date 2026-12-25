@@ -18,6 +18,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/glebarez/sqlite"
@@ -4208,4 +4209,101 @@ func TestParseSupplierUsage(t *testing.T) {
 			assert.Equal(t, tc.wantSnap, gotSnap)
 		})
 	}
+}
+
+func TestSecurityHardeningDispatchConfigProbeSSRFAndRedaction(t *testing.T) {
+	setupDispatcherTestDB(t)
+
+	t.Run("SaveDispatchConfig refuses token preservation when destination changes", func(t *testing.T) {
+		cfg := model.DefaultDispatchConfig()
+		cfg.RoutePrefixes = map[string]string{"sa-": "site-a"}
+		cfg.Downstreams = []model.DispatchDownstreamConfig{
+			{
+				Name:     "site-a",
+				BaseURL:  "https://downstream.example.com",
+				AuthMode: "token",
+				Token:    "super-secret-downstream-token",
+			},
+		}
+		saved, err := model.SaveDispatchConfig(cfg, false)
+		require.NoError(t, err)
+
+		// Unchanged base_url/proxy/auth_mode preserves stored token.
+		sameDest := model.RedactDispatchConfig(saved)
+		sameDest.Enabled = true
+		updated, err := model.SaveDispatchConfig(sameDest, true)
+		require.NoError(t, err)
+		assert.Equal(t, "super-secret-downstream-token", updated.Downstreams[0].Token)
+
+		// Changing base_url, proxy, or auth_mode without re-entering token is rejected.
+		for _, mutate := range []func(*model.DispatchDownstreamConfig){
+			func(ds *model.DispatchDownstreamConfig) { ds.BaseURL = "https://attacker.example.com" },
+			func(ds *model.DispatchDownstreamConfig) { ds.Proxy = "http://proxy.attacker.example.com:8080" },
+			func(ds *model.DispatchDownstreamConfig) { ds.AuthMode = "cookie" },
+		} {
+			attempt := model.RedactDispatchConfig(updated)
+			mutate(&attempt.Downstreams[0])
+			_, err := model.SaveDispatchConfig(attempt, true)
+			assert.ErrorIs(t, err, model.ErrDispatchConfigInvalid)
+		}
+	})
+
+	t.Run("ProbeAzure and ProbeOpenAI block redirects and enforce dial-time SSRF on non-root context", func(t *testing.T) {
+		internalHit := false
+		internalSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			internalHit = true
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"model":"internal-secret"}`))
+		}))
+		defer internalSrv.Close()
+
+		redirectSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, internalSrv.URL+"/secret", http.StatusFound)
+		}))
+		defer redirectSrv.Close()
+
+		azRes := ProbeAzure(context.Background(), redirectSrv.URL, "az-key", "gpt-5", "2024-10-21", model.AzureTierTable{}, 5*time.Second)
+		require.NotNil(t, azRes.Status)
+		assert.Equal(t, http.StatusFound, *azRes.Status)
+		assert.False(t, internalHit, "ProbeAzure must not follow HTTP redirects")
+
+		oaiRes := ProbeOpenAI(context.Background(), redirectSrv.URL, "sk-key", "", "gpt-4o", model.OpenAITierTable{}, 5*time.Second)
+		require.NotNil(t, oaiRes.Status)
+		assert.Equal(t, http.StatusFound, *oaiRes.Status)
+		assert.False(t, internalHit, "ProbeOpenAI must not follow HTTP redirects")
+
+		ssrfCtx := service.WithEnforceSSRFOnDial(context.Background())
+		blockedAz := ProbeAzure(ssrfCtx, internalSrv.URL, "az-key", "gpt-5", "2024-10-21", model.AzureTierTable{}, 5*time.Second)
+		assert.Nil(t, blockedAz.Status)
+		assert.NotEmpty(t, blockedAz.Error)
+
+		blockedOAI := ProbeOpenAI(ssrfCtx, internalSrv.URL, "sk-key", "", "gpt-4o", model.OpenAITierTable{}, 5*time.Second)
+		assert.Nil(t, blockedOAI.Status)
+		assert.NotEmpty(t, blockedOAI.Error)
+		assert.False(t, internalHit, "dial-time SSRF guard must block private loopback targets")
+	})
+
+	t.Run("dispatcher sanitization redacts settings JSON, api-key, inline creds, and proxy secrets", func(t *testing.T) {
+		sanitized := sanitizeDownstreamValue(map[string]any{
+			"api-key":  "azure-secret-key",
+			"settings": `{"plugin_config":{"api_key":"nested-plugin-secret"},"rpm_limit":60}`,
+			"error":    "dial proxy http://pxuser:pxpass@proxy.example.com:8080 failed with Authorization: Bearer sk-inline-secret-12345",
+		}, "", 0)
+		encoded, err := common.Marshal(sanitized)
+		require.NoError(t, err)
+		text := string(encoded)
+		assert.NotContains(t, text, "azure-secret-key")
+		assert.NotContains(t, text, "nested-plugin-secret")
+		assert.NotContains(t, text, "pxuser:pxpass")
+		assert.NotContains(t, text, "sk-inline-secret-12345")
+
+		probeErr := redactOpenAIProbeError(
+			"proxyconnect tcp: http://user:topsecret@1.2.3.4:8080 refused for Bearer sk-probe-123456",
+			"sk-probe-123456",
+			"https://api.example.com",
+			"http://user:topsecret@1.2.3.4:8080",
+		)
+		assert.NotContains(t, probeErr, "topsecret")
+		assert.NotContains(t, probeErr, "sk-probe-123456")
+	})
 }

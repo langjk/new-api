@@ -308,12 +308,14 @@ func TestChannelKeyRouteRequiresStepUpVerification(t *testing.T) {
 		{name: "scoped PAT", token: rootPAT},
 	} {
 		t.Run(auth.name, func(t *testing.T) {
+			require.NoError(t, model.DB.Model(&model.TwoFA{}).Where("user_id = ?", rootUser.Id).Update("last_used_at", nil).Error)
 			noProof := doRequest(http.MethodPost, "/api/channel/123/key", auth.token, "", "")
 			assert.Equal(t, http.StatusForbidden, noProof.Code)
 			assert.Contains(t, noProof.Body.String(), `"code":"SECURITY_PROOF_REQUIRED"`)
 			assert.NotContains(t, noProof.Body.String(), "channel-secret")
 
-			code, err := totp.GenerateCode(secret, time.Now())
+			now := time.Now()
+			code, err := totp.GenerateCode(secret, now)
 			require.NoError(t, err)
 			verifyRec := doRequest(
 				http.MethodPost,
@@ -331,6 +333,16 @@ func TestChannelKeyRouteRequiresStepUpVerification(t *testing.T) {
 			require.True(t, verifyResp.Success, verifyRec.Body.String())
 			require.NotEmpty(t, verifyResp.Data.ProofToken)
 
+			// Replaying the same TOTP code within the window must be rejected (OWASP ASVS V6.5.4).
+			replayCodeRec := doRequest(
+				http.MethodPost,
+				"/api/verify",
+				auth.token,
+				"",
+				fmt.Sprintf(`{"method":"2fa","scope":"channel.key.read","context":{"channel_id":123},"code":%q}`, code),
+			)
+			assert.Contains(t, replayCodeRec.Body.String(), `"code":"SECURITY_VERIFICATION_FAILED"`)
+
 			wrongChannel := doRequest(http.MethodPost, "/api/channel/456/key", auth.token, verifyResp.Data.ProofToken, "")
 			assert.Equal(t, http.StatusForbidden, wrongChannel.Code)
 			assert.Contains(t, wrongChannel.Body.String(), `"code":"SECURITY_PROOF_CONTEXT_MISMATCH"`)
@@ -345,13 +357,15 @@ func TestChannelKeyRouteRequiresStepUpVerification(t *testing.T) {
 			assert.Contains(t, replay.Body.String(), `"code":"SECURITY_PROOF_CONSUMED"`)
 			assert.NotContains(t, replay.Body.String(), "channel-secret")
 
-			// Verify an expired proof is also rejected.
+			// Verify an expired proof is also rejected (using the next TOTP step).
+			nextCode, err := totp.GenerateCode(secret, now.Add(30*time.Second))
+			require.NoError(t, err)
 			expiredVerifyRec := doRequest(
 				http.MethodPost,
 				"/api/verify",
 				auth.token,
 				"",
-				fmt.Sprintf(`{"method":"2fa","scope":"channel.key.read","context":{"channel_id":123},"code":%q}`, code),
+				fmt.Sprintf(`{"method":"2fa","scope":"channel.key.read","context":{"channel_id":123},"code":%q}`, nextCode),
 			)
 			require.Equal(t, http.StatusOK, expiredVerifyRec.Code)
 			var expiredVerifyResp struct {

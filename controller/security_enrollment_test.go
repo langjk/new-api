@@ -305,7 +305,7 @@ func TestSecurityEnrollmentAccessTokenMethodPolicy(t *testing.T) {
 			for _, scope := range []string{service.VerificationScopeAccessTokenGenerate, service.VerificationScopeAccessTokenUpdate, service.VerificationScopeAccessTokenRevoke,
 				service.VerificationScopeAccountBind, service.VerificationScopeAccountUnbind, passwordScope} {
 				requirements, err := service.GetVerificationRequirements(identity, scope)
-				if scope == service.VerificationScopeAccessTokenGenerate && !test.twoFA {
+				if (scope == service.VerificationScopeAccessTokenGenerate || scope == service.VerificationScopeAccessTokenUpdate) && !test.twoFA {
 					assert.ErrorIs(t, err, model.ErrTwoFANotEnabled)
 					continue
 				}
@@ -349,8 +349,9 @@ func TestSecurityEnrollmentAccessTokenLifecycleConsumesProofs(t *testing.T) {
 	require.NoError(t, model.DB.Model(user).Update("access_token", "previous-token").Error)
 	createBody := `{"name":"ci","scopes":["profile:read"],"expires_at":0}`
 	var created []string
-	for range 2 {
-		code, err := totp.GenerateCode(secret, time.Now())
+	now := time.Now()
+	for i := range 2 {
+		code, err := totp.GenerateCode(secret, now.Add(time.Duration(i-1)*30*time.Second))
 		require.NoError(t, err)
 		proof, err := service.VerifySecurityInput(identity, service.VerificationInput{
 			Scope: service.VerificationScopeAccessTokenGenerate, Context: []byte(`{"scopes":["profile:read"],"expires_at":0}`), Method: "2fa", Code: code,

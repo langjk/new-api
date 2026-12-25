@@ -7,12 +7,18 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
+
+// dispatchUsageLedgerMu serializes full totals rebuilds (Lock) against
+// incremental observation writes (RLock) so rebuild snapshots never drop
+// concurrent sync deltas.
+var dispatchUsageLedgerMu sync.RWMutex
 
 const (
 	DispatchMetaUsageLedgerV1            = "usage_ledger_v1"
@@ -192,6 +198,8 @@ type DispatchUsageObservation struct {
 // stored quota, which is returned. The row is found by remote channel id because a
 // repush may have moved it from the mappings to the histories since it was read.
 func ApplyDispatchUsageObservation(obs DispatchUsageObservation) (*int64, error) {
+	dispatchUsageLedgerMu.RLock()
+	defer dispatchUsageLedgerMu.RUnlock()
 	var prev *int64
 	err := runWithDeadlockRetry(func() error {
 		return silentDB().Transaction(func(tx *gorm.DB) error {
@@ -391,6 +399,8 @@ func EnsureDispatchUsageLedgerInitialized(forceRebuildTotals bool) error {
 	if DB == nil {
 		return nil
 	}
+	dispatchUsageLedgerMu.Lock()
+	defer dispatchUsageLedgerMu.Unlock()
 	if !silentDB().Migrator().HasTable(&DispatchUsageTotal{}) || !silentDB().Migrator().HasTable(&DispatchUsageHourly{}) {
 		return nil
 	}

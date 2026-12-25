@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -12,6 +13,7 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/dto"
 
 	"github.com/glebarez/sqlite"
+	"github.com/pquerna/otp/totp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/driver/mysql"
@@ -705,4 +707,114 @@ func TestUserMustChangePasswordMigrationIdempotency(t *testing.T) {
 	recorder := &migrationSQLRecorder{}
 	require.NoError(t, db.Session(&gorm.Session{Logger: recorder}).AutoMigrate(&User{}))
 	assert.Empty(t, recorder.schemaMutations())
+}
+
+func TestSecurityHardeningTOTPReplayPATRevocationAndCustomOAuth(t *testing.T) {
+	t.Run("TOTP code cannot be replayed within validity window (OWASP ASVS V6.5.4)", func(t *testing.T) {
+		setupUserUpdateTestState(t)
+		require.NoError(t, DB.AutoMigrate(&TwoFA{}))
+		const secret = "JBSWY3DPEHPK3PXP"
+		twoFA := TwoFA{UserId: 101, Secret: secret, IsEnabled: true}
+		require.NoError(t, DB.Create(&twoFA).Error)
+
+		now := time.Now()
+		prevCode, err := totp.GenerateCode(secret, now.Add(-30*time.Second))
+		require.NoError(t, err)
+		currCode, err := totp.GenerateCode(secret, now)
+		require.NoError(t, err)
+		nextCode, err := totp.GenerateCode(secret, now.Add(30*time.Second))
+		require.NoError(t, err)
+
+		ok, err := twoFA.ValidateTOTPAndUpdateUsage(currCode)
+		require.NoError(t, err)
+		assert.True(t, ok)
+
+		// Replaying the same step must fail.
+		ok, err = twoFA.ValidateTOTPAndUpdateUsage(currCode)
+		require.NoError(t, err)
+		assert.False(t, ok)
+
+		// Replaying an earlier step after a newer step was consumed must also fail.
+		ok, err = twoFA.ValidateTOTPAndUpdateUsage(prevCode)
+		require.NoError(t, err)
+		assert.False(t, ok)
+
+		// The next step in the window still succeeds.
+		ok, err = twoFA.ValidateTOTPAndUpdateUsage(nextCode)
+		require.NoError(t, err)
+		assert.True(t, ok)
+	})
+
+	t.Run("password reset revokes PATs, legacy access_token, and enforces must_change_password", func(t *testing.T) {
+		setupUserUpdateTestState(t)
+		require.NoError(t, DB.AutoMigrate(&User{}, &UserSession{}, &UserAccessToken{}))
+		legacy := "legacy-tok-1"
+		user := User{
+			Username:    "pat-revoke-user",
+			Password:    "placeholder",
+			Email:       "revoke@example.com",
+			Role:        common.RoleAdminUser,
+			Status:      common.UserStatusEnabled,
+			Group:       "default",
+			AuthVersion: 1,
+			AffCode:     "prv1",
+			AccessToken: &legacy,
+		}
+		require.NoError(t, DB.Create(&user).Error)
+		addPAT := func(name, suffix string) {
+			tok := UserAccessToken{Name: name, TokenHash: AccessTokenFingerprint(AccessTokenPrefix + suffix), TokenHint: suffix[:4]}
+			require.NoError(t, tok.SetScopes([]string{"profile:read"}))
+			require.NoError(t, CreateUserAccessToken(user.Id, &tok, 10))
+		}
+
+		// 1) Admin EditWithTx(updatePassword=true) revokes PATs and legacy token.
+		addPAT("p1", strings.Repeat("1", 43))
+		user.Password = "NewStrongPassw0rd!2026"
+		require.NoError(t, DB.Transaction(func(tx *gorm.DB) error {
+			return user.EditWithTx(tx, true)
+		}))
+		var count int64
+		require.NoError(t, DB.Model(&UserAccessToken{}).Where("user_id = ?", user.Id).Count(&count).Error)
+		assert.Zero(t, count)
+		var stored User
+		require.NoError(t, DB.First(&stored, user.Id).Error)
+		assert.Nil(t, stored.AccessToken)
+		assert.True(t, stored.MustChangePassword)
+
+		// 2) Email ResetUserPasswordByEmail revokes PATs and forces must_change_password.
+		require.NoError(t, DB.Model(&User{}).Where("id = ?", user.Id).Updates(map[string]any{"must_change_password": false, "access_token": "legacy-tok-2"}).Error)
+		addPAT("p2", strings.Repeat("2", 43))
+		require.NoError(t, ResetUserPasswordByEmail("revoke@example.com", "AnotherStrongP@ss2026!"))
+		require.NoError(t, DB.Model(&UserAccessToken{}).Where("user_id = ?", user.Id).Count(&count).Error)
+		assert.Zero(t, count)
+		require.NoError(t, DB.First(&stored, user.Id).Error)
+		assert.Nil(t, stored.AccessToken)
+		assert.True(t, stored.MustChangePassword)
+
+		// 3) CheckAccessTokenIdentity rejects PATs while MustChangePassword is true.
+		addPAT("p3", strings.Repeat("3", 43))
+		var p3 UserAccessToken
+		require.NoError(t, DB.Where("user_id = ?", user.Id).First(&p3).Error)
+		err := ValidateAccessTokenIdentity(AuthSessionIdentity{
+			UserID:          user.Id,
+			SessionID:       AccessTokenSessionID(p3.Id),
+			UserAuthVersion: stored.AuthVersion,
+			SessionVersion:  AccessTokenSessionVersion,
+		})
+		assert.ErrorIs(t, err, ErrUserSessionInactive)
+	})
+
+	t.Run("custom OAuth provider rejects non-http(s) endpoint schemes", func(t *testing.T) {
+		p := &CustomOAuthProvider{
+			Name:                  "Evil",
+			Slug:                  "evil-oauth",
+			ClientId:              "cid",
+			AuthorizationEndpoint: "javascript:alert(1)",
+			TokenEndpoint:         "https://idp.example.com/token",
+			UserInfoEndpoint:      "https://idp.example.com/userinfo",
+		}
+		assert.Error(t, validateCustomOAuthProvider(p))
+		p.AuthorizationEndpoint = "https://idp.example.com/authorize"
+		assert.NoError(t, validateCustomOAuthProvider(p))
+	})
 }

@@ -20,6 +20,7 @@ import i18next from 'i18next'
 import { useState, useCallback } from 'react'
 import { toast } from 'sonner'
 
+import { openSafeExternalUrl } from '@/lib/utils'
 import { handleServerError } from '@/lib/handle-server-error'
 
 import { requestWaffoPayment, isApiSuccess } from '../api'
@@ -67,8 +68,7 @@ export function useWaffoPayment() {
         if (isApiSuccess(response)) {
           const paymentUrl = getPaymentUrl(response.data)
 
-          if (paymentUrl) {
-            window.open(paymentUrl, '_blank')
+          if (paymentUrl && openSafeExternalUrl(paymentUrl)) {
             toast.success(i18next.t('Redirecting to payment page...'))
             return true
           }

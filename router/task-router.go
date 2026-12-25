@@ -12,14 +12,15 @@ import (
 // name, so the first segment is uniformly ":key"; it carries the plugin key
 // on submit routes and the task id on read routes.
 func SetTaskRouter(router *gin.Engine) {
+	relayCORS := middleware.CORS()
 	taskSubmitRouter := router.Group("/v1/tasks")
-	taskSubmitRouter.Use(middleware.RouteTag("relay"), middleware.TokenAuth())
+	taskSubmitRouter.Use(relayCORS, middleware.RouteTag("relay"), middleware.TokenAuth())
 	{
 		taskSubmitRouter.POST("/:key", middleware.PrepareTaskPluginSubmit(), middleware.Distribute(), controller.RelayTask)
 	}
 
 	taskReadRouter := router.Group("/v1/tasks")
-	taskReadRouter.Use(middleware.RouteTag("relay"), middleware.TokenAuth())
+	taskReadRouter.Use(relayCORS, middleware.RouteTag("relay"), middleware.TokenAuth())
 	{
 		taskReadRouter.GET("/:key", controller.GetTask)
 		taskReadRouter.GET("/:key/artifacts", controller.GetTaskArtifacts)
@@ -27,6 +28,7 @@ func SetTaskRouter(router *gin.Engine) {
 
 	taskContentRouter := router.Group("/v1/tasks")
 	taskContentRouter.Use(
+		relayCORS,
 		middleware.RouteTag("relay"),
 		middleware.TokenOrTaskArtifactAccessAuth("key", "artifact_key"),
 	)

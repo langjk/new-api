@@ -63,6 +63,10 @@ func authHelper(c *gin.Context, minRole int) {
 		abortWithWebMessage(c, http.StatusUnauthorized, "AUTH_USER_DISABLED", common.NewMessage("User has been banned"))
 		return
 	}
+	if user.MustChangePassword {
+		abortWithWebMessage(c, http.StatusUnauthorized, "AUTH_PASSWORD_CHANGE_REQUIRED", common.NewMessage("Password change required"))
+		return
+	}
 	// A supplier sub-account is locked out with its top-level supplier: a
 	// disabled, deleted or demoted parent blocks every sub-account session.
 	if user.Role == common.RoleAdminUser {
@@ -105,11 +109,14 @@ func authHelper(c *gin.Context, minRole int) {
 		setAccessTokenContext(c, lookup)
 	}
 
-	// Root in a security cooldown keeps read access but cannot change anything.
+	// Root in a security cooldown keeps read access but cannot change anything
+	// or invoke high-risk export/credential/probe GET endpoints.
 	// The refusal is recorded as a medium denial, outside the high-risk count.
 	method := c.Request.Method
+	route := c.FullPath()
 	isWrite := method == "POST" || method == "PUT" || method == "PATCH" || method == "DELETE"
-	if user.Role >= common.RoleRootUser && isWrite {
+	isBlockedCooldownGet := method == "GET" && isRootCooldownBlockedGet(route)
+	if user.Role >= common.RoleRootUser && (isWrite || isBlockedCooldownGet) {
 		if remaining, cooling := service.RootCooldownRemaining(user.Id); cooling {
 			authMethod := "session"
 			if useAccessToken {
@@ -118,7 +125,7 @@ func authHelper(c *gin.Context, minRole int) {
 			recordAuthzDeniedAudit(c, user.Id, user.Username, user.Role, authMethod, map[string]any{
 				"reason": "root_cooldown",
 				"method": method,
-				"route":  c.FullPath(),
+				"route":  route,
 			})
 			abortWithWebMessage(c, http.StatusForbidden, "AUTH_ROOT_COOLDOWN", common.NewMessage(
 				"Security cooldown after repeated high-risk operations: write operations are paused for {{minutes}} more minutes",
@@ -140,6 +147,21 @@ func authHelper(c *gin.Context, minRole int) {
 	c.Next()
 
 	finishAdminAudit(c, auditWriter)
+}
+
+func isRootCooldownBlockedGet(route string) bool {
+	switch route {
+	case "/api/log/export",
+		"/api/proxy-pool/",
+		"/api/channel/test",
+		"/api/channel/test/:id",
+		"/api/channel/update_balance",
+		"/api/channel/update_balance/:id",
+		"/api/channel/ollama/version/:id":
+		return true
+	default:
+		return false
+	}
 }
 
 func TryUserAuth() func(c *gin.Context) {

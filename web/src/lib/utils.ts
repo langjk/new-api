@@ -100,3 +100,27 @@ export function tryPrettyJson(text: string): string {
     return raw
   }
 }
+
+/**
+ * Reject non-HTTP(S) URLs (such as javascript: or data:) before redirecting or
+ * opening backend-provided links.
+ */
+export function isSafeHttpUrl(value: string | null | undefined): boolean {
+  const trimmed = value?.trim() ?? ''
+  if (!trimmed) return false
+  try {
+    const parsed = new URL(trimmed)
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:'
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Open a validated http(s) URL in a new tab with noopener,noreferrer.
+ */
+export function openSafeExternalUrl(value: string | null | undefined): boolean {
+  if (!isSafeHttpUrl(value)) return false
+  window.open(value!.trim(), '_blank', 'noopener,noreferrer')
+  return true
+}

@@ -2443,8 +2443,8 @@ func applyDispatchChannelSyncLogFilter(tx *gorm.DB, filter DispatchChannelSyncLo
 		tx = tx.Where("downstream = ?", filter.Downstream)
 	}
 	if filter.DownstreamGroup != "" {
-		like := "%" + filter.DownstreamGroup + "%"
-		tx = tx.Where("downstream_group LIKE ?", like)
+		like := "%" + escapeLikePattern(filter.DownstreamGroup) + "%"
+		tx = tx.Where("downstream_group LIKE ? ESCAPE '!'", like)
 	}
 	if filter.SourceTable != "" {
 		tx = tx.Where("source_table = ?", filter.SourceTable)
@@ -2465,12 +2465,12 @@ func applyDispatchChannelSyncLogFilter(tx *gorm.DB, filter DispatchChannelSyncLo
 		tx = tx.Where("channel_id IN (?)", DB.Model(&Channel{}).Select("id").Where("creator_id IN ?", filter.CreatorIds))
 	}
 	if filter.Keyword != "" {
-		like := "%" + filter.Keyword + "%"
+		like := "%" + escapeLikePattern(filter.Keyword) + "%"
 		if filter.OwnerId > 0 {
 			// Matching hidden columns would let an owner probe their content.
-			tx = tx.Where("channel_name LIKE ? OR downstream_group LIKE ? OR ban_reason LIKE ?", like, like, like)
+			tx = tx.Where("channel_name LIKE ? ESCAPE '!' OR downstream_group LIKE ? ESCAPE '!' OR ban_reason LIKE ? ESCAPE '!'", like, like, like)
 		} else {
-			tx = tx.Where("channel_name LIKE ? OR remote_channel_name LIKE ? OR downstream_group LIKE ? OR ban_reason LIKE ? OR error_message LIKE ?",
+			tx = tx.Where("channel_name LIKE ? ESCAPE '!' OR remote_channel_name LIKE ? ESCAPE '!' OR downstream_group LIKE ? ESCAPE '!' OR ban_reason LIKE ? ESCAPE '!' OR error_message LIKE ? ESCAPE '!'",
 				like, like, like, like, like)
 		}
 	}
@@ -2620,8 +2620,8 @@ func applyDispatchPushLogFilter(tx *gorm.DB, filter DispatchPushLogFilter) *gorm
 		tx = tx.Where("downstream = ?", filter.Downstream)
 	}
 	if filter.DownstreamGroup != "" {
-		like := "%" + filter.DownstreamGroup + "%"
-		tx = tx.Where("downstream_group LIKE ?", like)
+		like := "%" + escapeLikePattern(filter.DownstreamGroup) + "%"
+		tx = tx.Where("downstream_group LIKE ? ESCAPE '!'", like)
 	}
 	if filter.ChannelId > 0 {
 		tx = tx.Where("channel_id = ?", filter.ChannelId)
@@ -2633,8 +2633,8 @@ func applyDispatchPushLogFilter(tx *gorm.DB, filter DispatchPushLogFilter) *gorm
 		tx = tx.Where("channel_id IN (?)", DB.Model(&Channel{}).Select("id").Where("creator_id IN ?", filter.CreatorIds))
 	}
 	if filter.Keyword != "" {
-		like := "%" + filter.Keyword + "%"
-		tx = tx.Where("channel_name LIKE ? OR remote_channel_name LIKE ? OR downstream_group LIKE ? OR stage LIKE ? OR error_message LIKE ?",
+		like := "%" + escapeLikePattern(filter.Keyword) + "%"
+		tx = tx.Where("channel_name LIKE ? ESCAPE '!' OR remote_channel_name LIKE ? ESCAPE '!' OR downstream_group LIKE ? ESCAPE '!' OR stage LIKE ? ESCAPE '!' OR error_message LIKE ? ESCAPE '!'",
 			like, like, like, like, like)
 	}
 	if filter.StartTime > 0 {

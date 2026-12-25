@@ -8,7 +8,9 @@ import (
 )
 
 func SetVideoRouter(router *gin.Engine) {
+	relayCORS := middleware.CORS()
 	videoSharedRouter := router.Group("/v1")
+	videoSharedRouter.Use(relayCORS)
 	videoSharedRouter.Use(middleware.RouteTag("relay"))
 	videoSharedRouter.Use(middleware.TokenAuth())
 	videoSharedRouter.Use(middleware.SystemPerformanceCheck())
@@ -24,6 +26,7 @@ func SetVideoRouter(router *gin.Engine) {
 	)
 
 	videoV1Router := router.Group("/v1")
+	videoV1Router.Use(relayCORS)
 	videoV1Router.Use(middleware.RouteTag("relay"))
 	videoV1Router.Use(middleware.TokenAuth(), middleware.Distribute())
 	{

@@ -22,6 +22,7 @@ import { toast } from 'sonner'
 
 import { handleServerError } from '@/lib/handle-server-error'
 
+import { openSafeExternalUrl } from '@/lib/utils'
 import { requestCreemPayment, isApiSuccess } from '../api'
 
 /**
@@ -38,8 +39,11 @@ export function useCreemPayment() {
         payment_method: 'creem',
       })
 
-      if (isApiSuccess(response) && response.data?.checkout_url) {
-        window.open(response.data.checkout_url, '_blank')
+      if (
+        isApiSuccess(response) &&
+        response.data?.checkout_url &&
+        openSafeExternalUrl(response.data.checkout_url)
+      ) {
         toast.success(i18next.t('Redirecting to Creem checkout...'))
         return true
       }

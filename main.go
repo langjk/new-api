@@ -5,11 +5,14 @@ import (
 	"context"
 	"embed"
 	"errors"
+	"html"
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
+	"regexp"
 	"strconv"
 	"strings"
 	"syscall"
@@ -207,8 +210,12 @@ func main() {
 
 	host := os.Getenv("HOST")
 	if os.Getenv("ENABLE_PPROF") == "true" {
+		pprofHost := host
+		if pprofHost == "" {
+			pprofHost = "127.0.0.1"
+		}
 		gopool.Go(func() {
-			log.Println(http.ListenAndServe(net.JoinHostPort(host, "8005"), nil))
+			log.Println(http.ListenAndServe(net.JoinHostPort(pprofHost, "8005"), nil))
 		})
 		go common.Monitor()
 		common.SysLog(common.LogText("pprof enabled"))
@@ -229,6 +236,7 @@ func main() {
 	// This will cause SSE not to work!!!
 	//server.Use(gzip.Gzip(gzip.DefaultCompression))
 	server.Use(middleware.RequestId())
+	server.Use(middleware.SecurityHeaders())
 	server.Use(middleware.Version())
 	server.Use(middleware.I18n())
 	middleware.SetUpLogger(server)
@@ -280,19 +288,22 @@ func main() {
 	common.SysLog(common.LogText("server exited"))
 }
 
+var analyticsIDPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
+
 func InjectUmamiAnalytics() {
 	analyticsInjectBuilder := &strings.Builder{}
-	if os.Getenv("UMAMI_WEBSITE_ID") != "" {
-		umamiSiteID := os.Getenv("UMAMI_WEBSITE_ID")
-		umamiScriptURL := os.Getenv("UMAMI_SCRIPT_URL")
+	if umamiSiteID := strings.TrimSpace(os.Getenv("UMAMI_WEBSITE_ID")); umamiSiteID != "" && analyticsIDPattern.MatchString(umamiSiteID) {
+		umamiScriptURL := strings.TrimSpace(os.Getenv("UMAMI_SCRIPT_URL"))
 		if umamiScriptURL == "" {
 			umamiScriptURL = "https://analytics.umami.is/script.js"
 		}
-		analyticsInjectBuilder.WriteString("<script defer src=\"")
-		analyticsInjectBuilder.WriteString(umamiScriptURL)
-		analyticsInjectBuilder.WriteString("\" data-website-id=\"")
-		analyticsInjectBuilder.WriteString(umamiSiteID)
-		analyticsInjectBuilder.WriteString("\"></script>")
+		if parsed, err := url.Parse(umamiScriptURL); err == nil && (parsed.Scheme == "https" || parsed.Scheme == "http") && parsed.Host != "" {
+			analyticsInjectBuilder.WriteString("<script defer src=\"")
+			analyticsInjectBuilder.WriteString(html.EscapeString(parsed.String()))
+			analyticsInjectBuilder.WriteString("\" data-website-id=\"")
+			analyticsInjectBuilder.WriteString(html.EscapeString(umamiSiteID))
+			analyticsInjectBuilder.WriteString("\"></script>")
+		}
 	}
 	analyticsInjectBuilder.WriteString("<!--Umami QuantumNous-->\n")
 	analyticsInject := []byte(analyticsInjectBuilder.String())
@@ -302,18 +313,18 @@ func InjectUmamiAnalytics() {
 
 func InjectGoogleAnalytics() {
 	analyticsInjectBuilder := &strings.Builder{}
-	if os.Getenv("GOOGLE_ANALYTICS_ID") != "" {
-		gaID := os.Getenv("GOOGLE_ANALYTICS_ID")
+	if gaID := strings.TrimSpace(os.Getenv("GOOGLE_ANALYTICS_ID")); gaID != "" && analyticsIDPattern.MatchString(gaID) {
+		escapedID := html.EscapeString(gaID)
 		// Google Analytics 4 (gtag.js)
 		analyticsInjectBuilder.WriteString("<script async src=\"https://www.googletagmanager.com/gtag/js?id=")
-		analyticsInjectBuilder.WriteString(gaID)
+		analyticsInjectBuilder.WriteString(escapedID)
 		analyticsInjectBuilder.WriteString("\"></script>")
 		analyticsInjectBuilder.WriteString("<script>")
 		analyticsInjectBuilder.WriteString("window.dataLayer = window.dataLayer || [];")
 		analyticsInjectBuilder.WriteString("function gtag(){dataLayer.push(arguments);}")
 		analyticsInjectBuilder.WriteString("gtag('js', new Date());")
 		analyticsInjectBuilder.WriteString("gtag('config', '")
-		analyticsInjectBuilder.WriteString(gaID)
+		analyticsInjectBuilder.WriteString(escapedID)
 		analyticsInjectBuilder.WriteString("');")
 		analyticsInjectBuilder.WriteString("</script>")
 	}

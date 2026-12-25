@@ -3,6 +3,7 @@ package model
 import (
 	"errors"
 	"fmt"
+	"net/url"
 	"strings"
 	"time"
 
@@ -167,6 +168,22 @@ func IsSlugTaken(slug string, excludeId int) bool {
 }
 
 // validateCustomOAuthProvider validates a custom OAuth provider configuration
+func validateCustomOAuthEndpointURL(rawURL, fieldName string) error {
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" {
+		return fmt.Errorf("%s is required", fieldName)
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil || parsed.Host == "" {
+		return fmt.Errorf("%s must be a valid http or https URL", fieldName)
+	}
+	scheme := strings.ToLower(parsed.Scheme)
+	if scheme != "https" && scheme != "http" {
+		return fmt.Errorf("%s must use http or https", fieldName)
+	}
+	return nil
+}
+
 func validateCustomOAuthProvider(provider *CustomOAuthProvider) error {
 	if provider.Name == "" {
 		return errors.New("provider name is required")
@@ -189,14 +206,14 @@ func validateCustomOAuthProvider(provider *CustomOAuthProvider) error {
 	if provider.ClientId == "" {
 		return errors.New("client ID is required")
 	}
-	if provider.AuthorizationEndpoint == "" {
-		return errors.New("authorization endpoint is required")
+	if err := validateCustomOAuthEndpointURL(provider.AuthorizationEndpoint, "authorization endpoint"); err != nil {
+		return err
 	}
-	if provider.TokenEndpoint == "" {
-		return errors.New("token endpoint is required")
+	if err := validateCustomOAuthEndpointURL(provider.TokenEndpoint, "token endpoint"); err != nil {
+		return err
 	}
-	if provider.UserInfoEndpoint == "" {
-		return errors.New("user info endpoint is required")
+	if err := validateCustomOAuthEndpointURL(provider.UserInfoEndpoint, "user info endpoint"); err != nil {
+		return err
 	}
 
 	// Set defaults for field mappings if empty

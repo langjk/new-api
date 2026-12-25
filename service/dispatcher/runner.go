@@ -557,6 +557,20 @@ func (r *Runner) Trigger(ctx context.Context, action string) error {
 	case "openai_probe":
 		return r.OpenAINewProbe(ctx, cfg)
 	case "rebuild_usage_totals":
+		r.mu.Lock()
+		if r.usageRunning || r.manUsageRunning {
+			r.mu.Unlock()
+			return newDispatchError("用量同步正在进行中，请稍后再试")
+		}
+		r.usageRunning = true
+		r.manUsageRunning = true
+		r.mu.Unlock()
+		defer func() {
+			r.mu.Lock()
+			r.usageRunning = false
+			r.manUsageRunning = false
+			r.mu.Unlock()
+		}()
 		return model.EnsureDispatchUsageLedgerInitialized(true)
 	case "settle_daily_statements":
 		return model.EnsureDailyStatementsSettled(time.Now().Unix(), true)
@@ -3314,7 +3328,7 @@ func (r *Runner) AzureNewProbe(ctx context.Context, cfg model.DispatchConfig) er
 				if ctx.Err() != nil {
 					return
 				}
-				res := ProbeAzure(ctx, baseURL, ch.Key, upstreamModel, apiVersion, table, 10*time.Second)
+				res := ProbeAzure(channelProbeContext(ctx, ch.CreatorId), baseURL, ch.Key, upstreamModel, apiVersion, table, 10*time.Second)
 				if ctx.Err() != nil {
 					return
 				}
@@ -3344,8 +3358,8 @@ func (r *Runner) AzureNewProbe(ctx context.Context, cfg model.DispatchConfig) er
 				if res.Status != nil {
 					entry["status"] = *res.Status
 				}
-				if res.Error != "" {
-					entry["err"] = truncateString(res.Error, 2000)
+				if errDetail := redactOpenAIProbeError(res.Error, ch.Key, baseURL, ""); errDetail != "" {
+					entry["err"] = truncateString(errDetail, 2000)
 				}
 				entries[i] = entry
 			})
@@ -3549,12 +3563,12 @@ func (r *Runner) OpenAINewProbe(ctx context.Context, cfg model.DispatchConfig) e
 				if ctx.Err() != nil {
 					return
 				}
-				res := r.probeOpenAI(ctx, baseURL, probeKey, proxyURL, upstreamModel, table, 10*time.Second)
+				res := r.probeOpenAI(channelProbeContext(ctx, ch.CreatorId), baseURL, probeKey, proxyURL, upstreamModel, table, 10*time.Second)
 				if ctx.Err() != nil {
 					return
 				}
 				results[i] = res
-				entries[i] = buildOpenAIProbeEntry(modelName, res, time.Now().Unix(), probeKey, baseURL)
+				entries[i] = buildOpenAIProbeEntry(modelName, res, time.Now().Unix(), probeKey, baseURL, proxyURL)
 			})
 		}
 		wg.Wait()
@@ -3583,7 +3597,7 @@ func (r *Runner) OpenAINewProbe(ctx context.Context, cfg model.DispatchConfig) e
 				current.Key == ch.Key &&
 				ptrStringValue(current.BaseURL) == ptrStringValue(ch.BaseURL) {
 				matchedRes := results[matchedIdx]
-				reason := formatOpenAIProbeFailureReason("[OpenAI配额探测]", models[matchedIdx], matchedRes, probeKey, baseURL)
+				reason := formatOpenAIProbeFailureReason("[OpenAI配额探测]", models[matchedIdx], matchedRes, probeKey, baseURL, proxyURL)
 				if _, dErr := model.AutoDisableMasterChannel(ch.Id, reason); dErr != nil {
 					common.SysError(fmt.Sprintf("Failed to auto-disable OpenAI channel %d after probe failure: %v", ch.Id, dErr))
 				}
@@ -3612,7 +3626,24 @@ func (r *Runner) probeOpenAI(ctx context.Context, baseURL string, key string, pr
 	return fn(ctx, baseURL, key, proxyURL, modelName, table, timeout)
 }
 
-func buildOpenAIProbeEntry(modelName string, res OpenAIProbeResult, probedAt int64, probeKey string, baseURL string) map[string]any {
+// channelProbeContext enforces dial-time SSRF protection whenever the channel
+// belongs to a non-root supplier (or an unresolved creator id > 0).
+func channelProbeContext(ctx context.Context, creatorID int) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if creatorID <= 0 || model.DB == nil {
+		return ctx
+	}
+	var role int
+	err := model.DB.Model(&model.User{}).Select("role").Where("id = ?", creatorID).Take(&role).Error
+	if err == nil && role >= common.RoleRootUser {
+		return ctx
+	}
+	return service.WithEnforceSSRFOnDial(ctx)
+}
+
+func buildOpenAIProbeEntry(modelName string, res OpenAIProbeResult, probedAt int64, probeKey string, baseURL string, proxyURL string) map[string]any {
 	entry := map[string]any{
 		"model":     modelName,
 		"probed_at": probedAt,
@@ -3632,7 +3663,7 @@ func buildOpenAIProbeEntry(modelName string, res OpenAIProbeResult, probedAt int
 	if res.Status != nil {
 		entry["status"] = *res.Status
 	}
-	if errDetail := redactOpenAIProbeError(res.Error, probeKey, baseURL); errDetail != "" {
+	if errDetail := redactOpenAIProbeError(res.Error, probeKey, baseURL, proxyURL); errDetail != "" {
 		entry["err"] = truncateString(errDetail, 2000)
 	}
 	return entry
@@ -3653,7 +3684,7 @@ func openAIProbeMatchesDisableRules(res OpenAIProbeResult) bool {
 	return false
 }
 
-func redactOpenAIProbeError(raw string, probeKey string, baseURL string) string {
+func redactOpenAIProbeError(raw string, probeKey string, baseURL string, proxyURL string) string {
 	errDetail := strings.TrimSpace(raw)
 	if errDetail == "" {
 		return ""
@@ -3664,11 +3695,22 @@ func redactOpenAIProbeError(raw string, probeKey string, baseURL string) string 
 	if baseURL != "" {
 		errDetail = strings.ReplaceAll(errDetail, baseURL, "[redacted]")
 	}
-	return errDetail
+	if proxyURL != "" {
+		errDetail = strings.ReplaceAll(errDetail, proxyURL, "[redacted]")
+		if parsed, err := url.Parse(proxyURL); err == nil && parsed.User != nil {
+			if userinfo := parsed.User.String(); userinfo != "" {
+				errDetail = strings.ReplaceAll(errDetail, userinfo, "[redacted]")
+			}
+			if pwd, ok := parsed.User.Password(); ok && pwd != "" {
+				errDetail = strings.ReplaceAll(errDetail, pwd, "[redacted]")
+			}
+		}
+	}
+	return sanitizeSyncString(errDetail)
 }
 
-func formatOpenAIProbeFailureReason(prefix string, modelName string, res OpenAIProbeResult, probeKey string, baseURL string) string {
-	errDetail := redactOpenAIProbeError(res.Error, probeKey, baseURL)
+func formatOpenAIProbeFailureReason(prefix string, modelName string, res OpenAIProbeResult, probeKey string, baseURL string, proxyURL string) string {
+	errDetail := redactOpenAIProbeError(res.Error, probeKey, baseURL, proxyURL)
 	var head string
 	if res.Status != nil {
 		head = fmt.Sprintf("%s %s HTTP %d", prefix, modelName, *res.Status)
@@ -3788,12 +3830,12 @@ func (r *Runner) verifyOpenAIPrePush(ctx context.Context, ch *model.Channel) (op
 		table = model.OpenAITierTable{}
 	}
 	started := time.Now()
-	res := r.probeOpenAI(ctx, baseURL, probeKey, proxyURL, upstreamModel, table, openAIPrePushProbeTimeout)
+	res := r.probeOpenAI(channelProbeContext(ctx, ch.CreatorId), baseURL, probeKey, proxyURL, upstreamModel, table, openAIPrePushProbeTimeout)
 	if ctx.Err() != nil {
 		return openAIPrePushRetry, nil, ""
 	}
 	probedAt := time.Now().Unix()
-	entry := buildOpenAIProbeEntry(openAIPrePushProbeModel, res, probedAt, probeKey, baseURL)
+	entry := buildOpenAIProbeEntry(openAIPrePushProbeModel, res, probedAt, probeKey, baseURL, proxyURL)
 	if _, saveErr := model.UpsertOpenAIModelProbeMetadata(ch.Id, entry); saveErr != nil {
 		common.SysError(fmt.Sprintf("Failed to upsert OpenAI pre-push probe metadata for channel %d: %v", ch.Id, saveErr))
 	}
@@ -3817,7 +3859,7 @@ func (r *Runner) verifyOpenAIPrePush(ctx context.Context, ch *model.Channel) (op
 	if res.RPM != nil {
 		summary["rpm"] = *res.RPM
 	}
-	if errDetail := redactOpenAIProbeError(res.Error, probeKey, baseURL); errDetail != "" {
+	if errDetail := redactOpenAIProbeError(res.Error, probeKey, baseURL, proxyURL); errDetail != "" {
 		summary["error"] = truncateString(errDetail, 500)
 	}
 
@@ -3844,7 +3886,7 @@ func (r *Runner) verifyOpenAIPrePush(ctx context.Context, ch *model.Channel) (op
 		return openAIPrePushPassed, summary, ""
 	}
 
-	reason := formatOpenAIProbeFailureReason("[推送前gpt-6-luna核查]", openAIPrePushProbeModel, res, probeKey, baseURL)
+	reason := formatOpenAIProbeFailureReason("[推送前gpt-6-luna核查]", openAIPrePushProbeModel, res, probeKey, baseURL, proxyURL)
 	if openAIProbeMatchesDisableRules(res) {
 		var latest model.Channel
 		if err := model.DB.First(&latest, ch.Id).Error; err == nil &&

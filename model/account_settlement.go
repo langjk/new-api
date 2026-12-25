@@ -201,11 +201,11 @@ func buildAccountSettlementQuery(filter AccountSettlementFilter, keywordUserIDs 
 	}
 	kw := strings.ToLower(strings.TrimSpace(filter.Keyword))
 	if kw != "" {
-		likePattern := "%" + kw + "%"
+		likePattern := "%" + escapeLikePattern(kw) + "%"
 		if len(keywordUserIDs) > 0 {
-			q = q.Where("LOWER(remark) LIKE ? OR LOWER(void_reason) LIKE ? OR user_id IN ?", likePattern, likePattern, keywordUserIDs)
+			q = q.Where("LOWER(remark) LIKE ? ESCAPE '!' OR LOWER(void_reason) LIKE ? ESCAPE '!' OR user_id IN ?", likePattern, likePattern, keywordUserIDs)
 		} else {
-			q = q.Where("LOWER(remark) LIKE ? OR LOWER(void_reason) LIKE ?", likePattern, likePattern)
+			q = q.Where("LOWER(remark) LIKE ? ESCAPE '!' OR LOWER(void_reason) LIKE ? ESCAPE '!'", likePattern, likePattern)
 		}
 	}
 	return q, false
@@ -216,9 +216,9 @@ func resolveSettlementKeywordUserIDs(keyword string, ownerIDs []int) ([]int, err
 	if kw == "" || DB == nil {
 		return nil, nil
 	}
-	likePattern := "%" + kw + "%"
+	likePattern := "%" + escapeLikePattern(kw) + "%"
 	q := DB.Model(&User{}).Unscoped().
-		Where("LOWER(username) LIKE ? OR LOWER(display_name) LIKE ?", likePattern, likePattern)
+		Where("LOWER(username) LIKE ? ESCAPE '!' OR LOWER(display_name) LIKE ? ESCAPE '!'", likePattern, likePattern)
 	if len(ownerIDs) > 0 {
 		q = q.Where("id IN ?", ownerIDs)
 	}

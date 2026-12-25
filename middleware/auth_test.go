@@ -832,12 +832,16 @@ func TestAccessTokenReadAuditDeduplication(t *testing.T) {
 		success bool
 		want    bool
 	}{
-		{"successful channel read dedupes", http.MethodGet, "/api/channel/:id", http.StatusOK, true, true},
-		{"failed business response never dedupes", http.MethodGet, "/api/channel/:id", http.StatusOK, false, false},
-		{"403 error never dedupes", http.MethodGet, "/api/channel/:id", http.StatusForbidden, false, false},
+		{"successful collection read dedupes", http.MethodGet, "/api/channel/", http.StatusOK, true, true},
+		{"per-id object read never dedupes", http.MethodGet, "/api/channel/:id", http.StatusOK, true, false},
+		{"failed business response never dedupes", http.MethodGet, "/api/channel/", http.StatusOK, false, false},
+		{"403 error never dedupes", http.MethodGet, "/api/channel/", http.StatusForbidden, false, false},
 		{"write method never dedupes", http.MethodPut, "/api/channel/", http.StatusOK, true, false},
 		{"channel test GET never dedupes", http.MethodGet, "/api/channel/test/:id", http.StatusOK, true, false},
 		{"plugin credentials GET never dedupes", http.MethodGet, "/api/channel/:id/plugin_credentials", http.StatusOK, true, false},
+		{"proxy pool GET never dedupes", http.MethodGet, "/api/proxy-pool/", http.StatusOK, true, false},
+		{"dispatcher config GET never dedupes", http.MethodGet, "/api/dispatcher/config", http.StatusOK, true, false},
+		{"log export GET never dedupes", http.MethodGet, "/api/log/export", http.StatusOK, true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			recorder := httptest.NewRecorder()
@@ -852,4 +856,70 @@ func TestAccessTokenReadAuditDeduplication(t *testing.T) {
 			assert.Equal(t, tc.want, got)
 		})
 	}
+}
+
+func TestSecurityHeadersRootCooldownGetsAndMustChangePassword(t *testing.T) {
+	t.Run("SecurityHeaders sets baseline headers and tightens Referrer-Policy on sensitive routes", func(t *testing.T) {
+		router := gin.New()
+		router.Use(SecurityHeaders())
+		router.GET("/api/status", func(c *gin.Context) { c.Status(http.StatusOK) })
+		router.GET("/user/reset", func(c *gin.Context) { c.Status(http.StatusOK) })
+		router.GET("/oauth/github", func(c *gin.Context) { c.Status(http.StatusOK) })
+
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/status", nil))
+		assert.Equal(t, "nosniff", rec.Header().Get("X-Content-Type-Options"))
+		assert.Equal(t, "DENY", rec.Header().Get("X-Frame-Options"))
+		assert.Contains(t, rec.Header().Get("Content-Security-Policy"), "frame-ancestors 'none'")
+		assert.Equal(t, "strict-origin-when-cross-origin", rec.Header().Get("Referrer-Policy"))
+
+		for _, sensitivePath := range []string{"/user/reset?email=a@b.com&token=xyz", "/oauth/github?code=abc"} {
+			sRec := httptest.NewRecorder()
+			router.ServeHTTP(sRec, httptest.NewRequest(http.MethodGet, sensitivePath, nil))
+			assert.Equal(t, "no-referrer", sRec.Header().Get("Referrer-Policy"))
+		}
+	})
+
+	t.Run("root cooldown blocks high-risk GET routes", func(t *testing.T) {
+		assert.True(t, isRootCooldownBlockedGet("/api/log/export"))
+		assert.True(t, isRootCooldownBlockedGet("/api/proxy-pool/"))
+		assert.True(t, isRootCooldownBlockedGet("/api/channel/test"))
+		assert.True(t, isRootCooldownBlockedGet("/api/channel/test/:id"))
+		assert.True(t, isRootCooldownBlockedGet("/api/channel/update_balance/:id"))
+		assert.False(t, isRootCooldownBlockedGet("/api/channel/"))
+	})
+
+	t.Run("PAT is rejected while MustChangePassword is true", func(t *testing.T) {
+		setupDashboardAuthMiddlewareTest(t)
+		user := model.User{
+			Username:           "must-change-pat",
+			Password:           "hash",
+			Role:               common.RoleAdminUser,
+			Status:             common.UserStatusEnabled,
+			Group:              "default",
+			AuthVersion:        1,
+			AffCode:            "mcpat1",
+			MustChangePassword: true,
+		}
+		require.NoError(t, model.DB.Create(&user).Error)
+		rawPAT := model.AccessTokenPrefix + strings.Repeat("a", 43)
+		token := model.UserAccessToken{
+			Name:      "ci",
+			TokenHash: model.AccessTokenFingerprint(rawPAT),
+			TokenHint: model.AccessTokenHint(rawPAT),
+		}
+		require.NoError(t, token.SetScopes([]string{"profile:read"}))
+		require.NoError(t, model.CreateUserAccessToken(user.Id, &token, 10))
+
+		router := gin.New()
+		router.GET("/api/user/self", UserAuth(), func(c *gin.Context) {
+			c.JSON(http.StatusOK, gin.H{"success": true})
+		})
+		req := httptest.NewRequest(http.MethodGet, "/api/user/self", nil)
+		req.Header.Set("Authorization", "Bearer "+rawPAT)
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		assert.Equal(t, http.StatusUnauthorized, rec.Code)
+		assert.Contains(t, rec.Body.String(), `"code":"AUTH_PASSWORD_CHANGE_REQUIRED"`)
+	})
 }

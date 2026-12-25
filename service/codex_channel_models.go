@@ -11,7 +11,10 @@ import (
 	"github.com/QuantumNous/new-api/model"
 )
 
-func FetchCodexChannelModels(channel *model.Channel) ([]string, error) {
+func FetchCodexChannelModels(parentCtx context.Context, channel *model.Channel) ([]string, error) {
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
 	if channel == nil || channel.Type != constant.ChannelTypeCodex {
 		return nil, fmt.Errorf("channel type is not Codex")
 	}
@@ -20,7 +23,7 @@ func FetchCodexChannelModels(channel *model.Channel) ([]string, error) {
 	}
 
 	setting := channel.GetSetting()
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(parentCtx, 20*time.Second)
 	defer cancel()
 
 	// The GitHub release lookup is not an upstream request; it always verifies

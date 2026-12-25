@@ -220,6 +220,15 @@ func UpdateAccessToken(c *gin.Context) {
 	var scopes []string
 	var previous *model.UserAccessToken
 	if req.Scopes != nil {
+		twoFAEnabled, err := model.IsTwoFAEnabled(identity.UserID)
+		if err != nil {
+			writeSecurityOperationError(c, err)
+			return
+		}
+		if !twoFAEnabled {
+			writeAccessTokenError(c, http.StatusForbidden, "TWOFA_NOT_ENABLED", "Two-factor authentication is not enabled.")
+			return
+		}
 		previous, err = model.GetUserAccessToken(identity.UserID, id)
 		if errors.Is(err, model.ErrAccessTokenNotFound) {
 			writeAccessTokenError(c, http.StatusNotFound, "ACCESS_TOKEN_NOT_FOUND", model.ErrAccessTokenNotFound.Error())

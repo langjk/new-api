@@ -29,6 +29,7 @@ import { Combobox } from '@/components/ui/combobox'
 import { Separator } from '@/components/ui/separator'
 import { useSystemConfig } from '@/hooks/use-system-config'
 import { formatQuota } from '@/lib/format'
+import { isSafeHttpUrl, openSafeExternalUrl } from '@/lib/utils'
 import { handleServerError } from '@/lib/handle-server-error'
 import { DEFAULT_CURRENCY_CONFIG } from '@/stores/system-config-store'
 
@@ -107,8 +108,11 @@ export function SubscriptionPurchaseDialog(props: Props) {
     setPaying(true)
     try {
       const res = await paySubscriptionStripe({ plan_id: plan.id })
-      if (res.message === 'success' && res.data?.pay_link) {
-        window.open(res.data.pay_link, '_blank')
+      if (
+        res.message === 'success' &&
+        res.data?.pay_link &&
+        openSafeExternalUrl(res.data.pay_link)
+      ) {
         toast.success(t('Payment page opened'))
         props.onOpenChange(false)
       } else {
@@ -125,8 +129,11 @@ export function SubscriptionPurchaseDialog(props: Props) {
     setPaying(true)
     try {
       const res = await paySubscriptionCreem({ plan_id: plan.id })
-      if (res.message === 'success' && res.data?.checkout_url) {
-        window.open(res.data.checkout_url, '_blank')
+      if (
+        res.message === 'success' &&
+        res.data?.checkout_url &&
+        openSafeExternalUrl(res.data.checkout_url)
+      ) {
         toast.success(t('Payment page opened'))
         props.onOpenChange(false)
       } else {
@@ -145,9 +152,13 @@ export function SubscriptionPurchaseDialog(props: Props) {
     setPaying(true)
     try {
       const res = await paySubscriptionWaffoPancake({ plan_id: plan.id })
-      if (res.message === 'success' && res.data?.checkout_url) {
+      if (
+        res.message === 'success' &&
+        res.data?.checkout_url &&
+        isSafeHttpUrl(res.data.checkout_url)
+      ) {
         toast.success(t('Redirecting to payment page...'))
-        window.location.href = res.data.checkout_url
+        window.location.href = res.data.checkout_url.trim()
       } else {
         handleServerError(res, t('Payment request failed'))
       }

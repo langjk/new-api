@@ -71,6 +71,13 @@ func currentStrictAdminProtection(allowAnyPort bool) (*common.SSRFProtection, er
 	return protection, nil
 }
 
+// WrapSSRFCheckDialer wraps base so that dial-time SSRF validation runs whenever
+// ctx carries WithEnforceSSRFOnDial (used for non-root supplier channel probes
+// and proxies). When isProxy is true, port allowlist checks are skipped.
+func WrapSSRFCheckDialer(base func(ctx context.Context, network, addr string) (net.Conn, error), isProxy bool) func(ctx context.Context, network, addr string) (net.Conn, error) {
+	return wrapContextSSRFCheckDialer(base, isProxy)
+}
+
 func wrapContextSSRFCheckDialer(base func(ctx context.Context, network, addr string) (net.Conn, error), isProxy bool) func(ctx context.Context, network, addr string) (net.Conn, error) {
 	if base == nil {
 		d := &net.Dialer{

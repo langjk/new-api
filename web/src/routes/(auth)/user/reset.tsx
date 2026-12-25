@@ -16,6 +16,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import { useEffect, useState } from 'react'
 import { createFileRoute, useSearch } from '@tanstack/react-router'
 
 import {
@@ -32,5 +33,16 @@ function UserResetPassword() {
     from: '/(auth)/user/reset',
   }) as ResetPasswordSearchParams
 
-  return <ResetPasswordConfirm email={search?.email} token={search?.token} />
+  const [params] = useState<ResetPasswordSearchParams>(() => ({
+    email: search?.email,
+    token: search?.token,
+  }))
+
+  useEffect(() => {
+    if (window.location.search) {
+      window.history.replaceState(null, '', window.location.pathname)
+    }
+  }, [])
+
+  return <ResetPasswordConfirm email={params.email} token={params.token} />
 }

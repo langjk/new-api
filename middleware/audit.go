@@ -450,18 +450,18 @@ func claimAccessTokenReadAudit(key string, now time.Time) (bool, int) {
 }
 
 func isDeduplicableAccessTokenRead(c *gin.Context, status int, success bool) bool {
-	if !success || status >= 400 || c == nil || c.Request == nil || c.Request.Method != "GET" {
+	if !success || status >= 400 || c == nil || c.Request == nil || c.Request.Method != "GET" || len(c.Params) > 0 {
 		return false
 	}
 	route := c.FullPath()
 	switch route {
 	case "",
-		"/api/channel/test/:id",
-		"/api/channel/update_balance/:id",
-		"/api/channel/fetch_models/:id",
-		"/api/channel/:id/plugin_credentials",
-		"/api/channel/:id/codex/usage",
-		"/api/channel/:id/codex/usage/reset-credits":
+		"/api/proxy-pool/",
+		"/api/dispatcher/config",
+		"/api/channel/test",
+		"/api/channel/update_balance",
+		"/api/log/export",
+		"/api/log/self/export":
 		return false
 	}
 	return true
