@@ -177,6 +177,55 @@ func redactSubAccountChannel(c *gin.Context, channel *model.Channel) {
 	}
 }
 
+var knownChannelOtherSettingsKeys = func() map[string]struct{} {
+	t := reflect.TypeFor[dto.ChannelOtherSettings]()
+	keys := make(map[string]struct{}, t.NumField())
+	for i := range t.NumField() {
+		name, _, _ := strings.Cut(t.Field(i).Tag.Get("json"), ",")
+		if name != "" && name != "-" {
+			keys[name] = struct{}{}
+		}
+	}
+	return keys
+}()
+
+// channelOtherSettingsHasSensitiveChange reports whether settings differs from
+// origin in any field other than rpm_limit (including unknown JSON keys).
+func channelOtherSettingsHasSensitiveChange(nextRaw, originRaw string) bool {
+	if nextRaw == originRaw {
+		return false
+	}
+	parse := func(raw string) (dto.ChannelOtherSettings, map[string]any, bool) {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			return dto.ChannelOtherSettings{}, map[string]any{}, true
+		}
+		var obj map[string]any
+		if err := common.UnmarshalJsonStr(trimmed, &obj); err != nil || obj == nil {
+			return dto.ChannelOtherSettings{}, nil, false
+		}
+		var parsed dto.ChannelOtherSettings
+		if err := common.UnmarshalJsonStr(trimmed, &parsed); err != nil {
+			return dto.ChannelOtherSettings{}, nil, false
+		}
+		unknowns := make(map[string]any)
+		for k, v := range obj {
+			if _, known := knownChannelOtherSettingsKeys[k]; known {
+				continue
+			}
+			unknowns[k] = v
+		}
+		parsed.RPMLimit = 0
+		return parsed, unknowns, true
+	}
+	nextParsed, nextUnknown, okNext := parse(nextRaw)
+	originParsed, originUnknown, okOrigin := parse(originRaw)
+	if !okNext || !okOrigin {
+		return true
+	}
+	return !reflect.DeepEqual(nextParsed, originParsed) || !reflect.DeepEqual(nextUnknown, originUnknown)
+}
+
 func channelHasSensitiveChanges(channel *PatchChannel, origin *model.Channel, requestData map[string]any) bool {
 	if _, ok := requestData["type"]; ok && channel.Type != origin.Type {
 		return true
@@ -202,7 +251,7 @@ func channelHasSensitiveChanges(channel *PatchChannel, origin *model.Channel, re
 	if _, ok := requestData["other"]; ok && channel.Other != origin.Other {
 		return true
 	}
-	if _, ok := requestData["settings"]; ok && channel.OtherSettings != origin.OtherSettings {
+	if _, ok := requestData["settings"]; ok && channelOtherSettingsHasSensitiveChange(channel.OtherSettings, origin.OtherSettings) {
 		return true
 	}
 	if _, ok := requestData["key_mode"]; ok && channel.KeyMode != nil {
@@ -1018,6 +1067,7 @@ func sanitizeNonRootChannelCreate(c *gin.Context, channel *model.Channel) map[st
 				OpenRouterEnterprise:  parsed.OpenRouterEnterprise,
 				AwsKeyType:            parsed.AwsKeyType,
 				AwsApiType:            parsed.AwsApiType,
+				RPMLimit:              parsed.RPMLimit,
 			}
 			if cleaned.AzureResponsesVersion == "" &&
 				cleaned.VertexKeyType == "" &&
@@ -1025,7 +1075,8 @@ func sanitizeNonRootChannelCreate(c *gin.Context, channel *model.Channel) map[st
 				cleaned.VertexAPIVersion == "" &&
 				cleaned.OpenRouterEnterprise == nil &&
 				cleaned.AwsKeyType == "" &&
-				cleaned.AwsApiType == "" {
+				cleaned.AwsApiType == "" &&
+				cleaned.RPMLimit == 0 {
 				channel.OtherSettings = ""
 			} else {
 				channel.SetOtherSettings(cleaned)

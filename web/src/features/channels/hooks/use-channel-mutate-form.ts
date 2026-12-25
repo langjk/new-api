@@ -92,8 +92,45 @@ export function useChannelMutateForm(props: UseChannelMutateFormParams) {
           delete payload.key
         }
         if (!canEditSensitive) {
+          let nextRpmSettings: string | undefined
+          let currentSettingsObj: Record<string, unknown> = {}
+          if (props.currentRow.settings) {
+            try {
+              const parsed = JSON.parse(props.currentRow.settings) as unknown
+              if (
+                typeof parsed === 'object' &&
+                parsed !== null &&
+                !Array.isArray(parsed)
+              ) {
+                currentSettingsObj = parsed as Record<string, unknown>
+              }
+            } catch {
+              currentSettingsObj = {}
+            }
+          }
+          const currentRpmLimit =
+            typeof currentSettingsObj.rpm_limit === 'number' &&
+            currentSettingsObj.rpm_limit > 0
+              ? currentSettingsObj.rpm_limit
+              : 0
+          const submittedRpmLimit =
+            typeof data.rpm_limit === 'number' && data.rpm_limit > 0
+              ? data.rpm_limit
+              : 0
+          if (submittedRpmLimit !== currentRpmLimit) {
+            const patched = { ...currentSettingsObj }
+            if (submittedRpmLimit > 0) {
+              patched.rpm_limit = submittedRpmLimit
+            } else {
+              delete patched.rpm_limit
+            }
+            nextRpmSettings = JSON.stringify(patched)
+          }
           for (const field of SENSITIVE_UPDATE_FIELDS) {
             delete payload[field]
+          }
+          if (nextRpmSettings !== undefined) {
+            payload.settings = nextRpmSettings
           }
         }
         if (!isSuperAdmin) {

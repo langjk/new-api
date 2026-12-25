@@ -2218,3 +2218,92 @@ func TestSupplierSubAccountChannelTestFetchAndModelsEdit(t *testing.T) {
 		assert.Contains(t, callByID(4, parentChannel.Id, fmt.Sprintf("/api/channel/fetch_models/%d", parentChannel.Id), FetchUpstreamModels), "Channel does not exist")
 	})
 }
+
+func TestChannelRPMLimitPermissionsAndValidation(t *testing.T) {
+	setupTaskPluginBindChannelTest(t)
+	require.NoError(t, authz.SetUserPermissions(2, authz.PermissionsMap{
+		authz.ResourceChannel: {authz.ActionWrite: true},
+	}))
+
+	t.Run("channelHasSensitiveChanges treats rpm_limit-only settings edits as non-sensitive", func(t *testing.T) {
+		origin := &model.Channel{
+			Type:          constant.ChannelTypeOpenAI,
+			Key:           "sk-test",
+			Models:        "gpt-4o",
+			Group:         "default",
+			OtherSettings: `{"disable_task_polling_sleep":false,"rpm_limit":60}`,
+		}
+
+		updatedOnlyRPM := PatchChannel{Channel: *origin}
+		updatedOnlyRPM.OtherSettings = `{"rpm_limit":120}`
+		assert.False(t, channelHasSensitiveChanges(&updatedOnlyRPM, origin, map[string]any{
+			"settings": updatedOnlyRPM.OtherSettings,
+		}))
+
+		clearedRPM := PatchChannel{Channel: *origin}
+		clearedRPM.OtherSettings = `{}`
+		assert.False(t, channelHasSensitiveChanges(&clearedRPM, origin, map[string]any{
+			"settings": clearedRPM.OtherSettings,
+		}))
+
+		changedOtherFlag := PatchChannel{Channel: *origin}
+		changedOtherFlag.OtherSettings = `{"disable_task_polling_sleep":true,"rpm_limit":120}`
+		assert.True(t, channelHasSensitiveChanges(&changedOtherFlag, origin, map[string]any{
+			"settings": changedOtherFlag.OtherSettings,
+		}))
+
+		addedUnknownKey := PatchChannel{Channel: *origin}
+		addedUnknownKey.OtherSettings = `{"rpm_limit":120,"injected":true}`
+		assert.True(t, channelHasSensitiveChanges(&addedUnknownKey, origin, map[string]any{
+			"settings": addedUnknownKey.OtherSettings,
+		}))
+	})
+
+	t.Run("non-root create preserves rpm_limit while stripping restricted settings", func(t *testing.T) {
+		rec := httptest.NewRecorder()
+		ctx, _ := gin.CreateTestContext(rec)
+		ctx.Set("role", common.RoleAdminUser)
+
+		ch := &model.Channel{
+			Type:          constant.ChannelTypeOpenAI,
+			Name:          "supplier-rpm",
+			Key:           "sk-supplier",
+			Models:        "gpt-4o",
+			OtherSettings: `{"rpm_limit":90,"allow_service_tier":true,"disable_task_polling_sleep":true}`,
+		}
+		stripped := sanitizeNonRootChannelCreate(ctx, ch)
+		require.NotNil(t, stripped)
+		assert.Equal(t, dto.ChannelOtherSettings{RPMLimit: 90}, ch.GetOtherSettings())
+	})
+
+	t.Run("non-root ChannelWrite admin can update rpm_limit and invalid values are rejected", func(t *testing.T) {
+		ch := model.Channel{
+			Type:          constant.ChannelTypeOpenAI,
+			Name:          "supplier-editable-rpm",
+			Key:           "sk-editable",
+			Models:        "gpt-4o",
+			Group:         "default",
+			CreatorId:     2,
+			OtherSettings: `{"rpm_limit":60}`,
+		}
+		require.NoError(t, model.DB.Create(&ch).Error)
+
+		okResp := putUpdateChannel(t, 2, common.RoleAdminUser, fmt.Sprintf(`{"id":%d,"settings":"{\"rpm_limit\":180}"}`, ch.Id))
+		assert.Contains(t, okResp.Body.String(), `"success":true`)
+
+		var updated model.Channel
+		require.NoError(t, model.DB.First(&updated, ch.Id).Error)
+		assert.Equal(t, 180, updated.GetOtherSettings().RPMLimit)
+
+		clearResp := putUpdateChannel(t, 2, common.RoleAdminUser, fmt.Sprintf(`{"id":%d,"settings":"{}"}`, ch.Id))
+		assert.Contains(t, clearResp.Body.String(), `"success":true`)
+		require.NoError(t, model.DB.First(&updated, ch.Id).Error)
+		assert.Equal(t, 0, updated.GetOtherSettings().RPMLimit)
+
+		for _, badVal := range []int{-1, dto.MaxChannelRPMLimit + 1} {
+			badResp := putUpdateChannel(t, 1, common.RoleRootUser, fmt.Sprintf(`{"id":%d,"settings":"{\"rpm_limit\":%d}"}`, ch.Id, badVal))
+			assert.Contains(t, badResp.Body.String(), `"success":false`)
+			assert.Contains(t, badResp.Body.String(), "RPM limit must be an integer between 0 and 1000000")
+		}
+	})
+}

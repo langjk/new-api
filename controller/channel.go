@@ -1788,7 +1788,7 @@ func UpdateChannel(c *gin.Context) {
 	// and override fields redacted from the parent. If the parent resubmits
 	// null for those redacted fields when editing metadata, preserve the stored
 	// values without exposing them or tripping immutable-field checks.
-	if c.GetInt("role") < common.RoleRootUser && channelTransferredFromSubAccount(originChannel) {
+	if c.GetInt("role") < common.RoleRootUser && isRedactedSubAccountChannelForCaller(c, originChannel) {
 		if settingProvided && channel.Setting == nil {
 			settingProvided = false
 			channel.Setting = originChannel.Setting
@@ -1798,6 +1798,19 @@ func UpdateChannel(c *gin.Context) {
 		}
 		if channel.ParamOverride == nil && hasRequestFieldCaseInsensitive(requestData, "param_override") {
 			channel.ParamOverride = originChannel.ParamOverride
+		}
+		if otherSettingsProvided {
+			originOther := originChannel.GetOtherSettings()
+			if originOther.AdvancedCustom != nil || len(originOther.PluginConfig) > 0 {
+				submitted := channel.GetOtherSettings()
+				if submitted.AdvancedCustom == nil {
+					submitted.AdvancedCustom = originOther.AdvancedCustom
+				}
+				if len(submitted.PluginConfig) == 0 {
+					submitted.PluginConfig = originOther.PluginConfig
+				}
+				channel.SetOtherSettings(submitted)
+			}
 		}
 	}
 	if originChannel.Type == constant.ChannelTypeTaskPlugin {

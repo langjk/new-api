@@ -3973,3 +3973,120 @@ func TestOpenAIPrePushLunaProbe(t *testing.T) {
 	assert.Equal(t, "ok", transMappingAfter.Status)
 	require.NotNil(t, transMappingAfter.RemoteChannelId)
 }
+
+func TestBuildPayloadDownstreamRPMLimitAdaptation(t *testing.T) {
+	t.Run("ResolveDownstreamRPMFormat identifies noah, brivio, man, and others", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			baseURL string
+			want    DownstreamRPMFormat
+		}{
+			{"noahgrape", "https://noahgrape.com", DownstreamRPMFormatNoah},
+			{"noah", "https://custom.example.com", DownstreamRPMFormatNoah},
+			{"alias-noah", "https://api.noahgrape.com", DownstreamRPMFormatNoah},
+			{"shangliu", "https://shangliu.brivio.one", DownstreamRPMFormatBrivio},
+			{"brivio", "https://custom.example.com", DownstreamRPMFormatBrivio},
+			{"alias-brivio", "https://other.brivio.one", DownstreamRPMFormatBrivio},
+			{"man", "https://mangoglow.org", DownstreamRPMFormatMan},
+			{"alias-man", "https://api.mangoglow.org", DownstreamRPMFormatMan},
+			{"ft", "https://fitoken.top", DownstreamRPMFormatNone},
+			{"mi", "http://8.219.132.111/foo", DownstreamRPMFormatNone},
+		}
+		for _, tc := range cases {
+			assert.Equal(t, tc.want, ResolveDownstreamRPMFormat(tc.name, tc.baseURL), "%s / %s", tc.name, tc.baseURL)
+		}
+	})
+
+	baseChannel := func(otherSettings string) *model.Channel {
+		setting := `{"proxy":"socks5://u:p@1.2.3.4:1080"}`
+		return &model.Channel{
+			Type:          constant.ChannelTypeOpenAI,
+			Key:           "sk-rpm-test",
+			Name:          "rpm-ch",
+			Models:        "gpt-4o",
+			Setting:       &setting,
+			OtherSettings: otherSettings,
+		}
+	}
+
+	t.Run("positive rpm_limit maps to each downstream dialect", func(t *testing.T) {
+		chOnlyRPM := baseChannel(`{"rpm_limit":120}`)
+		chWithExtra := baseChannel(`{"azure_responses_version":"2025-04-01-preview","rpm_limit":240}`)
+
+		// Noah: top-level channel.rpm_limit, stripped from settings.
+		noahOnly, err := BuildPayload(chOnlyRPM, "openai", BuildPayloadOptions{RPMFormat: DownstreamRPMFormatNoah})
+		require.NoError(t, err)
+		noahCh := noahOnly["channel"].(map[string]any)
+		assert.Equal(t, 120, noahCh["rpm_limit"])
+		assert.NotContains(t, noahCh, "rpm")
+		assert.NotContains(t, noahCh, "settings")
+
+		noahExtra, err := BuildPayload(chWithExtra, "openai", BuildPayloadOptions{RPMFormat: DownstreamRPMFormatNoah})
+		require.NoError(t, err)
+		noahExtraCh := noahExtra["channel"].(map[string]any)
+		assert.Equal(t, 240, noahExtraCh["rpm_limit"])
+		var noahSettings map[string]any
+		require.NoError(t, common.UnmarshalJsonStr(noahExtraCh["settings"].(string), &noahSettings))
+		assert.Equal(t, "2025-04-01-preview", noahSettings["azure_responses_version"])
+		assert.NotContains(t, noahSettings, "rpm_limit")
+
+		// Brivio (shangliu): settings JSON {"rpm_limit": N}, no top-level rpm/rpm_limit.
+		brivioOnly, err := BuildPayload(chOnlyRPM, "openai", BuildPayloadOptions{RPMFormat: DownstreamRPMFormatBrivio})
+		require.NoError(t, err)
+		brivioCh := brivioOnly["channel"].(map[string]any)
+		assert.NotContains(t, brivioCh, "rpm_limit")
+		assert.NotContains(t, brivioCh, "rpm")
+		var brivioSettings map[string]any
+		require.NoError(t, common.UnmarshalJsonStr(brivioCh["settings"].(string), &brivioSettings))
+		assert.EqualValues(t, 120, brivioSettings["rpm_limit"])
+
+		brivioExtra, err := BuildPayload(chWithExtra, "openai", BuildPayloadOptions{RPMFormat: DownstreamRPMFormatBrivio})
+		require.NoError(t, err)
+		var brivioExtraSettings map[string]any
+		require.NoError(t, common.UnmarshalJsonStr(brivioExtra["channel"].(map[string]any)["settings"].(string), &brivioExtraSettings))
+		assert.Equal(t, "2025-04-01-preview", brivioExtraSettings["azure_responses_version"])
+		assert.EqualValues(t, 240, brivioExtraSettings["rpm_limit"])
+
+		// Man: top-level channel.rpm, stripped from settings.
+		manOnly, err := BuildPayload(chOnlyRPM, "openai", BuildPayloadOptions{
+			SupplierSecurityGateway: true,
+			RPMFormat:               DownstreamRPMFormatMan,
+		})
+		require.NoError(t, err)
+		manCh := manOnly["channel"].(map[string]any)
+		assert.Equal(t, 120, manCh["rpm"])
+		assert.NotContains(t, manCh, "rpm_limit")
+		assert.NotContains(t, manCh, "settings")
+
+		// Unadapted downstream: strips rpm_limit from settings and sends no top-level RPM field.
+		otherOnly, err := BuildPayload(chOnlyRPM, "openai", BuildPayloadOptions{RPMFormat: DownstreamRPMFormatNone})
+		require.NoError(t, err)
+		otherCh := otherOnly["channel"].(map[string]any)
+		assert.NotContains(t, otherCh, "rpm")
+		assert.NotContains(t, otherCh, "rpm_limit")
+		assert.NotContains(t, otherCh, "settings")
+	})
+
+	t.Run("zero or unset rpm_limit omits RPM fields everywhere", func(t *testing.T) {
+		for _, rawSettings := range []string{"", `{"rpm_limit":0}`} {
+			ch := baseChannel(rawSettings)
+			for _, format := range []DownstreamRPMFormat{
+				DownstreamRPMFormatNoah,
+				DownstreamRPMFormatBrivio,
+				DownstreamRPMFormatMan,
+				DownstreamRPMFormatNone,
+			} {
+				payload, err := BuildPayload(ch, "openai", BuildPayloadOptions{RPMFormat: format})
+				require.NoError(t, err)
+				chMap := payload["channel"].(map[string]any)
+				assert.NotContains(t, chMap, "rpm")
+				assert.NotContains(t, chMap, "rpm_limit")
+				if settingsRaw, ok := chMap["settings"].(string); ok {
+					var obj map[string]any
+					require.NoError(t, common.UnmarshalJsonStr(settingsRaw, &obj))
+					assert.NotContains(t, obj, "rpm_limit")
+				}
+			}
+		}
+	})
+}

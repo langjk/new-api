@@ -84,6 +84,7 @@ function isOptionalProxyURL(value: string | undefined): boolean {
 export const HTTP_PROTOCOL_AUTO = 'auto'
 export const HTTP_PROTOCOL_HTTP1 = 'http1'
 export const MAX_HTTP2_CONNECTION_SHARDS = 8
+export const MAX_CHANNEL_RPM_LIMIT = 1_000_000
 
 export function normalizeHttpProtocol(
   value: string | undefined | null
@@ -237,246 +238,252 @@ export function createChannelFormSchema(
 ) {
   return z
     .object({
-    name: z.string().min(1, ERROR_MESSAGES.REQUIRED_NAME),
-    type: z.number().min(0, ERROR_MESSAGES.REQUIRED_TYPE),
-    base_url: z.string().optional(),
-    task_plugin_key: z.string().optional(),
-    task_extend_plugin_keys: z.array(z.string()).optional(),
-    request_plugins: z.array(z.string()).optional(),
-    key: z.string(),
-    openai_organization: z.string().optional(),
-    models: z.string(),
-    group: z.array(z.string()).min(1, ERROR_MESSAGES.REQUIRED_GROUP),
-    model_mapping: z
-      .string()
-      .optional()
-      .refine(
-        isOptionalModelMapping,
-        'Model mapping must be a JSON object with string values'
-      ),
-    priority: z.number().optional(),
-    weight: z.number().optional(),
-    test_model: z.string().optional(),
-    auto_ban: z.number().optional(),
-    status: z.number(),
-    status_code_mapping: z
-      .string()
-      .optional()
-      .refine(
-        isOptionalStatusCodeMapping,
-        'Status code mapping must use valid HTTP status codes'
-      ),
-    tag: z.string().optional(),
-    remark: z
-      .string()
-      .max(255, 'Remark must be less than 255 characters')
-      .optional(),
-    setting: z
-      .string()
-      .optional()
-      .refine(isOptionalJsonObject, ERROR_MESSAGES.INVALID_JSON),
-    param_override: z
-      .string()
-      .optional()
-      .refine(isOptionalJsonObject, ERROR_MESSAGES.INVALID_JSON),
-    header_override: z
-      .string()
-      .optional()
-      .refine(isOptionalJsonObject, ERROR_MESSAGES.INVALID_JSON),
-    settings: z
-      .string()
-      .optional()
-      .refine(isOptionalJsonObject, ERROR_MESSAGES.INVALID_JSON),
-    advanced_custom: z.string().optional(),
-    other: z.string().optional(),
-    // Multi-key options (not sent to backend directly)
-    multi_key_mode: z.enum(['single', 'batch']).optional(),
-    multi_key_type: z.enum(['random', 'polling']).optional(),
-    batch_add_set_key_prefix_2_name: z.boolean().optional(),
-    key_mode: z.enum(['append', 'replace']).optional(), // For editing multi-key channels
-    // Channel extra settings (stored in setting JSON, not sent directly)
-    force_format: z.boolean().optional(),
-    thinking_to_content: z.boolean().optional(),
-    proxy: z
-      .string()
-      .optional()
-      .refine(isOptionalProxyURL, ERROR_MESSAGES.INVALID_PROXY),
-    http_protocol: z.enum(['auto', 'http1']).optional(),
-    http2_connection_shards: z.number().int().optional(),
-    tls_insecure_skip_verify: z.boolean().optional(),
-    pass_through_body_enabled: z.boolean().optional(),
-    responses_websocket_enabled: z.boolean().optional(),
-    system_prompt: z.string().optional(),
-    system_prompt_override: z.boolean().optional(),
-    // Type-specific settings (stored in settings JSON)
-    is_enterprise_account: z.boolean().optional(), // OpenRouter specific
-    vertex_key_type: z.enum(['json', 'api_key']).optional(), // Vertex AI specific
-    vertex_project_id: z.string().optional(), // Vertex AI specific (api_key mode only)
-    vertex_api_version: z.enum(['v1', 'v1beta1']).optional(), // Vertex AI Google model (Gemini, Imagen) path version
-    aws_key_type: z.enum(['ak_sk', 'api_key']).optional(), // AWS specific
-    aws_api_type: z.enum(['invoke_model', 'mantle']).optional(),
-    azure_responses_version: z.string().optional(), // Azure specific
-    // Field passthrough controls (stored in settings JSON)
-    allow_service_tier: z.boolean().optional(), // OpenAI/Anthropic
-    disable_store: z.boolean().optional(), // OpenAI only
-    allow_safety_identifier: z.boolean().optional(), // OpenAI only
-    allow_include_obfuscation: z.boolean().optional(), // OpenAI: include usage obfuscation
-    allow_inference_geo: z.boolean().optional(), // OpenAI/Anthropic: inference geography
-    allow_speed: z.boolean().optional(), // Anthropic: speed mode control
-    claude_beta_query: z.boolean().optional(), // Anthropic: beta query passthrough
-    ollama_openai_chat: z.boolean().optional(), // Ollama: OpenAI-compatible /v1/chat/completions instead of native /api/chat
-    disable_task_polling_sleep: z.boolean().optional(),
-    // Upstream model update settings (stored in settings JSON)
-    upstream_model_update_check_enabled: z.boolean().optional(),
-    upstream_model_update_auto_sync_enabled: z.boolean().optional(),
-    upstream_model_update_ignored_models: z.string().optional(),
-    // The bound plugin's channel settings (type 61, stored in settings JSON)
-    plugin_config: z.record(z.string(), z.unknown()).optional(),
-    // Switches of the bound plugin's relay routes that differ from their
-    // defaults (type 61, stored in settings JSON)
-    plugin_routes: z.record(z.string(), z.boolean()).optional(),
-    // Their values as typed, null until edited (not sent to backend)
-    plugin_config_draft: z
-      .record(z.string(), z.unknown())
-      .nullable()
-      .optional(),
-  })
-  .superRefine((data, ctx) => {
-    if (
-      !getDefaultChannelModels(data.type, defaultModelsMap) &&
-      !data.models.trim()
-    ) {
-      ctx.addIssue({
-        code: 'custom',
-        path: ['models'],
-        message: ERROR_MESSAGES.REQUIRED_MODELS,
-      })
-    }
-    if (
-      [
-        3,
-        8,
-        36,
-        45,
-        CHANNEL_TYPE_NEW_API,
-        CHANNEL_TYPE_TASK_PLUGIN,
-        CHANNEL_TYPE_VLLM,
-        CHANNEL_TYPE_SGLANG,
-      ].includes(data.type) &&
-      !data.base_url?.trim()
-    ) {
-      addRequiredIssue(
-        ctx,
-        'base_url',
-        'Base URL is required for this channel type'
-      )
-    }
-    if (
-      data.type === CHANNEL_TYPE_TASK_PLUGIN &&
-      !data.task_plugin_key?.trim()
-    ) {
-      addRequiredIssue(ctx, 'task_plugin_key', 'Task plugin is required')
-    }
-
-    if (data.type === CHANNEL_TYPE_ADVANCED_CUSTOM) {
-      const advancedCustomConfig = parseAdvancedCustomConfig(
-        data.advanced_custom
-      )
-      const advancedCustomError =
-        validateAdvancedCustomConfig(advancedCustomConfig)
-      if (advancedCustomError) {
-        addRequiredIssue(ctx, 'advanced_custom', advancedCustomError.message)
+      name: z.string().min(1, ERROR_MESSAGES.REQUIRED_NAME),
+      type: z.number().min(0, ERROR_MESSAGES.REQUIRED_TYPE),
+      base_url: z.string().optional(),
+      task_plugin_key: z.string().optional(),
+      task_extend_plugin_keys: z.array(z.string()).optional(),
+      request_plugins: z.array(z.string()).optional(),
+      key: z.string(),
+      openai_organization: z.string().optional(),
+      models: z.string(),
+      group: z.array(z.string()).min(1, ERROR_MESSAGES.REQUIRED_GROUP),
+      model_mapping: z
+        .string()
+        .optional()
+        .refine(
+          isOptionalModelMapping,
+          'Model mapping must be a JSON object with string values'
+        ),
+      priority: z.number().optional(),
+      weight: z.number().optional(),
+      test_model: z.string().optional(),
+      auto_ban: z.number().optional(),
+      status: z.number(),
+      status_code_mapping: z
+        .string()
+        .optional()
+        .refine(
+          isOptionalStatusCodeMapping,
+          'Status code mapping must use valid HTTP status codes'
+        ),
+      tag: z.string().optional(),
+      remark: z
+        .string()
+        .max(255, 'Remark must be less than 255 characters')
+        .optional(),
+      setting: z
+        .string()
+        .optional()
+        .refine(isOptionalJsonObject, ERROR_MESSAGES.INVALID_JSON),
+      param_override: z
+        .string()
+        .optional()
+        .refine(isOptionalJsonObject, ERROR_MESSAGES.INVALID_JSON),
+      header_override: z
+        .string()
+        .optional()
+        .refine(isOptionalJsonObject, ERROR_MESSAGES.INVALID_JSON),
+      settings: z
+        .string()
+        .optional()
+        .refine(isOptionalJsonObject, ERROR_MESSAGES.INVALID_JSON),
+      advanced_custom: z.string().optional(),
+      other: z.string().optional(),
+      // Multi-key options (not sent to backend directly)
+      multi_key_mode: z.enum(['single', 'batch']).optional(),
+      multi_key_type: z.enum(['random', 'polling']).optional(),
+      batch_add_set_key_prefix_2_name: z.boolean().optional(),
+      key_mode: z.enum(['append', 'replace']).optional(), // For editing multi-key channels
+      // Channel extra settings (stored in setting JSON, not sent directly)
+      force_format: z.boolean().optional(),
+      thinking_to_content: z.boolean().optional(),
+      proxy: z
+        .string()
+        .optional()
+        .refine(isOptionalProxyURL, ERROR_MESSAGES.INVALID_PROXY),
+      http_protocol: z.enum(['auto', 'http1']).optional(),
+      http2_connection_shards: z.number().int().optional(),
+      tls_insecure_skip_verify: z.boolean().optional(),
+      pass_through_body_enabled: z.boolean().optional(),
+      responses_websocket_enabled: z.boolean().optional(),
+      system_prompt: z.string().optional(),
+      system_prompt_override: z.boolean().optional(),
+      // Type-specific settings (stored in settings JSON)
+      is_enterprise_account: z.boolean().optional(), // OpenRouter specific
+      vertex_key_type: z.enum(['json', 'api_key']).optional(), // Vertex AI specific
+      vertex_project_id: z.string().optional(), // Vertex AI specific (api_key mode only)
+      vertex_api_version: z.enum(['v1', 'v1beta1']).optional(), // Vertex AI Google model (Gemini, Imagen) path version
+      aws_key_type: z.enum(['ak_sk', 'api_key']).optional(), // AWS specific
+      aws_api_type: z.enum(['invoke_model', 'mantle']).optional(),
+      azure_responses_version: z.string().optional(), // Azure specific
+      // Field passthrough controls (stored in settings JSON)
+      allow_service_tier: z.boolean().optional(), // OpenAI/Anthropic
+      disable_store: z.boolean().optional(), // OpenAI only
+      allow_safety_identifier: z.boolean().optional(), // OpenAI only
+      allow_include_obfuscation: z.boolean().optional(), // OpenAI: include usage obfuscation
+      allow_inference_geo: z.boolean().optional(), // OpenAI/Anthropic: inference geography
+      allow_speed: z.boolean().optional(), // Anthropic: speed mode control
+      claude_beta_query: z.boolean().optional(), // Anthropic: beta query passthrough
+      ollama_openai_chat: z.boolean().optional(), // Ollama: OpenAI-compatible /v1/chat/completions instead of native /api/chat
+      disable_task_polling_sleep: z.boolean().optional(),
+      rpm_limit: z
+        .number()
+        .int(ERROR_MESSAGES.INVALID_RPM_LIMIT)
+        .min(0, ERROR_MESSAGES.INVALID_RPM_LIMIT)
+        .max(MAX_CHANNEL_RPM_LIMIT, ERROR_MESSAGES.INVALID_RPM_LIMIT)
+        .optional(),
+      // Upstream model update settings (stored in settings JSON)
+      upstream_model_update_check_enabled: z.boolean().optional(),
+      upstream_model_update_auto_sync_enabled: z.boolean().optional(),
+      upstream_model_update_ignored_models: z.string().optional(),
+      // The bound plugin's channel settings (type 61, stored in settings JSON)
+      plugin_config: z.record(z.string(), z.unknown()).optional(),
+      // Switches of the bound plugin's relay routes that differ from their
+      // defaults (type 61, stored in settings JSON)
+      plugin_routes: z.record(z.string(), z.boolean()).optional(),
+      // Their values as typed, null until edited (not sent to backend)
+      plugin_config_draft: z
+        .record(z.string(), z.unknown())
+        .nullable()
+        .optional(),
+    })
+    .superRefine((data, ctx) => {
+      if (
+        !getDefaultChannelModels(data.type, defaultModelsMap) &&
+        !data.models.trim()
+      ) {
+        ctx.addIssue({
+          code: 'custom',
+          path: ['models'],
+          message: ERROR_MESSAGES.REQUIRED_MODELS,
+        })
       }
       if (
-        advancedCustomConfigUsesRelativeUpstreamPath(advancedCustomConfig) &&
+        [
+          3,
+          8,
+          36,
+          45,
+          CHANNEL_TYPE_NEW_API,
+          CHANNEL_TYPE_TASK_PLUGIN,
+          CHANNEL_TYPE_VLLM,
+          CHANNEL_TYPE_SGLANG,
+        ].includes(data.type) &&
         !data.base_url?.trim()
       ) {
         addRequiredIssue(
           ctx,
           'base_url',
-          'Base URL is required when an advanced route uses an upstream path'
+          'Base URL is required for this channel type'
         )
       }
       if (
-        data.upstream_model_update_check_enabled === true &&
-        !hasValidAdvancedCustomModelListRoute(advancedCustomConfig)
+        data.type === CHANNEL_TYPE_TASK_PLUGIN &&
+        !data.task_plugin_key?.trim()
+      ) {
+        addRequiredIssue(ctx, 'task_plugin_key', 'Task plugin is required')
+      }
+
+      if (data.type === CHANNEL_TYPE_ADVANCED_CUSTOM) {
+        const advancedCustomConfig = parseAdvancedCustomConfig(
+          data.advanced_custom
+        )
+        const advancedCustomError =
+          validateAdvancedCustomConfig(advancedCustomConfig)
+        if (advancedCustomError) {
+          addRequiredIssue(ctx, 'advanced_custom', advancedCustomError.message)
+        }
+        if (
+          advancedCustomConfigUsesRelativeUpstreamPath(advancedCustomConfig) &&
+          !data.base_url?.trim()
+        ) {
+          addRequiredIssue(
+            ctx,
+            'base_url',
+            'Base URL is required when an advanced route uses an upstream path'
+          )
+        }
+        if (
+          data.upstream_model_update_check_enabled === true &&
+          !hasValidAdvancedCustomModelListRoute(advancedCustomConfig)
+        ) {
+          addRequiredIssue(
+            ctx,
+            'upstream_model_update_check_enabled',
+            'OpenAI Models route is required to enable upstream model checks'
+          )
+        }
+      }
+
+      if ([3, 18, 21, 39, 41, 49].includes(data.type) && !data.other?.trim()) {
+        addRequiredIssue(
+          ctx,
+          'other',
+          'This channel type requires additional configuration'
+        )
+      }
+
+      if (data.type === 57) {
+        if (data.multi_key_mode && data.multi_key_mode !== 'single') {
+          addRequiredIssue(
+            ctx,
+            'multi_key_mode',
+            'Codex channels do not support batch creation'
+          )
+        }
+        if (data.key?.trim() && !isCodexCredential(data.key)) {
+          addRequiredIssue(
+            ctx,
+            'key',
+            'Codex credential must be a JSON object with access_token and account_id'
+          )
+        }
+      }
+
+      if (
+        data.type === 41 &&
+        data.vertex_key_type === 'json' &&
+        data.key?.trim() &&
+        !isVertexJsonKey(data.key)
       ) {
         addRequiredIssue(
           ctx,
-          'upstream_model_update_check_enabled',
-          'OpenAI Models route is required to enable upstream model checks'
+          'key',
+          'Vertex AI service account key must be valid JSON'
         )
       }
-    }
 
-    if ([3, 18, 21, 39, 41, 49].includes(data.type) && !data.other?.trim()) {
-      addRequiredIssue(
-        ctx,
-        'other',
-        'This channel type requires additional configuration'
-      )
-    }
-
-    if (data.type === 57) {
-      if (data.multi_key_mode && data.multi_key_mode !== 'single') {
+      if (
+        data.type === 41 &&
+        data.vertex_key_type === 'api_key' &&
+        data.multi_key_mode &&
+        data.multi_key_mode !== 'single'
+      ) {
         addRequiredIssue(
           ctx,
           'multi_key_mode',
-          'Codex channels do not support batch creation'
+          'Vertex AI API Key mode does not support batch creation'
         )
       }
-      if (data.key?.trim() && !isCodexCredential(data.key)) {
+
+      const protocol = normalizeHttpProtocol(data.http_protocol)
+      const shards = data.http2_connection_shards ?? 1
+      if (shards < 1 || shards > MAX_HTTP2_CONNECTION_SHARDS) {
         addRequiredIssue(
           ctx,
-          'key',
-          'Codex credential must be a JSON object with access_token and account_id'
+          'http2_connection_shards',
+          ERROR_MESSAGES.INVALID_HTTP2_CONNECTION_SHARDS
         )
       }
-    }
-
-    if (
-      data.type === 41 &&
-      data.vertex_key_type === 'json' &&
-      data.key?.trim() &&
-      !isVertexJsonKey(data.key)
-    ) {
-      addRequiredIssue(
-        ctx,
-        'key',
-        'Vertex AI service account key must be valid JSON'
-      )
-    }
-
-    if (
-      data.type === 41 &&
-      data.vertex_key_type === 'api_key' &&
-      data.multi_key_mode &&
-      data.multi_key_mode !== 'single'
-    ) {
-      addRequiredIssue(
-        ctx,
-        'multi_key_mode',
-        'Vertex AI API Key mode does not support batch creation'
-      )
-    }
-
-    const protocol = normalizeHttpProtocol(data.http_protocol)
-    const shards = data.http2_connection_shards ?? 1
-    if (shards < 1 || shards > MAX_HTTP2_CONNECTION_SHARDS) {
-      addRequiredIssue(
-        ctx,
-        'http2_connection_shards',
-        ERROR_MESSAGES.INVALID_HTTP2_CONNECTION_SHARDS
-      )
-    }
-    if (protocol === HTTP_PROTOCOL_HTTP1 && shards > 1) {
-      addRequiredIssue(
-        ctx,
-        'http2_connection_shards',
-        ERROR_MESSAGES.INVALID_HTTP1_WITH_SHARDS
-      )
-    }
-  })
+      if (protocol === HTTP_PROTOCOL_HTTP1 && shards > 1) {
+        addRequiredIssue(
+          ctx,
+          'http2_connection_shards',
+          ERROR_MESSAGES.INVALID_HTTP1_WITH_SHARDS
+        )
+      }
+    })
 }
 
 export const channelFormSchema = createChannelFormSchema()
@@ -545,6 +552,7 @@ export const CHANNEL_FORM_DEFAULT_VALUES: ChannelFormValues = {
   claude_beta_query: false,
   ollama_openai_chat: false,
   disable_task_polling_sleep: false,
+  rpm_limit: undefined,
   upstream_model_update_check_enabled: false,
   upstream_model_update_auto_sync_enabled: false,
   upstream_model_update_ignored_models: '',
@@ -631,6 +639,7 @@ export function transformChannelToFormDefaults(
   let claudeBetaQuery = false
   let ollamaOpenAIChat = false
   let disableTaskPollingSleep = false
+  let rpmLimit: number | undefined
   let upstreamModelUpdateCheckEnabled = false
   let upstreamModelUpdateAutoSyncEnabled = false
   let upstreamModelUpdateIgnoredModels = ''
@@ -658,6 +667,10 @@ export function transformChannelToFormDefaults(
       claudeBetaQuery = parsed.claude_beta_query === true
       ollamaOpenAIChat = parsed.ollama_openai_chat === true
       disableTaskPollingSleep = parsed.disable_task_polling_sleep === true
+      rpmLimit =
+        typeof parsed.rpm_limit === 'number' && parsed.rpm_limit > 0
+          ? parsed.rpm_limit
+          : undefined
       upstreamModelUpdateCheckEnabled =
         parsed.upstream_model_update_check_enabled === true
       upstreamModelUpdateAutoSyncEnabled =
@@ -733,6 +746,7 @@ export function transformChannelToFormDefaults(
     claude_beta_query: claudeBetaQuery,
     ollama_openai_chat: ollamaOpenAIChat,
     disable_task_polling_sleep: disableTaskPollingSleep,
+    rpm_limit: rpmLimit,
     allow_safety_identifier: allowSafetyIdentifier,
     upstream_model_update_check_enabled: upstreamModelUpdateCheckEnabled,
     upstream_model_update_auto_sync_enabled: upstreamModelUpdateAutoSyncEnabled,
@@ -907,6 +921,12 @@ function buildSettingsJSON(formData: ChannelFormValues): string {
 
   settingsObj.disable_task_polling_sleep =
     formData.disable_task_polling_sleep === true
+
+  if ((formData.rpm_limit ?? 0) > 0) {
+    settingsObj.rpm_limit = formData.rpm_limit
+  } else {
+    delete settingsObj.rpm_limit
+  }
 
   // Upstream model update settings (for model-fetchable channel types; a
   // plugin channel shows them when its plugin can list models)

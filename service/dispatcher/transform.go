@@ -36,6 +36,38 @@ func truncateString(s string, maxLen int) string {
 	return string(runes[:maxLen])
 }
 
+type DownstreamRPMFormat string
+
+const (
+	DownstreamRPMFormatNone   DownstreamRPMFormat = ""
+	DownstreamRPMFormatNoah   DownstreamRPMFormat = "noah"
+	DownstreamRPMFormatBrivio DownstreamRPMFormat = "brivio"
+	DownstreamRPMFormatMan    DownstreamRPMFormat = "man"
+)
+
+// ResolveDownstreamRPMFormat identifies how a downstream site accepts channel
+// RPM limits in POST /api/channel/ payloads:
+//   - noah (noahgrape.com): top-level channel.rpm_limit
+//   - brivio (shangliu / *.brivio.one): channel.settings JSON {"rpm_limit": N}
+//   - man (mangoglow.org): top-level channel.rpm
+func ResolveDownstreamRPMFormat(downstreamName string, baseURL string) DownstreamRPMFormat {
+	name := strings.ToLower(strings.TrimSpace(downstreamName))
+	host := ""
+	if parsed, err := url.Parse(strings.TrimSpace(baseURL)); err == nil {
+		host = strings.ToLower(strings.TrimSpace(parsed.Hostname()))
+	}
+	switch {
+	case name == "noahgrape" || name == "noah" || host == "noahgrape.com" || strings.HasSuffix(host, ".noahgrape.com"):
+		return DownstreamRPMFormatNoah
+	case name == "shangliu" || name == "brivio" || host == "brivio.one" || strings.HasSuffix(host, ".brivio.one"):
+		return DownstreamRPMFormatBrivio
+	case name == "man" || host == "mangoglow.org" || strings.HasSuffix(host, ".mangoglow.org"):
+		return DownstreamRPMFormatMan
+	default:
+		return DownstreamRPMFormatNone
+	}
+}
+
 type BuildPayloadOptions struct {
 	SettingOverrides        map[string]any
 	NamePrefix              string
@@ -46,6 +78,7 @@ type BuildPayloadOptions struct {
 	ManagedSocks5Proxy      bool
 	ClearProxy              bool
 	SupplierSecurityGateway bool
+	RPMFormat               DownstreamRPMFormat
 	ModelWhitelist          *model.ModelWhitelistFilterResult
 }
 
@@ -386,8 +419,41 @@ func BuildPayload(row *model.Channel, downstreamGroup string, opts BuildPayloadO
 		}
 	}
 
+	rpmLimit := max(0, row.GetOtherSettings().RPMLimit)
 	if row.OtherSettings != "" {
-		channelMap["settings"] = row.OtherSettings
+		var otherObj map[string]any
+		if err := common.UnmarshalJsonStr(row.OtherSettings, &otherObj); err == nil && otherObj != nil {
+			_, hadRPMKey := otherObj["rpm_limit"]
+			if opts.RPMFormat == DownstreamRPMFormatBrivio && rpmLimit > 0 {
+				otherObj["rpm_limit"] = rpmLimit
+				if encoded, encErr := common.Marshal(otherObj); encErr == nil {
+					channelMap["settings"] = string(encoded)
+				} else {
+					channelMap["settings"] = row.OtherSettings
+				}
+			} else if hadRPMKey {
+				delete(otherObj, "rpm_limit")
+				if len(otherObj) > 0 {
+					if encoded, encErr := common.Marshal(otherObj); encErr == nil {
+						channelMap["settings"] = string(encoded)
+					} else {
+						channelMap["settings"] = row.OtherSettings
+					}
+				}
+			} else {
+				channelMap["settings"] = row.OtherSettings
+			}
+		} else {
+			channelMap["settings"] = row.OtherSettings
+		}
+	}
+	if rpmLimit > 0 {
+		switch opts.RPMFormat {
+		case DownstreamRPMFormatNoah:
+			channelMap["rpm_limit"] = rpmLimit
+		case DownstreamRPMFormatMan:
+			channelMap["rpm"] = rpmLimit
+		}
 	}
 	if row.Type == 1 || row.Type == 41 {
 		channelMap["openai_organization"] = ptrStringValue(row.OpenAIOrganization)

@@ -173,6 +173,7 @@ import {
   AZURE_DEFAULT_API_VERSION,
   CHANNEL_FORM_DEFAULT_VALUES,
   CHANNEL_TYPE_ADVANCED_CUSTOM,
+  MAX_CHANNEL_RPM_LIMIT,
   createChannelFormSchema,
   channelsQueryKeys,
   getAdvancedCustomStats,
@@ -615,7 +616,8 @@ export function ChannelMutateDrawer({
     enabled: open && isNonRootRestricted,
     staleTime: 5 * 60 * 1000,
   })
-  const effectiveCreatePolicy = createPolicyData ?? DEFAULT_CHANNEL_CREATE_POLICY
+  const effectiveCreatePolicy =
+    createPolicyData ?? DEFAULT_CHANNEL_CREATE_POLICY
   const allowedNonRootTypes = useMemo(
     () =>
       isNonRootRestricted
@@ -1862,7 +1864,9 @@ export function ChannelMutateDrawer({
           return
         }
         if (data.type === 3 && !data.other?.trim()) {
-          const message = t('Default API version is required for Azure channels')
+          const message = t(
+            'Default API version is required for Azure channels'
+          )
           form.setError('other', { type: 'manual', message })
           setConfigurationSection('connection')
           setPendingErrorFocus('other')
@@ -2575,6 +2579,35 @@ export function ChannelMutateDrawer({
           />
         </div>
       )}
+
+      <FormField
+        control={form.control}
+        name='rpm_limit'
+        render={({ field }) => (
+          <FormItem>
+            <FormLabel>{t('RPM Limit')}</FormLabel>
+            <FormControl>
+              <Input
+                type='number'
+                min={0}
+                max={MAX_CHANNEL_RPM_LIMIT}
+                step={1}
+                placeholder='0'
+                name={field.name}
+                ref={field.ref}
+                onBlur={field.onBlur}
+                value={field.value ?? ''}
+                onChange={(e) => {
+                  const raw = e.target.value.trim()
+                  field.onChange(raw === '' ? undefined : Number(raw))
+                }}
+              />
+            </FormControl>
+            <FormDescription>{t(FIELD_DESCRIPTIONS.RPM_LIMIT)}</FormDescription>
+            <FormMessage />
+          </FormItem>
+        )}
+      />
 
       <FormField
         control={form.control}
@@ -4693,69 +4726,69 @@ export function ChannelMutateDrawer({
                           </FormDescription>
                         )}
                       {allowedBaseUrlRulesCard}
-                    {currentType === CHANNEL_TYPE_TASK_PLUGIN &&
-                      !boundTaskPlugin?.baseUrl && (
-                        <FormDescription>
-                          {t(
-                            'Required. The upstream address this plugin sends requests to.'
-                          )}
-                        </FormDescription>
+                      {currentType === CHANNEL_TYPE_TASK_PLUGIN &&
+                        !boundTaskPlugin?.baseUrl && (
+                          <FormDescription>
+                            {t(
+                              'Required. The upstream address this plugin sends requests to.'
+                            )}
+                          </FormDescription>
+                        )}
+                      {currentType === CHANNEL_TYPE_TASK_PLUGIN &&
+                        boundTaskPlugin?.baseUrl && (
+                          <FormDescription className='flex flex-wrap items-center gap-x-1'>
+                            <span>{t('Plugin default')}:</span>
+                            <span className='font-mono break-all'>
+                              {boundTaskPlugin.baseUrl}
+                            </span>
+                            {!isEditing &&
+                              (field.value ?? '').trim().replace(/\/+$/, '') !==
+                                boundTaskPlugin.baseUrl && (
+                                <Button
+                                  type='button'
+                                  variant='link'
+                                  size='xs'
+                                  className='h-auto p-0'
+                                  onClick={() =>
+                                    form.setValue(
+                                      'base_url',
+                                      boundTaskPlugin.baseUrl ?? '',
+                                      {
+                                        shouldDirty: true,
+                                        shouldValidate: true,
+                                      }
+                                    )
+                                  }
+                                >
+                                  {t('Use default')}
+                                </Button>
+                              )}
+                          </FormDescription>
+                        )}
+                      <FormMessage />
+                      {(taskPluginBaseUrlTrust?.plainHttp ||
+                        taskPluginBaseUrlTrust?.privateHost) && (
+                        <Alert>
+                          <AlertCircle />
+                          <AlertDescription>
+                            {taskPluginBaseUrlTrust?.plainHttp &&
+                              t(
+                                'This base URL uses plain HTTP, so the channel key is sent unencrypted.'
+                              )}
+                            {taskPluginBaseUrlTrust?.plainHttp &&
+                              taskPluginBaseUrlTrust?.privateHost &&
+                              ' '}
+                            {taskPluginBaseUrlTrust?.privateHost &&
+                              t(
+                                'This base URL points at a private or local network host. Make sure it is an upstream you control.'
+                              )}
+                          </AlertDescription>
+                        </Alert>
                       )}
-                    {currentType === CHANNEL_TYPE_TASK_PLUGIN &&
-                      boundTaskPlugin?.baseUrl && (
-                        <FormDescription className='flex flex-wrap items-center gap-x-1'>
-                          <span>{t('Plugin default')}:</span>
-                          <span className='font-mono break-all'>
-                            {boundTaskPlugin.baseUrl}
-                          </span>
-                          {!isEditing &&
-                            (field.value ?? '').trim().replace(/\/+$/, '') !==
-                              boundTaskPlugin.baseUrl && (
-                              <Button
-                                type='button'
-                                variant='link'
-                                size='xs'
-                                className='h-auto p-0'
-                                onClick={() =>
-                                  form.setValue(
-                                    'base_url',
-                                    boundTaskPlugin.baseUrl ?? '',
-                                    {
-                                      shouldDirty: true,
-                                      shouldValidate: true,
-                                    }
-                                  )
-                                }
-                              >
-                                {t('Use default')}
-                              </Button>
-                            )}
-                        </FormDescription>
-                      )}
-                    <FormMessage />
-                    {(taskPluginBaseUrlTrust?.plainHttp ||
-                      taskPluginBaseUrlTrust?.privateHost) && (
-                      <Alert>
-                        <AlertCircle />
-                        <AlertDescription>
-                          {taskPluginBaseUrlTrust?.plainHttp &&
-                            t(
-                              'This base URL uses plain HTTP, so the channel key is sent unencrypted.'
-                            )}
-                          {taskPluginBaseUrlTrust?.plainHttp &&
-                            taskPluginBaseUrlTrust?.privateHost &&
-                            ' '}
-                          {taskPluginBaseUrlTrust?.privateHost &&
-                            t(
-                              'This base URL points at a private or local network host. Make sure it is an upstream you control.'
-                            )}
-                        </AlertDescription>
-                      </Alert>
-                    )}
-                  </FormItem>
-                )}
-              />
-            )}
+                    </FormItem>
+                  )}
+                />
+              )}
 
             {currentType === CHANNEL_TYPE_ADVANCED_CUSTOM && (
               <FormField

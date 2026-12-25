@@ -1310,6 +1310,7 @@ func (r *Runner) deliverCreate(ctx context.Context, cfg model.DispatchConfig, ds
 			ManagedSocks5Proxy:      managedSocks5Proxy,
 			ClearProxy:              clearProxy,
 			SupplierSecurityGateway: item.Downstream == "man",
+			RPMFormat:               ResolveDownstreamRPMFormat(item.Downstream, ds.BaseURL),
 			ModelWhitelist:          &filterRes,
 		})
 		if pErr != nil {
