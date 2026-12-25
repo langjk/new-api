@@ -1564,8 +1564,8 @@ export function useChannelsColumns(
 
           return <DataTableRowActions row={row} />
         },
-        size: 150,
-        minSize: 150,
+        size: 184,
+        minSize: 184,
         enableSorting: false,
         enableHiding: false,
         enableResizing: false,

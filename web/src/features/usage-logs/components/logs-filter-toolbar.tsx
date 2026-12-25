@@ -18,7 +18,7 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import type { Table } from '@tanstack/react-table'
 import { ChevronDown, Loader2 } from 'lucide-react'
-import { useState, type ComponentProps, type ReactNode } from 'react'
+import { useEffect, useState, type ComponentProps, type ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import {
@@ -53,6 +53,7 @@ interface LogsFilterToolbarProps<TData> {
   actionEnd?: ReactNode
   hasActiveFilters: boolean
   hasAdvancedActiveFilters?: boolean
+  defaultAdvancedOpen?: boolean
   advancedFilterCount?: number
   searchLoading?: boolean
   onReset: () => void
@@ -94,9 +95,17 @@ export function LogsFilterInput(props: ComponentProps<typeof Input>) {
 
 export function LogsFilterToolbar<TData>(props: LogsFilterToolbarProps<TData>) {
   const { t } = useTranslation()
-  const [advancedOpen, setAdvancedOpen] = useState(false)
+  const [advancedOpen, setAdvancedOpen] = useState(
+    props.defaultAdvancedOpen ?? false
+  )
   const [mobileFiltersOpen, setMobileFiltersOpen] = useState(false)
   const isMobile = useMediaQuery('(max-width: 640px)')
+
+  useEffect(() => {
+    if (props.defaultAdvancedOpen) {
+      setAdvancedOpen(true)
+    }
+  }, [props.defaultAdvancedOpen])
 
   const hasAdvancedFilters = props.advancedFilters != null
   const activeAdvancedCount =

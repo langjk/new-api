@@ -17,10 +17,43 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { createFileRoute, redirect } from '@tanstack/react-router'
+import z from 'zod'
 
 import { SyncLogs } from '@/features/usage-logs/sync'
 import { ROLE } from '@/lib/roles'
 import { useAuthStore } from '@/stores/auth-store'
+
+const positiveIntSchema = z
+  .preprocess((value) => {
+    if (value == null || value === '') return undefined
+    const parsed = Number(value)
+    return Number.isInteger(parsed) && parsed > 0 ? parsed : undefined
+  }, z.number().int().positive().optional())
+  .catch(undefined)
+
+export const syncLogsSearchSchema = z.object({
+  channelId: positiveIntSchema,
+  onlyDelta: z.boolean().optional().catch(undefined),
+})
+
+function SyncLogsRouteComponent() {
+  const search = Route.useSearch()
+  const navigate = Route.useNavigate()
+
+  return (
+    <SyncLogs
+      initialChannelId={
+        search.channelId !== undefined ? String(search.channelId) : undefined
+      }
+      initialOnlyDelta={search.onlyDelta}
+      onResetSearch={() => {
+        if (search.channelId !== undefined || search.onlyDelta !== undefined) {
+          void navigate({ search: {}, replace: true })
+        }
+      }}
+    />
+  )
+}
 
 export const Route = createFileRoute('/_authenticated/usage-logs/sync')({
   beforeLoad: () => {
@@ -31,5 +64,6 @@ export const Route = createFileRoute('/_authenticated/usage-logs/sync')({
       })
     }
   },
-  component: SyncLogs,
+  validateSearch: syncLogsSearchSchema,
+  component: SyncLogsRouteComponent,
 })

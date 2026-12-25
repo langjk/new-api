@@ -17,7 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { useMutation, useQueryClient } from '@tanstack/react-query'
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
@@ -37,13 +37,25 @@ import { ChannelSyncLogsViewer } from './components/channel-sync-logs-viewer'
 
 type SyncLogsTab = 'channels' | 'runs'
 
-export function SyncLogs() {
+export type SyncLogsProps = {
+  initialChannelId?: string
+  initialOnlyDelta?: boolean
+  onResetSearch?: () => void
+}
+
+export function SyncLogs(props: SyncLogsProps = {}) {
   const { t } = useTranslation()
   const queryClient = useQueryClient()
   const [tab, setTab] = useState<SyncLogsTab>('channels')
   const isRoot = useAuthStore(
     (s) => (s.auth.user?.role ?? 0) >= ROLE.SUPER_ADMIN
   )
+
+  useEffect(() => {
+    if (props.initialChannelId) {
+      setTab('channels')
+    }
+  }, [props.initialChannelId])
 
   const syncNowMutation = useMutation({
     mutationFn: () => triggerDispatcherAction('usage_sync'),
@@ -67,7 +79,12 @@ export function SyncLogs() {
       <SectionPageLayout fixedContent>
         <SectionPageLayout.Title>{t('Sync Logs')}</SectionPageLayout.Title>
         <SectionPageLayout.Content>
-          <ChannelSyncLogsViewer scope='own' />
+          <ChannelSyncLogsViewer
+            scope='own'
+            initialChannelId={props.initialChannelId}
+            initialOnlyDelta={props.initialOnlyDelta}
+            onResetSearch={props.onResetSearch}
+          />
         </SectionPageLayout.Content>
       </SectionPageLayout>
     )
@@ -104,7 +121,11 @@ export function SyncLogs() {
       </SectionPageLayout.Actions>
       <SectionPageLayout.Content>
         {tab === 'channels' ? (
-          <ChannelSyncLogsViewer />
+          <ChannelSyncLogsViewer
+            initialChannelId={props.initialChannelId}
+            initialOnlyDelta={props.initialOnlyDelta}
+            onResetSearch={props.onResetSearch}
+          />
         ) : (
           <DispatcherSyncLogsCard />
         )}

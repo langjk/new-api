@@ -18,7 +18,7 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { useQuery } from '@tanstack/react-query'
 import type { ColumnDef } from '@tanstack/react-table'
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { CopyButton } from '@/components/copy-button'
@@ -197,9 +197,37 @@ function formatDeltaQuota(delta: number): string {
   return formatLogQuota(0)
 }
 
+function buildInitialDraft(
+  defaultTimeRange: Pick<FilterDraft, 'startTimestamp' | 'endTimestamp'>,
+  initialChannelId?: string,
+  initialOnlyDelta?: boolean
+): FilterDraft {
+  const normalizedChannelId = initialChannelId?.trim() ?? ''
+  if (normalizedChannelId) {
+    return {
+      ...INITIAL_DRAFT,
+      channelId: normalizedChannelId,
+      onlyDelta: initialOnlyDelta ?? false,
+      startTimestamp: undefined,
+      endTimestamp: undefined,
+    }
+  }
+  return {
+    ...INITIAL_DRAFT,
+    onlyDelta: initialOnlyDelta ?? DEFAULT_ONLY_DELTA,
+    ...defaultTimeRange,
+  }
+}
+
 type ChannelSyncLogsViewerProps = {
   /** Defaults to 'all' (Root). 'own' shows the trimmed view of the caller's channels. */
   scope?: ChannelSyncLogScope
+  /** Pre-filter to a master channel ID (e.g. jumped from the Channels table). */
+  initialChannelId?: string
+  /** Optional override for the initial "Usage changed only" switch. */
+  initialOnlyDelta?: boolean
+  /** Called when filters are reset so route search params stay in sync. */
+  onResetSearch?: () => void
 }
 
 export function ChannelSyncLogsViewer(props: ChannelSyncLogsViewerProps) {
@@ -207,20 +235,47 @@ export function ChannelSyncLogsViewer(props: ChannelSyncLogsViewerProps) {
   const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
   const scope = props.scope ?? 'all'
   const ownScope = scope === 'own'
+  const normalizedInitialChannelId = props.initialChannelId?.trim() ?? ''
+  const initialFilterKey = `${normalizedInitialChannelId}:${String(props.initialOnlyDelta ?? '')}`
+  const prevInitialFilterKeyRef = useRef(initialFilterKey)
 
   const [defaultTimeRange, setDefaultTimeRange] = useState(getTodayTimeRange)
-  const [draft, setDraft] = useState<FilterDraft>(() => ({
-    ...INITIAL_DRAFT,
-    ...defaultTimeRange,
-  }))
-  const [applied, setApplied] = useState<FilterDraft>(() => ({
-    ...INITIAL_DRAFT,
-    ...defaultTimeRange,
-  }))
+  const [draft, setDraft] = useState<FilterDraft>(() =>
+    buildInitialDraft(
+      defaultTimeRange,
+      normalizedInitialChannelId,
+      props.initialOnlyDelta
+    )
+  )
+  const [applied, setApplied] = useState<FilterDraft>(() =>
+    buildInitialDraft(
+      defaultTimeRange,
+      normalizedInitialChannelId,
+      props.initialOnlyDelta
+    )
+  )
   const [pagination, setPagination] = useState({ pageIndex: 0, pageSize: 20 })
   const [selected, setSelected] = useState<DispatcherChannelSyncLog | null>(
     null
   )
+
+  useEffect(() => {
+    if (prevInitialFilterKeyRef.current === initialFilterKey) return
+    prevInitialFilterKeyRef.current = initialFilterKey
+    const nextDraft = buildInitialDraft(
+      defaultTimeRange,
+      normalizedInitialChannelId,
+      props.initialOnlyDelta
+    )
+    setDraft(nextDraft)
+    setApplied(nextDraft)
+    setPagination((prev) => ({ ...prev, pageIndex: 0 }))
+  }, [
+    defaultTimeRange,
+    initialFilterKey,
+    normalizedInitialChannelId,
+    props.initialOnlyDelta,
+  ])
 
   const invalidRange =
     applied.startTimestamp !== undefined &&
@@ -581,6 +636,7 @@ export function ChannelSyncLogsViewer(props: ChannelSyncLogsViewerProps) {
     setDraft(nextDraft)
     setApplied(nextDraft)
     setPagination((prev) => ({ ...prev, pageIndex: 0 }))
+    props.onResetSearch?.()
   }
 
   const advancedFilterCount = [
@@ -1018,6 +1074,7 @@ export function ChannelSyncLogsViewer(props: ChannelSyncLogsViewerProps) {
               mobileFilterCount={primaryFilterCount + advancedFilterCount}
               advancedFilterCount={advancedFilterCount}
               hasAdvancedActiveFilters={advancedFilterCount > 0}
+              defaultAdvancedOpen={Boolean(normalizedInitialChannelId)}
               hasActiveFilters={hasActiveFilters}
               searchLoading={query.isFetching}
               onSearch={applySearch}

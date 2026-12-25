@@ -17,9 +17,16 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import {
+  createMemoryHistory,
+  createRootRoute,
+  createRouter,
+  RouterProvider,
+} from '@tanstack/react-router'
 import type { Row } from '@tanstack/react-table'
 import { cleanup, render, screen } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
+import type { ReactNode } from 'react'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 
 import { TooltipProvider } from '@/components/ui/tooltip'
@@ -33,6 +40,25 @@ import { ChannelsProvider } from '../channels-provider'
 import { DataTableRowActions } from '../data-table-row-actions'
 
 const originalAuth = useAuthStore.getState().auth
+
+function renderWithRouter(ui: ReactNode) {
+  const rootRoute = createRootRoute({
+    component: () => ui,
+  })
+  const router = createRouter({
+    routeTree: rootRoute,
+    history: createMemoryHistory({ initialEntries: ['/channels'] }),
+  })
+  render(
+    <QueryClientProvider client={new QueryClient()}>
+      <ChannelsProvider>
+        <TooltipProvider>
+          <RouterProvider router={router} />
+        </TooltipProvider>
+      </ChannelsProvider>
+    </QueryClientProvider>
+  )
+}
 
 function createSubAccountChannel(overrides?: Partial<Channel>): Channel {
   return channelSchema.parse({
@@ -79,25 +105,21 @@ test('top-level supplier sees test, edit models, fetch models, and status toggle
   const channel = createSubAccountChannel()
   const user = userEvent.setup()
 
-  render(
-    <QueryClientProvider client={new QueryClient()}>
-      <ChannelsProvider>
-        <TooltipProvider>
-          <DataTableRowActions row={{ original: channel } as Row<Channel>} />
-        </TooltipProvider>
-      </ChannelsProvider>
-    </QueryClientProvider>
+  renderWithRouter(
+    <DataTableRowActions row={{ original: channel } as Row<Channel>} />
   )
 
   expect(
-    screen.getByRole('button', { name: 'Edit Models' })
+    await screen.findByRole('button', { name: 'Edit Models' })
   ).toBeInTheDocument()
-  expect(
-    screen.queryByRole('button', { name: 'Edit' })
-  ).not.toBeInTheDocument()
+  expect(screen.queryByRole('button', { name: 'Edit' })).not.toBeInTheDocument()
   expect(
     screen.getByRole('button', { name: 'Test Connection' })
   ).toBeInTheDocument()
+  expect(screen.getByRole('link', { name: 'Sync Logs' })).toHaveAttribute(
+    'href',
+    '/usage-logs/sync?channelId=42'
+  )
   expect(screen.getByRole('button', { name: 'Disable' })).toBeInTheDocument()
 
   await user.click(screen.getByRole('button', { name: 'Test Connection' }))
@@ -135,11 +157,7 @@ test('top-level supplier edits only the model list of a sub-account channel thro
       return {
         data: {
           success: true,
-          data: [
-            { id: 'gpt-4o' },
-            { id: 'gpt-4o-mini' },
-            { id: 'gpt-4.1' },
-          ],
+          data: [{ id: 'gpt-4o' }, { id: 'gpt-4o-mini' }, { id: 'gpt-4.1' }],
         },
       }
     }
@@ -156,18 +174,14 @@ test('top-level supplier edits only the model list of a sub-account channel thro
   const channel = createSubAccountChannel()
   const user = userEvent.setup()
 
-  render(
-    <QueryClientProvider client={new QueryClient()}>
-      <ChannelsProvider>
-        <TooltipProvider>
-          <DataTableRowActions row={{ original: channel } as Row<Channel>} />
-          <ChannelsDialogs />
-        </TooltipProvider>
-      </ChannelsProvider>
-    </QueryClientProvider>
+  renderWithRouter(
+    <>
+      <DataTableRowActions row={{ original: channel } as Row<Channel>} />
+      <ChannelsDialogs />
+    </>
   )
 
-  await user.click(screen.getByRole('button', { name: 'Edit Models' }))
+  await user.click(await screen.findByRole('button', { name: 'Edit Models' }))
 
   expect(
     await screen.findByRole('heading', { name: 'Edit Models' })

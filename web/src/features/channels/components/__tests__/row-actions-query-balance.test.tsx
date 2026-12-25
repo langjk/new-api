@@ -17,9 +17,16 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import {
+  createMemoryHistory,
+  createRootRoute,
+  createRouter,
+  RouterProvider,
+} from '@tanstack/react-router'
 import type { Row } from '@tanstack/react-table'
 import { cleanup, render, screen } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
+import type { ReactNode } from 'react'
 import { afterEach, beforeEach, expect, test, vi } from 'vitest'
 
 import { TooltipProvider } from '@/components/ui/tooltip'
@@ -37,6 +44,26 @@ const pluginOptions: TaskPluginOption[] = [
   { key: 'with-balance', name: 'With balance', models: [], balance: true },
   { key: 'no-balance', name: 'No balance', models: [], balance: false },
 ]
+
+function renderWithRouter(ui: ReactNode) {
+  const rootRoute = createRootRoute({
+    component: () => ui,
+  })
+  const router = createRouter({
+    routeTree: rootRoute,
+    history: createMemoryHistory({ initialEntries: ['/channels'] }),
+  })
+  render(
+    <QueryClientProvider client={new QueryClient()}>
+      <ChannelsProvider>
+        <TooltipProvider>
+          <RouterProvider router={router} />
+        </TooltipProvider>
+      </ChannelsProvider>
+    </QueryClientProvider>
+  )
+  return router
+}
 
 beforeEach(() => {
   useAuthStore.setState({
@@ -112,14 +139,8 @@ test.each([
         : '',
     })
     const user = userEvent.setup()
-    render(
-      <QueryClientProvider client={new QueryClient()}>
-        <ChannelsProvider>
-          <TooltipProvider>
-            <DataTableRowActions row={{ original: channel } as Row<Channel>} />
-          </TooltipProvider>
-        </ChannelsProvider>
-      </QueryClientProvider>
+    renderWithRouter(
+      <DataTableRowActions row={{ original: channel } as Row<Channel>} />
     )
     if (item.plugin && !item.admin) {
       await vi.waitFor(() =>
@@ -127,7 +148,7 @@ test.each([
       )
     }
 
-    await user.click(screen.getByRole('button', { name: 'Open menu' }))
+    await user.click(await screen.findByRole('button', { name: 'Open menu' }))
     expect(
       await screen.findByRole('menuitem', { name: 'Test Connection' })
     ).toBeVisible()
@@ -179,17 +200,11 @@ test.each([
       setting: '',
     })
     const user = userEvent.setup()
-    render(
-      <QueryClientProvider client={new QueryClient()}>
-        <ChannelsProvider>
-          <TooltipProvider>
-            <DataTableRowActions row={{ original: channel } as Row<Channel>} />
-          </TooltipProvider>
-        </ChannelsProvider>
-      </QueryClientProvider>
+    renderWithRouter(
+      <DataTableRowActions row={{ original: channel } as Row<Channel>} />
     )
 
-    await user.click(screen.getByRole('button', { name: 'Open menu' }))
+    await user.click(await screen.findByRole('button', { name: 'Open menu' }))
     expect(
       await screen.findByRole('menuitem', { name: 'Test Connection' })
     ).toBeVisible()
@@ -204,3 +219,31 @@ test.each([
     }
   }
 )
+
+test('one-click Sync Logs action links directly to sync logs filtered by channel ID', async () => {
+  const channel: Channel = channelSchema.parse({
+    id: 42,
+    name: 'Gemini Channel',
+    type: 24,
+    key: '',
+    status: 1,
+    created_time: 1,
+    test_time: 0,
+    response_time: 0,
+    balance_updated_time: 0,
+    setting: '',
+  })
+  const user = userEvent.setup()
+  const router = renderWithRouter(
+    <DataTableRowActions row={{ original: channel } as Row<Channel>} />
+  )
+
+  const syncLogsLink = await screen.findByRole('link', { name: 'Sync Logs' })
+  expect(syncLogsLink).toHaveAttribute('href', '/usage-logs/sync?channelId=42')
+
+  await user.click(syncLogsLink)
+  await vi.waitFor(() => {
+    expect(router.state.location.pathname).toBe('/usage-logs/sync')
+    expect(router.state.location.searchStr).toBe('?channelId=42')
+  })
+})

@@ -32,9 +32,10 @@ import type {
   DispatcherChannelSyncLogPage,
   DispatcherSyncLogPage,
 } from '@/features/system-settings/operations/dispatcher-api'
+import { syncLogsSearchSchema } from '@/routes/_authenticated/usage-logs/sync'
 import { useAuthStore } from '@/stores/auth-store'
 
-import { SyncLogs } from '..'
+import { SyncLogs, type SyncLogsProps } from '..'
 import { ChannelSyncLogsViewer } from '../components/channel-sync-logs-viewer'
 
 const { get, post } = vi.hoisted(() => ({
@@ -103,13 +104,20 @@ const sampleRunPage: DispatcherSyncLogPage = {
   items: [],
 }
 
-function renderViewer(scope?: ChannelSyncLogScope) {
+function renderViewer(
+  scope?: ChannelSyncLogScope,
+  props?: {
+    initialChannelId?: string
+    initialOnlyDelta?: boolean
+    onResetSearch?: () => void
+  }
+) {
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   })
   return render(
     <QueryClientProvider client={queryClient}>
-      <ChannelSyncLogsViewer scope={scope} />
+      <ChannelSyncLogsViewer scope={scope} {...props} />
     </QueryClientProvider>
   )
 }
@@ -500,6 +508,47 @@ describe('ChannelSyncLogsViewer', () => {
       'gw_timeout'
     )
   })
+
+  it('pre-filters by initialChannelId with all-time range, all sync events, expanded advanced filter, and clears URL search on reset', async () => {
+    const user = userEvent.setup()
+    const onResetSearch = vi.fn()
+
+    renderViewer('all', { initialChannelId: '42', onResetSearch })
+
+    expect(await screen.findByText('mang-alice-305')).toBeTruthy()
+
+    // Initial request filters by channel_id without restricting to today or delta-only
+    const initialParams = get.mock.calls[0]?.[1]?.params as Record<
+      string,
+      unknown
+    >
+    expect(initialParams).toEqual({
+      p: 1,
+      page_size: 20,
+      channel_id: 42,
+    })
+
+    // Advanced filter row is expanded so the active Master channel ID is visible
+    expect(screen.getByLabelText('Master channel ID')).toHaveValue('42')
+    expect(
+      screen.getByRole('switch', { name: 'Usage changed only' })
+    ).not.toBeChecked()
+    expect(screen.getByRole('button', { name: 'Reset' })).toBeEnabled()
+
+    // Reset restores defaults and notifies route search cleanup
+    await user.click(screen.getByRole('button', { name: 'Reset' }))
+    expect(onResetSearch).toHaveBeenCalledTimes(1)
+    await waitFor(() => {
+      const lastParams = get.mock.calls.at(-1)?.[1]?.params as Record<
+        string,
+        unknown
+      >
+      expect(lastParams.channel_id).toBeUndefined()
+      expect(lastParams.only_delta).toBe(true)
+      expect(lastParams.start_timestamp).toEqual(expect.any(Number))
+      expect(lastParams.end_timestamp).toEqual(expect.any(Number))
+    })
+  })
 })
 
 describe('ChannelSyncLogsViewer owner scope', () => {
@@ -614,13 +663,13 @@ describe('SyncLogs page role gating', () => {
     useAuthStore.getState().auth.setUser(null)
   })
 
-  function renderPage() {
+  function renderPage(props?: SyncLogsProps) {
     const queryClient = new QueryClient({
       defaultOptions: { queries: { retry: false } },
     })
     return render(
       <QueryClientProvider client={queryClient}>
-        <SyncLogs />
+        <SyncLogs {...props} />
       </QueryClientProvider>
     )
   }
@@ -631,12 +680,14 @@ describe('SyncLogs page role gating', () => {
       username: 'supplier',
       role: 10,
     })
-    renderPage()
+    renderPage({ initialChannelId: '42' })
 
     expect(await screen.findByText('prod-openai-01')).toBeTruthy()
     expect(get).toHaveBeenCalledWith(
       '/api/channel/sync-logs',
-      expect.anything()
+      expect.objectContaining({
+        params: { p: 1, page_size: 20, channel_id: 42 },
+      })
     )
     expect(screen.queryByRole('button', { name: 'Sync usage now' })).toBe(null)
     expect(screen.queryByRole('tab', { name: 'Sync runs' })).toBe(null)
@@ -657,5 +708,26 @@ describe('SyncLogs page role gating', () => {
     )
     expect(screen.getByRole('button', { name: 'Sync usage now' })).toBeTruthy()
     expect(screen.getByRole('tab', { name: 'Sync runs' })).toBeTruthy()
+  })
+
+  it('validates sync logs route search params for valid and invalid channelId', () => {
+    expect(syncLogsSearchSchema.parse({ channelId: '42' })).toEqual({
+      channelId: 42,
+    })
+    expect(syncLogsSearchSchema.parse({ channelId: 42 })).toEqual({
+      channelId: 42,
+    })
+    expect(syncLogsSearchSchema.parse({ channelId: '0' })).toEqual({
+      channelId: undefined,
+    })
+    expect(syncLogsSearchSchema.parse({ channelId: '-5' })).toEqual({
+      channelId: undefined,
+    })
+    expect(syncLogsSearchSchema.parse({ channelId: 'abc' })).toEqual({
+      channelId: undefined,
+    })
+    expect(syncLogsSearchSchema.parse({})).toEqual({
+      channelId: undefined,
+    })
   })
 })

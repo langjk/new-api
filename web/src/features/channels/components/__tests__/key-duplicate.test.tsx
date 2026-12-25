@@ -185,7 +185,7 @@ test('vendor is rendered in its own column after name while duplicate numbers st
   expect(dispatchHeader).toHaveAttribute('data-resizable', 'true')
 
   const actionsHeader = screen.getByRole('columnheader', { name: 'Actions' })
-  expect(actionsHeader).toHaveAttribute('data-size', '150')
+  expect(actionsHeader).toHaveAttribute('data-size', '184')
   expect(actionsHeader).toHaveAttribute('data-resizable', 'false')
 
   const nameCell = screen.getByTestId('name-cell')

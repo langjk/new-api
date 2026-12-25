@@ -17,6 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { useQueryClient } from '@tanstack/react-query'
+import { Link } from '@tanstack/react-router'
 import type { Row } from '@tanstack/react-table'
 import {
   MoreHorizontal,
@@ -24,6 +25,7 @@ import {
   Pencil,
   PlugZap,
   Gauge,
+  History,
   DollarSign,
   Download,
   Copy,
@@ -36,7 +38,7 @@ import {
 import { useContext, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
-import { Button } from '@/components/ui/button'
+import { Button, buttonVariants } from '@/components/ui/button'
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -245,6 +247,23 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
           )}
         </TooltipTrigger>
         <TooltipContent>{t('Test Connection')}</TooltipContent>
+      </Tooltip>
+
+      <Tooltip>
+        <TooltipTrigger
+          render={
+            <Link
+              to='/usage-logs/sync'
+              search={{ channelId: channel.id }}
+              aria-label={t('Sync Logs')}
+              className={buttonVariants({ variant: 'ghost', size: 'icon-sm' })}
+              onClick={(e) => e.stopPropagation()}
+            />
+          }
+        >
+          <History className='size-4' aria-hidden='true' />
+        </TooltipTrigger>
+        <TooltipContent>{t('Sync Logs')}</TooltipContent>
       </Tooltip>
 
       {layout === 'card' && (
