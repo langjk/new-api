@@ -4283,7 +4283,7 @@
       "get": {
         "summary": "获取所有日志",
         "deprecated": false,
-        "description": "👨‍💼 需要管理员权限（Admin）",
+        "description": "👨‍💼 需要管理员权限（Admin）。Root 返回所有用户的日志；其他管理员只返回自己账号的日志，可按渠道筛选",
         "tags": [
           "日志"
         ],

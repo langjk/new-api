@@ -333,6 +333,8 @@ func TestP1GlobalLogAndDataRoutesRequireRoot(t *testing.T) {
 	setupRelayRouterTestDB(t)
 	require.NoError(t, model.DB.AutoMigrate(
 		&model.UserAccessToken{}, &model.UserAccessTokenRestriction{},
+		&model.UserSession{},
+		&model.Channel{},
 		&model.AuditLog{},
 		&model.Log{},
 		&model.QuotaData{},
@@ -370,7 +372,6 @@ func TestP1GlobalLogAndDataRoutesRequireRoot(t *testing.T) {
 	rootToken := issueToken("p1-root", common.RoleRootUser, []string{"log:read", "usage:read"})
 
 	for _, path := range []string{
-		"/api/log/",
 		"/api/log/stat",
 		"/api/log/search",
 		"/api/log/export",
@@ -414,6 +415,51 @@ func TestP1GlobalLogAndDataRoutesRequireRoot(t *testing.T) {
 			engine.ServeHTTP(adminRec, adminReq)
 			assert.Equal(t, http.StatusOK, adminRec.Code)
 		})
+	}
+
+	// A supplier reads the log list of its own account, not the other global log
+	// routes. The same holds for a token that kept log:read from a former role.
+	var admin model.User
+	require.NoError(t, model.DB.Where("username = ?", "p1-admin").First(&admin).Error)
+	require.NoError(t, model.DB.Create(&[]model.Log{
+		{UserId: admin.Id, Username: "p1-admin", CreatedAt: time.Now().Unix(), Type: model.LogTypeConsume, ChannelId: 9, RequestId: "own-test"},
+		{UserId: admin.Id + 1, Username: "p1-root", CreatedAt: time.Now().Unix(), Type: model.LogTypeConsume, ChannelId: 9, RequestId: "root-test"},
+	}).Error)
+	require.NoError(t, model.CreateUserSession(&model.UserSession{
+		SID: "sid-p1-admin", UserID: admin.Id, Version: 1, UserAuthVersion: admin.AuthVersion,
+		Status: model.UserSessionStatusActive, RefreshHash: "placeholder", LoginMethod: "password",
+		LastActiveAt: time.Now().Unix(), ExpiresAt: time.Now().Add(time.Hour).Unix(),
+	}))
+	adminJWT, _, err := service.IssueAccessToken(service.AuthIdentity{
+		UserID: admin.Id, SessionID: "sid-p1-admin", UserAuthVersion: admin.AuthVersion, SessionVersion: 1,
+	})
+	require.NoError(t, err)
+	getLogs := func(path string, credential string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		if credential != "" {
+			req.Header.Set("Authorization", "Bearer "+credential)
+		}
+		rec := httptest.NewRecorder()
+		engine.ServeHTTP(rec, req)
+		return rec
+	}
+	const logList = "/api/log/?channel=9&username=p1-root"
+	assert.Equal(t, http.StatusUnauthorized, getLogs(logList, "").Code)
+	commonToken := issueToken("p1-common", common.RoleCommonUser, []string{"log:read", "usage:read"})
+	assert.Equal(t, http.StatusForbidden, getLogs(logList, commonToken).Code)
+	usageToken := issueToken("p1-usage", common.RoleAdminUser, []string{"usage:read"})
+	assert.Equal(t, http.StatusForbidden, getLogs(logList, usageToken).Code)
+	for _, credential := range []string{adminJWT, adminToken} {
+		rec := getLogs(logList, credential)
+		assert.Equal(t, http.StatusOK, rec.Code)
+		assert.Contains(t, rec.Body.String(), "own-test")
+		assert.NotContains(t, rec.Body.String(), "root-test")
+	}
+	rootRec := getLogs(logList, rootToken)
+	assert.Equal(t, http.StatusOK, rootRec.Code)
+	assert.Contains(t, rootRec.Body.String(), "root-test")
+	for _, path := range []string{"/api/log/stat", "/api/log/search", "/api/log/export"} {
+		assert.Equal(t, http.StatusForbidden, getLogs(path, adminJWT).Code, path)
 	}
 
 	// Admin PAT catalog must not expose Root-only log:read scope.

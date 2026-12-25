@@ -129,9 +129,25 @@ func TestLogExportDatabaseMatrix(t *testing.T) {
 			listed := callLogHandler(t, GetUserLogs, 1, common.RoleCommonUser, query)[0]
 			require.Equal(t, true, listed["success"])
 			assert.EqualValues(t, 2, listed["data"].(map[string]any)["total"])
-			listed = callLogHandler(t, GetAllLogs, 3, common.RoleAdminUser, query+"&username=alice")[0]
+			listed = callLogHandler(t, GetAllLogs, 3, common.RoleRootUser, query+"&username=alice")[0]
 			require.Equal(t, true, listed["success"])
 			assert.EqualValues(t, 2, listed["data"].(map[string]any)["total"])
+
+			// A supplier gets only its own logs, whatever user or vendor it asks for.
+			listed = callLogHandler(t, GetAllLogs, 1, common.RoleAdminUser, query+"&username=bob&creator_username=bob&channel=9")[0]
+			require.Equal(t, true, listed["success"])
+			data := listed["data"].(map[string]any)
+			assert.EqualValues(t, 1, data["total"])
+			assert.NotContains(t, data, "creator_usernames")
+			items := data["items"].([]any)
+			require.Len(t, items, 1)
+			item := items[0].(map[string]any)
+			assert.Equal(t, "a-1", item["request_id"])
+			assert.Empty(t, item["channel_name"])
+			assert.NotContains(t, item["other"], "admin_info")
+			listed = callLogHandler(t, GetAllLogs, 3, common.RoleAdminUser, query+"&channel=9")[0]
+			require.Equal(t, true, listed["success"])
+			assert.EqualValues(t, 0, listed["data"].(map[string]any)["total"], "another user's test on the channel stays hidden")
 
 			own := callLogHandler(t, ExportUserLogs, 1, common.RoleCommonUser, query)
 			require.Len(t, own, 3)

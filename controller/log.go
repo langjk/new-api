@@ -85,7 +85,13 @@ func limitLogTimeRange(startTimestamp int64, endTimestamp int64) (int64, error) 
 	return startTimestamp, nil
 }
 
+// GetAllLogs lists every user's logs for root. Any other administrator gets
+// only the logs of their own account, such as their own channel tests.
 func GetAllLogs(c *gin.Context) {
+	if c.GetInt("role") < common.RoleRootUser {
+		GetUserLogs(c)
+		return
+	}
 	pageInfo := common.GetPageQuery(c)
 	filter, err := logFilterFromQuery(c, true)
 	if err != nil {
@@ -97,11 +103,7 @@ func GetAllLogs(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	if c.GetInt("role") < common.RoleRootUser {
-		model.FormatAdminLogs(logs)
-	} else {
-		model.FormatRootLogs(logs)
-	}
+	model.FormatRootLogs(logs)
 	creatorUsernames, creatorParents, _ := model.ListVendorOptions(0)
 	common.ApiSuccess(c, gin.H{
 		"page":              pageInfo.Page,
@@ -120,6 +122,10 @@ func GetUserLogs(c *gin.Context) {
 	if err != nil {
 		common.ApiError(c, err)
 		return
+	}
+	if c.GetInt("role") >= common.RoleAdminUser {
+		// Narrows the caller's own logs; the user ID condition always applies.
+		filter.Channel, _ = strconv.Atoi(c.Query("channel"))
 	}
 	if c.GetInt("role") < common.RoleRootUser {
 		startTimestamp, err := limitLogTimeRange(filter.StartTimestamp, filter.EndTimestamp)
