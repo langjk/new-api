@@ -26,26 +26,21 @@ import {
   PlugZap,
   Gauge,
   History,
-  DollarSign,
-  Download,
   Copy,
   Power,
   PowerOff,
   Key,
-  RefreshCw,
   Loader2,
 } from 'lucide-react'
 import { useContext, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 
+import { DataTableRowActionMenu } from '@/components/data-table'
 import { Button, buttonVariants } from '@/components/ui/button'
 import {
-  DropdownMenu,
-  DropdownMenuContent,
   DropdownMenuItem,
   DropdownMenuSeparator,
   DropdownMenuShortcut,
-  DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu'
 import {
   Tooltip,
@@ -60,10 +55,6 @@ import {
 import { ROLE } from '@/lib/roles'
 import { useAuthStore } from '@/stores/auth-store'
 
-import {
-  useChannelBalanceQueryable,
-  useChannelModelFetchable,
-} from '../hooks/use-task-plugin-option'
 import {
   CHANNEL_TYPE_ADVANCED_CUSTOM,
   channelsQueryKeys,
@@ -85,9 +76,7 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
   const { t } = useTranslation()
   const layout = useContext(ChannelRowActionsLayoutContext)
   const channel = row.original
-  const modelFetchable = useChannelModelFetchable(channel)
-  const balanceQueryable = useChannelBalanceQueryable(channel)
-  const { setOpen, setCurrentRow, upstream } = useChannels()
+  const { setOpen, setCurrentRow } = useChannels()
   const queryClient = useQueryClient()
   const currentUser = useAuthStore((s) => s.auth.user)
   const [isTesting, setIsTesting] = useState(false)
@@ -102,9 +91,8 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
     ADMIN_PERMISSION_RESOURCES.CHANNEL,
     ADMIN_PERMISSION_ACTIONS.SENSITIVE_WRITE
   )
-  // A sub-account's channel lets its parent test status, edit models, fetch
-  // upstream models, and enable/disable, while keeping all other edits owned
-  // by the sub-account.
+  // A sub-account's channel lets its parent test status, edit models,
+  // and enable/disable, while keeping all other edits owned by the sub-account.
   const isSubAccount = isSubAccountChannel(channel, currentUser)
 
   const handleEdit = () => {
@@ -132,16 +120,6 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
     } finally {
       setIsTesting(false)
     }
-  }
-
-  const handleQueryBalance = () => {
-    setCurrentRow(channel)
-    setOpen('balance-query')
-  }
-
-  const handleFetchModels = () => {
-    setCurrentRow(channel)
-    setOpen('fetch-models')
   }
 
   const handleManageOllamaModels = () => {
@@ -204,6 +182,13 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
 
   const editActionLabel = isSubAccount ? t('Edit Models') : t('Edit')
   const handlePrimaryEdit = isSubAccount ? handleEditModels : handleEdit
+  const hasCardEditAction = layout === 'card'
+  const hasOllamaModelsAction = !isSubAccount && channel.type === 4
+  const hasCopyAction = !isSubAccount && canCopyChannel
+  const hasManageKeysAction = !isSubAccount && isMultiKey
+  const hasPrimaryMenuItems = hasCardEditAction || hasOllamaModelsAction
+  const hasSecondaryMenuItems = hasCopyAction || hasManageKeysAction
+  const hasMoreMenuItems = hasPrimaryMenuItems || hasSecondaryMenuItems
 
   return (
     <div className='-ml-1.5 flex items-center gap-1'>
@@ -266,43 +251,41 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
         <TooltipContent>{t('Sync Logs')}</TooltipContent>
       </Tooltip>
 
-      {layout === 'card' && (
-        <Tooltip>
-          <TooltipTrigger
-            render={
-              <Button
-                variant='ghost'
-                size='icon-sm'
-                onClick={(e) => {
-                  e.stopPropagation()
-                  handleTest()
-                }}
-                aria-label={t('Test Channel Connection')}
-              />
-            }
-          >
-            <PlugZap className='size-4' />
-          </TooltipTrigger>
-          <TooltipContent>{t('Test Channel Connection')}</TooltipContent>
-        </Tooltip>
-      )}
-
       {statusToggle}
 
-      <DropdownMenu>
-        <DropdownMenuTrigger
+      <Tooltip>
+        <TooltipTrigger
           render={
             <Button
               variant='ghost'
-              className='data-popup-open:bg-muted flex h-8 w-8 p-0'
+              size='icon-sm'
+              onClick={(e) => {
+                e.stopPropagation()
+                handleTest()
+              }}
+              aria-label={t('Test Channel Connection')}
             />
           }
         >
-          <MoreHorizontal className='h-4 w-4' />
-          <span className='sr-only'>{t('Open menu')}</span>
-        </DropdownMenuTrigger>
-        <DropdownMenuContent align='end' className='w-48'>
-          {layout === 'card' && (
+          <PlugZap className='size-4' aria-hidden='true' />
+        </TooltipTrigger>
+        <TooltipContent>{t('Test Channel Connection')}</TooltipContent>
+      </Tooltip>
+
+      {hasMoreMenuItems && (
+        <DataTableRowActionMenu
+          ariaLabel={t('Open menu')}
+          trigger={
+            <Button
+              variant='ghost'
+              size='icon-sm'
+              className='data-popup-open:bg-muted'
+            >
+              <MoreHorizontal className='size-4' aria-hidden='true' />
+            </Button>
+          }
+        >
+          {hasCardEditAction && (
             <DropdownMenuItem onClick={handlePrimaryEdit}>
               {editActionLabel}
               <DropdownMenuShortcut>
@@ -311,46 +294,8 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
             </DropdownMenuItem>
           )}
 
-          {/* Test Connection */}
-          <DropdownMenuItem onClick={handleTest}>
-            {t('Test Connection')}
-            <DropdownMenuShortcut>
-              <PlugZap size={16} />
-            </DropdownMenuShortcut>
-          </DropdownMenuItem>
-
-          {/* Query Balance */}
-          {!isSubAccount && balanceQueryable && (
-            <DropdownMenuItem onClick={handleQueryBalance}>
-              {t('Query Balance')}
-              <DropdownMenuShortcut>
-                <DollarSign size={16} />
-              </DropdownMenuShortcut>
-            </DropdownMenuItem>
-          )}
-
-          {/* Fetch Models */}
-          <DropdownMenuItem onClick={handleFetchModels}>
-            {t('Fetch Models')}
-            <DropdownMenuShortcut>
-              <Download size={16} />
-            </DropdownMenuShortcut>
-          </DropdownMenuItem>
-
-          {/* Detect Upstream Updates (only for fetchable channel types) */}
-          {!isSubAccount && modelFetchable && (
-            <DropdownMenuItem
-              onClick={() => upstream.detectChannelUpdates(channel)}
-            >
-              {t('Upstream Updates')}
-              <DropdownMenuShortcut>
-                <RefreshCw size={16} />
-              </DropdownMenuShortcut>
-            </DropdownMenuItem>
-          )}
-
           {/* Ollama Models (only for Ollama channels) */}
-          {!isSubAccount && channel.type === 4 && (
+          {hasOllamaModelsAction && (
             <DropdownMenuItem onClick={handleManageOllamaModels}>
               {t('Manage Ollama Models')}
               <DropdownMenuShortcut>
@@ -359,12 +304,12 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
             </DropdownMenuItem>
           )}
 
-          {!isSubAccount && (canCopyChannel || isMultiKey) && (
+          {hasPrimaryMenuItems && hasSecondaryMenuItems && (
             <DropdownMenuSeparator />
           )}
 
           {/* Copy Channel */}
-          {!isSubAccount && canCopyChannel && (
+          {hasCopyAction && (
             <>
               <DropdownMenuItem
                 disabled={!canEditSensitive}
@@ -384,7 +329,7 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
           )}
 
           {/* Manage Keys (only for multi-key channels) */}
-          {!isSubAccount && isMultiKey && (
+          {hasManageKeysAction && (
             <DropdownMenuItem onClick={handleManageKeys}>
               {t('Manage Keys')}
               <DropdownMenuShortcut>
@@ -393,9 +338,8 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
             </DropdownMenuItem>
           )}
 
-          {!isSubAccount && <DropdownMenuSeparator />}
-
           {/* Delete — 暂时隐藏，保留代码备用
+          {!isSubAccount && <DropdownMenuSeparator />}
           <DropdownMenuItem
             disabled={!canEditSensitive}
             onSelect={(e) => {
@@ -411,8 +355,8 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
             </DropdownMenuShortcut>
           </DropdownMenuItem>
           */}
-        </DropdownMenuContent>
-      </DropdownMenu>
+        </DataTableRowActionMenu>
+      )}
 
       {/* Delete confirm — 暂时隐藏，保留代码备用
       <ConfirmDialog

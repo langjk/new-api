@@ -98,7 +98,7 @@ afterEach(() => {
   vi.restoreAllMocks()
 })
 
-test('top-level supplier sees test, edit models, fetch models, and status toggle on a sub-account channel', async () => {
+test('top-level supplier sees direct test actions, edit models, sync logs, and status toggle without an overflow menu on a sub-account channel', async () => {
   const getSpy = vi.spyOn(api, 'get').mockResolvedValue({
     data: { success: true, message: '', time: 0.25 },
   })
@@ -106,7 +106,10 @@ test('top-level supplier sees test, edit models, fetch models, and status toggle
   const user = userEvent.setup()
 
   renderWithRouter(
-    <DataTableRowActions row={{ original: channel } as Row<Channel>} />
+    <>
+      <DataTableRowActions row={{ original: channel } as Row<Channel>} />
+      <ChannelsDialogs />
+    </>
   )
 
   expect(
@@ -121,6 +124,12 @@ test('top-level supplier sees test, edit models, fetch models, and status toggle
     '/usage-logs/sync?channelId=42'
   )
   expect(screen.getByRole('button', { name: 'Disable' })).toBeInTheDocument()
+  expect(
+    screen.getByRole('button', { name: 'Test Channel Connection' })
+  ).toBeInTheDocument()
+  expect(
+    screen.queryByRole('button', { name: 'Open menu' })
+  ).not.toBeInTheDocument()
 
   await user.click(screen.getByRole('button', { name: 'Test Connection' }))
   await vi.waitFor(() =>
@@ -130,25 +139,10 @@ test('top-level supplier sees test, edit models, fetch models, and status toggle
     )
   )
 
-  await user.click(screen.getByRole('button', { name: 'Open menu' }))
-  expect(
-    await screen.findByRole('menuitem', { name: 'Test Connection' })
-  ).toBeVisible()
-  expect(
-    await screen.findByRole('menuitem', { name: 'Fetch Models' })
-  ).toBeVisible()
-  expect(
-    screen.queryByRole('menuitem', { name: 'Query Balance' })
-  ).not.toBeInTheDocument()
-  expect(
-    screen.queryByRole('menuitem', { name: 'Upstream Updates' })
-  ).not.toBeInTheDocument()
-  expect(
-    screen.queryByRole('menuitem', { name: 'Copy Channel' })
-  ).not.toBeInTheDocument()
-  expect(
-    screen.queryByRole('menuitem', { name: 'Manage Keys' })
-  ).not.toBeInTheDocument()
+  await user.click(
+    screen.getByRole('button', { name: 'Test Channel Connection' })
+  )
+  expect(await screen.findByText('Test Channel Connection:')).toBeVisible()
 })
 
 test('top-level supplier edits only the model list of a sub-account channel through Edit Models dialog', async () => {
