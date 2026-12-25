@@ -82,7 +82,7 @@ func TestPluginLoginRoutesUseExpectedPermissions(t *testing.T) {
 
 func TestNewPluginRoutesRequireExplicitCredentialsAndBalanceTaskIsRootOnly(t *testing.T) {
 	setupRelayRouterTestDB(t)
-	require.NoError(t, model.DB.AutoMigrate(&model.UserAccessToken{}, &model.AuditLog{}, &model.SystemTask{}))
+	require.NoError(t, model.DB.AutoMigrate(&model.UserAccessToken{}, &model.UserAccessTokenRestriction{}, &model.AuditLog{}, &model.SystemTask{}))
 	require.NoError(t, model.DB.Create(&model.SystemTask{TaskID: "balance-private", Type: model.SystemTaskTypeChannelBalance,
 		Status: model.SystemTaskStatusFailed, Error: "private balance error"}).Error)
 	engine := gin.New()
@@ -195,7 +195,7 @@ func TestChannelKeyRouteRequiresStepUpVerification(t *testing.T) {
 		&model.TwoFA{},
 		&model.TwoFABackupCode{},
 		&model.PasskeyCredential{},
-		&model.UserAccessToken{},
+		&model.UserAccessToken{}, &model.UserAccessTokenRestriction{},
 		&model.AuditLog{},
 	))
 

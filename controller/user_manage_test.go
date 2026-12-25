@@ -69,7 +69,7 @@ func setupManageUserTestDB(t *testing.T) *gorm.DB {
 			}
 		}
 	})
-	require.NoError(t, db.AutoMigrate(&model.User{}, &model.UserSession{}, &model.CasbinRule{}, &model.AuthzRole{}, &model.AuthFlow{}, &model.TwoFA{}, &model.PasskeyCredential{}, &model.UserAccessToken{}, &model.UserOAuthBinding{}, &model.ExternalIdentityClaim{}))
+	require.NoError(t, db.AutoMigrate(&model.User{}, &model.UserSession{}, &model.CasbinRule{}, &model.AuthzRole{}, &model.AuthFlow{}, &model.TwoFA{}, &model.PasskeyCredential{}, &model.UserAccessToken{}, &model.UserAccessTokenRestriction{}, &model.UserOAuthBinding{}, &model.ExternalIdentityClaim{}))
 	require.NoError(t, logDB.AutoMigrate(&model.Log{}, &model.AuditLog{}))
 	versionQuery := "SELECT version()"
 	if dialect == "sqlite" {
@@ -738,4 +738,141 @@ func TestUpdateUserSettingKeepsWhatTheRequestLeavesOut(t *testing.T) {
 			}
 		})
 	}
+}
+
+// accessTokenRiskRequest runs one access token handler as identity.
+func accessTokenRiskRequest(handler gin.HandlerFunc, identity service.AuthIdentity, role int, method, id, body, proof string) *httptest.ResponseRecorder {
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(method, "/api/user/access_tokens", strings.NewReader(body))
+	c.Request.Header.Set("Content-Type", "application/json")
+	c.Request.Header.Set("X-Security-Proof", proof)
+	c.Params = gin.Params{{Key: "id", Value: id}}
+	c.Set("id", identity.UserID)
+	c.Set("role", role)
+	c.Set("session_id", identity.SessionID)
+	c.Set("auth_version", identity.UserAuthVersion)
+	c.Set("session_version", identity.SessionVersion)
+	handler(c)
+	return recorder
+}
+
+func TestAccessTokenRiskControlRevokesAndBlocksUntilLifted(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	db := setupManageUserTestDB(t)
+	legacy := "legacy-risk-token"
+	parent := model.User{Username: "risk-parent", Password: "password", Role: common.RoleAdminUser, Status: common.UserStatusEnabled, AuthVersion: 1, AffCode: "risk-p", AccessToken: &legacy}
+	require.NoError(t, db.Create(&parent).Error)
+	child := model.User{Username: "risk-child", Password: "password", Role: common.RoleAdminUser, Status: common.UserStatusEnabled, AuthVersion: 1, AffCode: "risk-c", ParentId: parent.Id}
+	require.NoError(t, db.Create(&child).Error)
+	now := time.Now().Unix()
+	newToken := func(userID int, hash string, expiresAt int64) *model.UserAccessToken {
+		return &model.UserAccessToken{UserId: userID, Name: hash, TokenHash: hash, Scopes: `["profile:read"]`, ExpiresAt: expiresAt, CreatedAt: now}
+	}
+	active, expired, childToken := newToken(parent.Id, "risk-active", 0), newToken(parent.Id, "risk-expired", now-30*24*3600), newToken(child.Id, "risk-child", 0)
+	require.NoError(t, model.CreateUserAccessToken(parent.Id, active, 20))
+	require.NoError(t, model.CreateUserAccessToken(parent.Id, expired, 20))
+	require.NoError(t, model.CreateUserAccessToken(child.Id, childToken, 20))
+	// A second migration must accept the stored rows.
+	require.NoError(t, db.AutoMigrate(&model.UserAccessToken{}, &model.UserAccessTokenRestriction{}))
+
+	target, body := strconv.Itoa(parent.Id), `{"reason":" probed admin routes "}`
+	root, proof := manageUserProof(t, db, service.VerificationOperation{Scope: service.VerificationScopeAdminUserManage, Context: []byte(fmt.Sprintf(`{"user_id":%d,"action":"revoke_access_tokens"}`, parent.Id))})
+	revoke := func(id, body, proof string) string {
+		return accessTokenRiskRequest(AdminRevokeAccessTokens, root, common.RoleRootUser, http.MethodPost, id, body, proof).Body.String()
+	}
+	assert.Contains(t, revoke(target, `{"reason":"  "}`, proof), `"success":false`, "a reason is required")
+	assert.Contains(t, revoke(target, body, ""), "SECURITY_PROOF_REQUIRED")
+	assert.Contains(t, revoke(strconv.Itoa(child.Id), body, proof), "SECURITY_PROOF_CONTEXT_MISMATCH", "the proof names one user")
+	assert.Contains(t, revoke(strconv.Itoa(root.UserID), body, proof), `"success":false`, "root is not a target")
+	response := revoke(target, body, proof)
+	require.Contains(t, response, `"revoked":3`, response)
+	assert.NotContains(t, revoke(target, body, proof), `"success":true`, "the proof is single use")
+
+	for _, id := range []int{active.Id, expired.Id} {
+		stored, err := model.GetUserAccessToken(parent.Id, id)
+		require.NoError(t, err)
+		assert.True(t, stored.Revoked())
+		assert.Equal(t, "probed admin routes", stored.RevokeReason)
+	}
+	var stored model.User
+	require.NoError(t, db.First(&stored, parent.Id).Error)
+	assert.Empty(t, stored.GetAccessToken(), "the legacy token is revoked too")
+	assert.ErrorIs(t, model.ValidateAccessTokenIdentity(model.AuthSessionIdentity{
+		UserID: parent.Id, UserAuthVersion: 1, SessionID: model.AccessTokenSessionID(active.Id), SessionVersion: model.AccessTokenSessionVersion,
+	}), model.ErrUserSessionInactive)
+
+	// The owner sees the reason and can neither hide it nor get around it.
+	owner := service.AuthIdentity{UserID: parent.Id, UserAuthVersion: 1, SessionID: "owner-session", SessionVersion: 1}
+	activeID := strconv.Itoa(active.Id)
+	listed := accessTokenRiskRequest(ListAccessTokens, owner, common.RoleAdminUser, http.MethodGet, "", "", "").Body.String()
+	assert.Contains(t, listed, `"restriction":{"reason":"probed admin routes"`)
+	assert.Contains(t, listed, `"revoke_reason":"probed admin routes"`)
+	assert.Contains(t, accessTokenRiskRequest(CreateAccessToken, owner, common.RoleAdminUser, http.MethodPost, "", `{}`, "").Body.String(), "ACCESS_TOKEN_RESTRICTED")
+	assert.Contains(t, accessTokenRiskRequest(UpdateAccessToken, owner, common.RoleAdminUser, http.MethodPatch, activeID, `{"name":"renamed"}`, "").Body.String(), "ACCESS_TOKEN_REVOKED")
+	assert.Contains(t, accessTokenRiskRequest(DeleteAccessToken, owner, common.RoleAdminUser, http.MethodDelete, activeID, "", "").Body.String(), "ACCESS_TOKEN_REVOKED")
+	assert.ErrorIs(t, model.CreateUserAccessToken(parent.Id, newToken(parent.Id, "risk-new", 0), 20), model.ErrAccessTokenRestricted)
+	_, err := model.DeleteUserAccessToken(parent.Id, active.Id)
+	assert.ErrorIs(t, err, model.ErrAccessTokenRevoked)
+	require.NoError(t, model.DeleteExpiredUserAccessTokens(now))
+	_, err = model.GetUserAccessToken(parent.Id, expired.Id)
+	assert.NoError(t, err, "cleanup keeps revoked tokens")
+
+	// A sub-account keeps its tokens but cannot stand in for its parent.
+	assert.ErrorIs(t, model.CreateUserAccessToken(child.Id, newToken(child.Id, "risk-child-new", 0), 20), model.ErrAccessTokenRestricted)
+	_, err = model.UpdateUserAccessToken(child.Id, childToken.Id, "child", []string{"profile:write"})
+	assert.ErrorIs(t, err, model.ErrAccessTokenRestricted)
+	renamed, err := model.UpdateUserAccessToken(child.Id, childToken.Id, "child renamed", nil)
+	require.NoError(t, err)
+	assert.Equal(t, "child renamed", renamed.Name)
+
+	binding, err := service.BindVerificationOperation(service.VerificationOperation{Scope: service.VerificationScopeAdminUserManage, Context: []byte(fmt.Sprintf(`{"user_id":%d,"action":"allow_access_tokens"}`, parent.Id))})
+	require.NoError(t, err)
+	allowProof, _, err := service.IssueSecurityProof(root, service.VerificationMethodPassword, binding)
+	require.NoError(t, err)
+	assert.Contains(t, accessTokenRiskRequest(AdminLiftAccessTokenRestriction, root, common.RoleRootUser, http.MethodDelete, target, "", allowProof).Body.String(), `"success":true`)
+	require.NoError(t, model.CreateUserAccessToken(parent.Id, newToken(parent.Id, "risk-after", 0), 20))
+	stillRevoked, err := model.GetUserAccessToken(parent.Id, active.Id)
+	require.NoError(t, err)
+	assert.True(t, stillRevoked.Revoked(), "lifting the restriction revives nothing")
+	_, err = model.DeleteUserAccessToken(parent.Id, active.Id)
+	assert.NoError(t, err)
+
+	var actions []string
+	require.NoError(t, model.LOG_DB.Model(&model.AuditLog{}).Where("action LIKE ?", "user.access_token%").Order("id").Pluck("action", &actions).Error)
+	assert.Equal(t, []string{"user.access_token_revoke", "user.access_token_allow"}, actions)
+}
+
+func TestLoginThrottleStopsGuessingWithoutLockingOutTheOwner(t *testing.T) {
+	db := setupManageUserTestDB(t)
+	accountLoginFailuresMu.Lock()
+	previous := accountLoginFailures
+	accountLoginFailures = make(map[string]*accountLoginFailureWindow)
+	accountLoginFailuresMu.Unlock()
+	t.Cleanup(func() {
+		accountLoginFailuresMu.Lock()
+		accountLoginFailures = previous
+		accountLoginFailuresMu.Unlock()
+	})
+	owner := model.User{Username: "root-owner", Password: "password", Role: common.RoleRootUser, Status: common.UserStatusEnabled, AuthVersion: 1, AffCode: "owner"}
+	require.NoError(t, db.Create(&owner).Error)
+	require.NoError(t, db.Create(&model.UserSession{SID: "owner-session", UserID: owner.Id, Version: 1, UserAuthVersion: 1, Status: model.UserSessionStatusActive, RefreshHash: "hash", LoginMethod: "password", IP: "203.0.113.7", ExpiresAt: time.Now().Unix() + 3600}).Error)
+
+	fail := func(ip string, times int) {
+		for range times {
+			recordLoginFailure("Root-Owner ", ip)
+		}
+	}
+	fail("198.51.100.1", networkLoginMaxFailures)
+	assert.True(t, isLoginThrottled("root-owner", "198.51.100.1"), "the guessing address is blocked")
+	assert.False(t, isLoginThrottled("root-owner", "198.51.100.2"), "other addresses are not")
+	fail("2001:db8:1:2::1", networkLoginMaxFailures)
+	assert.True(t, isLoginThrottled("root-owner", "2001:db8:1:2:ffff::9"), "an IPv6 host cannot rotate inside its /64")
+
+	for i := range accountLoginMaxFailures {
+		fail(fmt.Sprintf("192.0.2.%d", i), 1)
+	}
+	assert.True(t, isLoginThrottled("root-owner", "198.51.100.200"), "distributed guessing blocks unknown addresses")
+	assert.False(t, isLoginThrottled("root-owner", "203.0.113.7"), "the owner's address still works")
+	assert.False(t, isLoginThrottled("someone-else", "198.51.100.200"))
 }

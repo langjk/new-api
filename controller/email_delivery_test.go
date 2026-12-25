@@ -258,7 +258,7 @@ func TestPasswordResetUsesStoredEmailAndSingleUseToken(t *testing.T) {
 	require.NoError(t, i18n.Init())
 	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
 	require.NoError(t, err)
-	require.NoError(t, db.AutoMigrate(&model.User{}, &model.UserSession{}, &model.UserAccessToken{}))
+	require.NoError(t, db.AutoMigrate(&model.User{}, &model.UserSession{}, &model.UserAccessToken{}, &model.UserAccessTokenRestriction{}))
 	previousDB, previousRedis, previousServerAddress, previousValidMinutes := model.DB, common.RedisEnabled, system_setting.ServerAddress, common.VerificationValidMinutes
 	model.DB, common.RedisEnabled, system_setting.ServerAddress = db, false, "https://gateway.example"
 	t.Cleanup(func() {

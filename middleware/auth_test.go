@@ -33,7 +33,7 @@ func setupDashboardAuthMiddlewareTest(t *testing.T) {
 	previousSecret := common.SessionSecret
 	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
 	require.NoError(t, err)
-	require.NoError(t, db.AutoMigrate(&model.User{}, &model.UserSession{}, &model.AuditLog{}, &model.UserAccessToken{}, &model.Option{}))
+	require.NoError(t, db.AutoMigrate(&model.User{}, &model.UserSession{}, &model.AuditLog{}, &model.UserAccessToken{}, &model.UserAccessTokenRestriction{}, &model.Option{}))
 	model.DB = db
 	model.LOG_DB = db
 	common.SetMainDatabaseType(common.DatabaseTypeSQLite)
@@ -585,6 +585,10 @@ func TestUserAuthAppliesAccessTokenRouteRules(t *testing.T) {
 	channel, _ := createMiddlewareScopedToken(t, admin.Id, time.Now().Unix()+3600, "channel:read")
 	usage, _ := createMiddlewareScopedToken(t, admin.Id, 0, "usage:read")
 	expired, _ := createMiddlewareScopedToken(t, admin.Id, time.Now().Unix()-1, "profile:read")
+	// Revocation wins over expiry, so the holder learns the actual reason.
+	revoked, _ := createMiddlewareScopedToken(t, admin.Id, time.Now().Unix()-1, "profile:read")
+	require.NoError(t, model.DB.Model(&model.UserAccessToken{}).Where("token_hash = ?", model.AccessTokenFingerprint(revoked)).
+		Updates(map[string]any{"revoked_at": time.Now().Unix(), "revoke_reason": "probed admin routes"}).Error)
 
 	ok := func(c *gin.Context) { c.JSON(http.StatusOK, gin.H{"id": c.GetInt("id")}) }
 	router := gin.New()
@@ -608,6 +612,7 @@ func TestUserAuthAppliesAccessTokenRouteRules(t *testing.T) {
 		{name: "permission route with its scope", path: "/api/channel/", token: channel, status: http.StatusOK},
 		{name: "permission route without its scope", path: "/api/channel/", token: profile, status: http.StatusForbidden, code: "ACCESS_TOKEN_SCOPE_DENIED", reason: "scope_denied"},
 		{name: "expired token", path: "/api/user/self", token: expired, status: http.StatusUnauthorized, code: "ACCESS_TOKEN_EXPIRED", reason: "expired"},
+		{name: "revoked token", path: "/api/user/self", token: revoked, status: http.StatusUnauthorized, code: "ACCESS_TOKEN_REVOKED", reason: "revoked"},
 		{name: "legacy token before the deadline", path: "/api/user/self", token: legacy, status: http.StatusOK},
 		{name: "legacy token on a session route", path: "/api/user/access_tokens", token: legacy, status: http.StatusForbidden, code: "AUTH_SESSION_REQUIRED", reason: "session_required"},
 	} {
@@ -633,6 +638,8 @@ func TestUserAuthAppliesAccessTokenRouteRules(t *testing.T) {
 			}
 		})
 	}
+
+	assert.Contains(t, middlewareBearerRequest(router, "/api/user/self", revoked).Body.String(), "probed admin routes")
 
 	// The token grant never widens the account: revoking the Casbin permission
 	// rejects a token that still carries the scope.

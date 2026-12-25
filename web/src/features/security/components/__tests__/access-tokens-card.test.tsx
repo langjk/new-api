@@ -80,6 +80,8 @@ function tokenItem(overrides: Partial<AccessTokenItem>): AccessTokenItem {
     last_used_at: 0,
     last_used_ip: '',
     created_at: NOW - 60,
+    revoked_at: 0,
+    revoke_reason: '',
     ...overrides,
   }
 }
@@ -127,7 +129,7 @@ beforeEach(() => {
     setItem: () => undefined,
     removeItem: () => undefined,
   })
-  list = { items: [], legacy: null }
+  list = { items: [], legacy: null, restriction: null }
   listFailure = null
   catalogGate = Promise.resolve()
   vi.spyOn(api, 'get').mockImplementation(
@@ -233,6 +235,7 @@ describe('access tokens card', () => {
         }),
       ],
       legacy: null,
+      restriction: null,
     }
     renderCard()
     expect(await screen.findByText('nightly export')).toBeVisible()
@@ -248,8 +251,36 @@ describe('access tokens card', () => {
     ).toBeEnabled()
   })
 
+  it('shows the risk control reason and blocks changes while restricted', async () => {
+    list = {
+      items: [
+        tokenItem({
+          name: 'revoked bot',
+          revoked_at: NOW - 60,
+          revoke_reason: 'Probed admin routes',
+        }),
+      ],
+      legacy: null,
+      restriction: { reason: 'Account under review', created_at: NOW - 60 },
+    }
+    renderCard()
+    expect(await screen.findByText('Revoked by risk control')).toBeVisible()
+    expect(screen.getByText('Reason: Probed admin routes')).toBeVisible()
+    expect(screen.getByRole('alert')).toHaveTextContent('Account under review')
+    expect(
+      screen.getByRole('button', { name: 'Create access token' })
+    ).toBeDisabled()
+    await userEvent.click(screen.getByRole('button', { name: 'Open menu' }))
+    for (const name of ['Edit', 'Delete']) {
+      expect(await screen.findByRole('menuitem', { name })).toHaveAttribute(
+        'aria-disabled',
+        'true'
+      )
+    }
+  })
+
   it('disables Edit while the permission catalog is loading or failed to load', async () => {
-    list = { items: [tokenItem({ id: 7 })], legacy: null }
+    list = { items: [tokenItem({ id: 7 })], legacy: null, restriction: null }
     let failCatalog!: (error: Error) => void
     catalogGate = new Promise((_, reject) => {
       failCatalog = reject
@@ -280,6 +311,7 @@ describe('access tokens card', () => {
   it('shows the legacy stop date and offers revocation and records for it', async () => {
     list = {
       items: [],
+      restriction: null,
       legacy: {
         token_hint: 'Zz99',
         token_ref: 'b'.repeat(64),
@@ -344,6 +376,7 @@ describe('access tokens card', () => {
         tokenItem({ id: index + 1, name: `token ${index + 1}` })
       ),
       legacy: null,
+      restriction: null,
     }
     renderCard()
     expect(await screen.findByText('token 20')).toBeVisible()
@@ -368,7 +401,7 @@ describe('access tokens card', () => {
   })
 
   it('revokes a token after confirmation with a proof bound to that token', async () => {
-    list = { items: [tokenItem({ id: 7 })], legacy: null }
+    list = { items: [tokenItem({ id: 7 })], legacy: null, restriction: null }
     renderCard()
     const user = userEvent.setup()
     await openRevoke(user)
@@ -392,7 +425,7 @@ describe('access tokens card', () => {
   })
 
   it('does not revoke when identity verification is cancelled', async () => {
-    list = { items: [tokenItem({ id: 7 })], legacy: null }
+    list = { items: [tokenItem({ id: 7 })], legacy: null, restriction: null }
     renderCard()
     const user = userEvent.setup()
     await openRevoke(user)
@@ -411,6 +444,7 @@ describe('access tokens card', () => {
   it('revokes the legacy token with a proof bound to the legacy token', async () => {
     list = {
       items: [],
+      restriction: null,
       legacy: {
         token_hint: 'Zz99',
         token_ref: 'b'.repeat(64),
@@ -447,7 +481,7 @@ describe('access tokens card', () => {
   })
 
   it('aborts a revocation when the active account changes', async () => {
-    list = { items: [tokenItem({ id: 7 })], legacy: null }
+    list = { items: [tokenItem({ id: 7 })], legacy: null, restriction: null }
     let complete!: (value: { data: { success: boolean; data: null } }) => void
     const pending = new Promise<{ data: { success: boolean; data: null } }>(
       (resolve) => {
@@ -478,7 +512,7 @@ describe('access tokens card', () => {
   })
 
   it('renames a token without identity verification and blocks a second save while it runs', async () => {
-    list = { items: [tokenItem({ id: 7 })], legacy: null }
+    list = { items: [tokenItem({ id: 7 })], legacy: null, restriction: null }
     let complete!: () => void
     const saved = new Promise<{
       data: { success: boolean; data: AccessTokenItem }
@@ -518,7 +552,7 @@ describe('access tokens card', () => {
   })
 
   it('saves a permission change with a proof bound to the token and the new grant', async () => {
-    list = { items: [tokenItem({ id: 7 })], legacy: null }
+    list = { items: [tokenItem({ id: 7 })], legacy: null, restriction: null }
     const scopes = ['tokens:read', 'tokens:write']
     const patch = mockPatch(tokenItem({ id: 7, scopes }))
     renderCard()
@@ -558,7 +592,7 @@ describe('access tokens card', () => {
   })
 
   it('keeps the edited permissions and saves nothing when verification is cancelled', async () => {
-    list = { items: [tokenItem({ id: 7 })], legacy: null }
+    list = { items: [tokenItem({ id: 7 })], legacy: null, restriction: null }
     const patch = mockPatch(tokenItem({ id: 7 }))
     renderCard()
     const user = userEvent.setup()
@@ -579,6 +613,7 @@ describe('access tokens card', () => {
     list = {
       items: [tokenItem({ id: 7, scopes: ['retired:write'] })],
       legacy: null,
+      restriction: null,
     }
     const patch = mockPatch(tokenItem({ id: 7, name: 'renamed' }))
     renderCard()
@@ -591,6 +626,7 @@ describe('access tokens card', () => {
     list = {
       items: [tokenItem({ id: 7, name: 'renamed', scopes: ['retired:write'] })],
       legacy: null,
+      restriction: null,
     }
     await user.click(within(dialog).getByRole('button', { name: 'Save' }))
     await waitFor(() =>
@@ -623,7 +659,7 @@ describe('access tokens card', () => {
   })
 
   it('does not save a change that removes every permission', async () => {
-    list = { items: [tokenItem({ id: 7 })], legacy: null }
+    list = { items: [tokenItem({ id: 7 })], legacy: null, restriction: null }
     const patch = mockPatch(tokenItem({ id: 7 }))
     renderCard()
     const user = userEvent.setup()
@@ -641,6 +677,7 @@ describe('access tokens card', () => {
     list = {
       items: [tokenItem({ id: 7, token_ref: 'c'.repeat(64) })],
       legacy: null,
+      restriction: null,
     }
     renderCard()
     const user = userEvent.setup()

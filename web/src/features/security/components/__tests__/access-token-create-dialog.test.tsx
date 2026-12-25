@@ -123,7 +123,7 @@ beforeEach(() => {
     max_tokens: 20,
     default_expiry_days: 30,
   }
-  list = { items: [], legacy: null }
+  list = { items: [], legacy: null, restriction: null }
   vi.spyOn(api, 'get').mockImplementation(
     async (url, config?: ApiRequestConfig) => {
       if (url === '/api/verify/methods') {

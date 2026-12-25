@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"net/http"
 	"net/mail"
+	"net/netip"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -55,7 +57,8 @@ func GetPasswordEncryptionKey(c *gin.Context) {
 }
 
 const (
-	accountLoginMaxFailures = 10
+	networkLoginMaxFailures = 10
+	accountLoginMaxFailures = 100
 	accountLoginWindow      = 15 * time.Minute
 	accountLoginMaxEntries  = 10000
 )
@@ -70,33 +73,82 @@ var (
 	accountLoginFailures   = make(map[string]*accountLoginFailureWindow)
 )
 
-func normalizeLoginAccountKey(username string) string {
-	return strings.ToLower(strings.TrimSpace(username))
+// loginClientNetwork groups the addresses one client can use: an IPv4 address,
+// or the /64 of an IPv6 address.
+func loginClientNetwork(clientIP string) string {
+	addr, err := netip.ParseAddr(clientIP)
+	if err != nil {
+		return clientIP
+	}
+	addr = addr.Unmap().WithZone("")
+	if addr.Is6() {
+		if prefix, err := addr.Prefix(64); err == nil {
+			return prefix.String()
+		}
+	}
+	return addr.String()
 }
 
-func isAccountLoginThrottled(accountKey string) bool {
-	if accountKey == "" {
+// loginFailureKeys returns the counter of the account from one network and the
+// counter of the account from everywhere.
+func loginFailureKeys(username, clientIP string) (networkKey, accountKey string) {
+	account := strings.ToLower(strings.TrimSpace(username))
+	if account == "" {
+		return "", ""
+	}
+	return loginClientNetwork(clientIP) + "|" + account, "|" + account
+}
+
+// isLoginThrottled limits password guessing without letting strangers lock the
+// owner out (OWASP ASVS 5.0 6.1.1, 6.3.1). A network is blocked after its own
+// failures. Guessing spread over many networks blocks the account only for
+// networks that hold no recent login session of it.
+func isLoginThrottled(username, clientIP string) bool {
+	networkKey, accountKey := loginFailureKeys(username, clientIP)
+	if loginFailureCount(networkKey) >= networkLoginMaxFailures {
+		return true
+	}
+	if loginFailureCount(accountKey) < accountLoginMaxFailures {
 		return false
+	}
+	ips, err := model.ListLoginSessionIPs(username)
+	if err != nil {
+		common.SysError(common.LogText("failed to read login session networks: %s", err.Error()))
+		return true
+	}
+	network := loginClientNetwork(clientIP)
+	return !slices.ContainsFunc(ips, func(ip string) bool { return loginClientNetwork(ip) == network })
+}
+
+func recordLoginFailure(username, clientIP string) {
+	networkKey, accountKey := loginFailureKeys(username, clientIP)
+	recordAccountLoginFailure(networkKey)
+	recordAccountLoginFailure(accountKey)
+}
+
+func loginFailureCount(accountKey string) int {
+	if accountKey == "" {
+		return 0
 	}
 	if common.RedisEnabled {
 		val, err := common.RedisGet("login:fail:" + accountKey)
-		if err == nil && common.String2Int(val) >= accountLoginMaxFailures {
-			return true
+		if err != nil {
+			return 0
 		}
-		return false
+		return common.String2Int(val)
 	}
 	now := time.Now()
 	accountLoginFailuresMu.Lock()
 	defer accountLoginFailuresMu.Unlock()
 	w, ok := accountLoginFailures[accountKey]
 	if !ok {
-		return false
+		return 0
 	}
 	if !now.Before(w.expiresAt) {
 		delete(accountLoginFailures, accountKey)
-		return false
+		return 0
 	}
-	return w.count >= accountLoginMaxFailures
+	return w.count
 }
 
 func recordAccountLoginFailure(accountKey string) {
@@ -120,6 +172,13 @@ func recordAccountLoginFailure(accountKey string) {
 		for k, w := range accountLoginFailures {
 			if !now.Before(w.expiresAt) {
 				delete(accountLoginFailures, k)
+			}
+		}
+		// Still full of live windows: drop one so the map stays bounded.
+		if _, tracked := accountLoginFailures[accountKey]; !tracked && len(accountLoginFailures) >= accountLoginMaxEntries {
+			for k := range accountLoginFailures {
+				delete(accountLoginFailures, k)
+				break
 			}
 		}
 	}
@@ -160,8 +219,7 @@ func Login(c *gin.Context) {
 	}
 	username := loginRequest.Username
 	password := loginRequest.Password
-	accountKey := normalizeLoginAccountKey(username)
-	if accountKey != "" && isAccountLoginThrottled(accountKey) {
+	if isLoginThrottled(username, c.ClientIP()) {
 		recordSecurityFailureAudit(c, 0, 0, "", model.AuditCategoryLogin, "login.failed", http.StatusOK, map[string]any{
 			"method":             "password",
 			"attempted_username": truncateAuditIdentifier(username, 64),
@@ -177,7 +235,7 @@ func Login(c *gin.Context) {
 		}
 		password, err = common.DecryptPassword(loginRequest.PasswordEncrypted, loginRequest.EncryptionKeyID)
 		if err != nil {
-			recordAccountLoginFailure(accountKey)
+			recordLoginFailure(username, c.ClientIP())
 			recordSecurityFailureAudit(c, 0, 0, "", model.AuditCategoryLogin, "login.failed", http.StatusOK, map[string]any{
 				"method":             "password",
 				"attempted_username": truncateAuditIdentifier(username, 64),
@@ -204,7 +262,7 @@ func Login(c *gin.Context) {
 		case errors.Is(err, model.ErrUserEmptyCredentials):
 			common.ApiErrorT(c, "Invalid parameters")
 		default:
-			recordAccountLoginFailure(accountKey)
+			recordLoginFailure(username, c.ClientIP())
 			recordSecurityFailureAudit(c, 0, 0, "", model.AuditCategoryLogin, "login.failed", http.StatusOK, map[string]any{
 				"method":             "password",
 				"attempted_username": truncateAuditIdentifier(username, 64),
@@ -214,8 +272,11 @@ func Login(c *gin.Context) {
 		}
 		return
 	}
-	clearAccountLoginFailures(accountKey)
-	clearAccountLoginFailures(normalizeLoginAccountKey(user.Username))
+	// Only this network's counters: a login must not reset the limit for others.
+	for _, name := range []string{username, user.Username} {
+		networkKey, _ := loginFailureKeys(name, c.ClientIP())
+		clearAccountLoginFailures(networkKey)
+	}
 
 	active, parentErr := model.SubAccountActiveForRole(user.Id, user.Role)
 	if parentErr != nil {

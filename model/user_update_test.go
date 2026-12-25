@@ -747,7 +747,7 @@ func TestSecurityHardeningTOTPReplayPATRevocationAndCustomOAuth(t *testing.T) {
 
 	t.Run("password reset revokes PATs, legacy access_token, and enforces must_change_password", func(t *testing.T) {
 		setupUserUpdateTestState(t)
-		require.NoError(t, DB.AutoMigrate(&User{}, &UserSession{}, &UserAccessToken{}))
+		require.NoError(t, DB.AutoMigrate(&User{}, &UserSession{}, &UserAccessToken{}, &UserAccessTokenRestriction{}))
 		legacy := "legacy-tok-1"
 		user := User{
 			Username:    "pat-revoke-user",

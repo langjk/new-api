@@ -25,6 +25,7 @@ import {
   ArrowUp,
   ArrowDown,
   KeyRound,
+  KeySquare,
   ShieldAlert,
   Link2,
   CreditCard,
@@ -60,6 +61,7 @@ import {
 } from '../constants'
 import { getUserActionMessage } from '../lib'
 import type { User } from '../types'
+import { UserAccessTokensDialog } from './dialogs/user-access-tokens-dialog'
 import { UserBindingDialog } from './dialogs/user-binding-dialog'
 import { useUsers } from './users-provider'
 
@@ -87,6 +89,7 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
   const [resetPasskeyOpen, setResetPasskeyOpen] = useState(false)
   const [resetTwoFAOpen, setResetTwoFAOpen] = useState(false)
   const [bindingDialogOpen, setBindingDialogOpen] = useState(false)
+  const [accessTokensOpen, setAccessTokensOpen] = useState(false)
   const [subscriptionsDialogOpen, setSubscriptionsDialogOpen] = useState(false)
 
   const handleEdit = () => {
@@ -266,6 +269,19 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
         <DropdownMenuItem
           onSelect={(event) => {
             event.preventDefault()
+            setAccessTokensOpen(true)
+          }}
+          disabled={isRoot}
+        >
+          {t('Manage access tokens')}
+          <DropdownMenuShortcut>
+            <KeySquare size={16} />
+          </DropdownMenuShortcut>
+        </DropdownMenuItem>
+
+        <DropdownMenuItem
+          onSelect={(event) => {
+            event.preventDefault()
             setSubscriptionsDialogOpen(true)
           }}
         >
@@ -346,6 +362,12 @@ export function DataTableRowActions({ row }: DataTableRowActionsProps) {
         onOpenChange={setBindingDialogOpen}
         userId={user.id}
         onUnbindSuccess={triggerRefresh}
+      />
+
+      <UserAccessTokensDialog
+        open={accessTokensOpen}
+        onOpenChange={setAccessTokensOpen}
+        user={user}
       />
 
       <UserSubscriptionsDialog

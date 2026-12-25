@@ -830,7 +830,7 @@
       "get": {
         "summary": "获取用户分组列表",
         "deprecated": false,
-        "description": "🔓 无需鉴权",
+        "description": "🔐 需要登录（User权限）",
         "tags": [
           "用户登陆注册"
         ],

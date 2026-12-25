@@ -12,6 +12,7 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/gin-gonic/gin"
+	"gorm.io/gorm"
 )
 
 // accessTokenMinLifetimeSecs is the shortest expiry a new access token may have.
@@ -56,6 +57,34 @@ func normalizeAccessTokenName(name string) (string, bool) {
 	return name, count > 0 && count <= 64
 }
 
+// writeAccessTokenChangeError answers a failed change to an access token.
+func writeAccessTokenChangeError(c *gin.Context, err error) {
+	switch {
+	case errors.Is(err, model.ErrAccessTokenNotFound):
+		writeAccessTokenError(c, http.StatusNotFound, "ACCESS_TOKEN_NOT_FOUND", model.ErrAccessTokenNotFound.Error())
+	case errors.Is(err, model.ErrAccessTokenRevoked):
+		writeAccessTokenError(c, http.StatusForbidden, "ACCESS_TOKEN_REVOKED", "This access token was revoked by risk control and cannot be changed")
+	case errors.Is(err, model.ErrAccessTokenRestricted):
+		writeAccessTokenError(c, http.StatusForbidden, "ACCESS_TOKEN_RESTRICTED", "Access tokens are restricted for this account. Contact the administrator")
+	default:
+		writeSecurityOperationError(c, err)
+	}
+}
+
+// checkAccessTokenRestriction answers and returns false while the account may
+// not create tokens or change grants, before any proof is consumed.
+func checkAccessTokenRestriction(c *gin.Context, userID int) bool {
+	restriction, err := model.GetAccessTokenRestriction(userID)
+	if err == nil && restriction != nil {
+		err = model.ErrAccessTokenRestricted
+	}
+	if err != nil {
+		writeAccessTokenChangeError(c, err)
+		return false
+	}
+	return true
+}
+
 func ListAccessTokens(c *gin.Context) {
 	identity, ok := requireBrowserSession(c)
 	if !ok {
@@ -88,7 +117,12 @@ func ListAccessTokens(c *gin.Context) {
 			}
 		}
 	}
-	common.ApiSuccess(c, gin.H{"items": items, "legacy": legacy})
+	restriction, err := model.GetAccessTokenRestriction(identity.UserID)
+	if err != nil {
+		writeSecurityOperationError(c, err)
+		return
+	}
+	common.ApiSuccess(c, gin.H{"items": items, "legacy": legacy, "restriction": restriction})
 }
 
 func GetAccessTokenCatalog(c *gin.Context) {
@@ -117,6 +151,9 @@ func GetAccessTokenScopes(c *gin.Context) {
 func CreateAccessToken(c *gin.Context) {
 	identity, ok := requireBrowserSession(c)
 	if !ok {
+		return
+	}
+	if !checkAccessTokenRestriction(c, identity.UserID) {
 		return
 	}
 	twoFAEnabled, err := model.IsTwoFAEnabled(identity.UserID)
@@ -182,7 +219,7 @@ func CreateAccessToken(c *gin.Context) {
 			writeAccessTokenError(c, http.StatusBadRequest, "ACCESS_TOKEN_LIMIT", "You can create at most {{count}} access tokens", map[string]any{"count": service.AccessTokenMaxPerUser})
 			return
 		}
-		writeSecurityOperationError(c, err)
+		writeAccessTokenChangeError(c, err)
 		return
 	}
 	recordUserSecurityAudit(c, identity.UserID, "access_token.generate", map[string]any{
@@ -220,6 +257,9 @@ func UpdateAccessToken(c *gin.Context) {
 	var scopes []string
 	var previous *model.UserAccessToken
 	if req.Scopes != nil {
+		if !checkAccessTokenRestriction(c, identity.UserID) {
+			return
+		}
 		twoFAEnabled, err := model.IsTwoFAEnabled(identity.UserID)
 		if err != nil {
 			writeSecurityOperationError(c, err)
@@ -257,12 +297,8 @@ func UpdateAccessToken(c *gin.Context) {
 		}
 	}
 	token, err := model.UpdateUserAccessToken(identity.UserID, id, name, scopes)
-	if errors.Is(err, model.ErrAccessTokenNotFound) {
-		writeAccessTokenError(c, http.StatusNotFound, "ACCESS_TOKEN_NOT_FOUND", model.ErrAccessTokenNotFound.Error())
-		return
-	}
 	if err != nil {
-		writeSecurityOperationError(c, err)
+		writeAccessTokenChangeError(c, err)
 		return
 	}
 	if previous == nil {
@@ -292,13 +328,20 @@ func DeleteAccessToken(c *gin.Context) {
 		writeAccessTokenError(c, http.StatusNotFound, "ACCESS_TOKEN_NOT_FOUND", model.ErrAccessTokenNotFound.Error())
 		return
 	}
-	if _, err := model.GetUserAccessToken(identity.UserID, id); err != nil {
-		if errors.Is(err, model.ErrAccessTokenNotFound) {
-			writeAccessTokenError(c, http.StatusNotFound, "ACCESS_TOKEN_NOT_FOUND", model.ErrAccessTokenNotFound.Error())
+	existing, err := model.GetUserAccessToken(identity.UserID, id)
+	if err != nil {
+		writeAccessTokenChangeError(c, err)
+		return
+	}
+	if existing.Revoked() {
+		restriction, err := model.GetAccessTokenRestriction(identity.UserID)
+		if err == nil && restriction != nil {
+			err = model.ErrAccessTokenRevoked
+		}
+		if err != nil {
+			writeAccessTokenChangeError(c, err)
 			return
 		}
-		writeSecurityOperationError(c, err)
-		return
 	}
 	proofContext, err := common.Marshal(service.AccessTokenRevokeContext{TokenID: id})
 	if err != nil {
@@ -309,12 +352,8 @@ func DeleteAccessToken(c *gin.Context) {
 		return
 	}
 	token, err := model.DeleteUserAccessToken(identity.UserID, id)
-	if errors.Is(err, model.ErrAccessTokenNotFound) {
-		writeAccessTokenError(c, http.StatusNotFound, "ACCESS_TOKEN_NOT_FOUND", model.ErrAccessTokenNotFound.Error())
-		return
-	}
 	if err != nil {
-		writeSecurityOperationError(c, err)
+		writeAccessTokenChangeError(c, err)
 		return
 	}
 	recordUserSecurityAudit(c, identity.UserID, "access_token.revoke", map[string]any{"token_id": token.Id, "name": token.Name, "token_ref": token.TokenHash})
@@ -356,6 +395,115 @@ func RevokeLegacyAccessToken(c *gin.Context) {
 	}
 	if ref != "" {
 		recordUserSecurityAudit(c, identity.UserID, "access_token.revoke", map[string]any{"legacy": true, "token_ref": ref})
+	}
+	common.ApiSuccess(c, nil)
+}
+
+// loadAccessTokenTarget resolves the :id user of a root access token action.
+// Root accounts manage their own tokens.
+func loadAccessTokenTarget(c *gin.Context) *model.User {
+	id, err := strconv.Atoi(c.Param("id"))
+	if err != nil || id <= 0 {
+		common.ApiErrorT(c, "Invalid parameters")
+		return nil
+	}
+	user, err := model.GetUserById(id, false)
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			common.ApiErrorT(c, "User does not exist")
+			return nil
+		}
+		common.ApiError(c, err)
+		return nil
+	}
+	if user.Role >= common.RoleRootUser || !canManageTargetRole(c.GetInt("role"), user.Role) {
+		common.ApiErrorT(c, "No permission to update users of same or higher permission level")
+		return nil
+	}
+	return user
+}
+
+// AdminListAccessTokens shows root a user's access tokens, never their values.
+func AdminListAccessTokens(c *gin.Context) {
+	user := loadAccessTokenTarget(c)
+	if user == nil {
+		return
+	}
+	tokens, err := model.ListUserAccessTokens(user.Id)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	restriction, err := model.GetAccessTokenRestriction(user.Id)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	items := make([]accessTokenItem, 0, len(tokens))
+	for i := range tokens {
+		items = append(items, newAccessTokenItem(&tokens[i]))
+	}
+	common.ApiSuccess(c, gin.H{
+		"items":       items,
+		"restriction": restriction,
+		// Lifting the user's own restriction does not lift the parent's.
+		"inherited": restriction != nil && restriction.UserId != user.Id,
+	})
+}
+
+// AdminRevokeAccessTokens revokes every access token of a user for risk
+// control and blocks new ones. The user sees the reason.
+func AdminRevokeAccessTokens(c *gin.Context) {
+	user := loadAccessTokenTarget(c)
+	if user == nil {
+		return
+	}
+	var req struct {
+		Reason string `json:"reason"`
+	}
+	if err := common.DecodeJson(c.Request.Body, &req); err != nil {
+		common.ApiErrorT(c, "Invalid parameters")
+		return
+	}
+	reason := strings.TrimSpace(req.Reason)
+	if count := utf8.RuneCountInString(reason); count == 0 || count > 200 {
+		common.ApiErrorT(c, "The reason must be 1 to 200 characters")
+		return
+	}
+	authorization := requireAdminUserProof(c, service.VerificationScopeAdminUserManage, service.AdminUserManageContext{UserID: user.Id, Action: service.AdminUserActionRevokeAccessTokens})
+	if authorization == nil {
+		return
+	}
+	count, err := model.RestrictUserAccessTokens(user.Id, c.GetInt("id"), reason)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	recordManageAuditFor(c, user.Id, "user.access_token_revoke", map[string]any{
+		"username": user.Username, "id": user.Id, "count": count, "reason": reason, "verification_method": authorization.Method,
+	})
+	common.ApiSuccess(c, gin.H{"revoked": count})
+}
+
+// AdminLiftAccessTokenRestriction lets a user create access tokens again.
+func AdminLiftAccessTokenRestriction(c *gin.Context) {
+	user := loadAccessTokenTarget(c)
+	if user == nil {
+		return
+	}
+	authorization := requireAdminUserProof(c, service.VerificationScopeAdminUserManage, service.AdminUserManageContext{UserID: user.Id, Action: service.AdminUserActionAllowAccessTokens})
+	if authorization == nil {
+		return
+	}
+	lifted, err := model.LiftAccessTokenRestriction(user.Id)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	if lifted {
+		recordManageAuditFor(c, user.Id, "user.access_token_allow", map[string]any{
+			"username": user.Username, "id": user.Id, "verification_method": authorization.Method,
+		})
 	}
 	common.ApiSuccess(c, nil)
 }

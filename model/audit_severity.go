@@ -131,6 +131,10 @@ func ClassifyAuditOperation(entry AuditLog, action string, params map[string]any
 	// User privilege, lifecycle, and MFA/Passkey weakening
 	case "user.delete", "user.2fa_disable", "user.reset_passkey", "user.binding_clear":
 		return AuditSeverityCritical, "privilege_account_change", true
+	case "user.access_token_allow":
+		return AuditSeverityHigh, "privilege_account_change", true
+	case "user.access_token_revoke":
+		return AuditSeverityMedium, "privilege_account_change", true
 	case "user.create":
 		return AuditSeverityHigh, "admin_user_create", true
 	case "user.manage":

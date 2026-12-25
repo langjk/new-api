@@ -52,6 +52,11 @@ export type SecurityProofScope =
 /** ManageUser actions that change a user's status or role and need step-up. */
 export type AdminUserManageAction = 'disable' | 'enable' | 'promote' | 'demote'
 
+/** Root's risk control actions on a user's access tokens. */
+export type AdminAccessTokenAction =
+  | 'revoke_access_tokens'
+  | 'allow_access_tokens'
+
 /** Actions a top-level supplier takes on one of its sub-accounts. */
 export type SubAccountManageAction =
   | 'disable'
@@ -78,7 +83,10 @@ export type VerificationOperation =
     }
   | {
       scope: 'admin.user.manage'
-      context: { user_id: number; action: AdminUserManageAction }
+      context: {
+        user_id: number
+        action: AdminUserManageAction | AdminAccessTokenAction
+      }
     }
   | {
       scope: 'admin.user.binding.clear'

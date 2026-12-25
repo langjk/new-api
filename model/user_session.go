@@ -795,6 +795,20 @@ func revokeUserSessions(userID int, excludedSID, reason string) (int64, error) {
 	}
 }
 
+// ListLoginSessionIPs returns the addresses of the retained login sessions of
+// the account that login, a username or email, names.
+func ListLoginSessionIPs(login string) ([]string, error) {
+	login = strings.TrimSpace(login)
+	if login == "" {
+		return nil, nil
+	}
+	var ips []string
+	err := DB.Model(&UserSession{}).Distinct().
+		Where("user_id IN (?)", DB.Model(&User{}).Select("id").Where("username = ? OR email = ?", login, login)).
+		Pluck("ip", &ips).Error
+	return ips, err
+}
+
 func DeleteExpiredUserSessions(now int64) error {
 	if now <= 0 {
 		now = time.Now().Unix()

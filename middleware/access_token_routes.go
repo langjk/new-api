@@ -62,6 +62,7 @@ var accessTokenRouteRules = map[string]accessTokenRouteRule{
 	"GET /api/user/sessions":                       accessTokenSessionRule,
 	"DELETE /api/user/sessions/:sid":               accessTokenSessionRule,
 	"POST /api/user/sessions/revoke-others":        accessTokenSessionRule,
+	"GET /api/user/groups":                         accessTokenScopeRule("profile:read"),
 	"GET /api/user/self/groups":                    accessTokenScopeRule("profile:read"),
 	"GET /api/user/self":                           accessTokenScopeRule("profile:read"),
 	"GET /api/user/models":                         accessTokenScopeRule("profile:read"),
@@ -125,6 +126,9 @@ var accessTokenRouteRules = map[string]accessTokenRouteRule{
 	"PUT /api/user/":                                   accessTokenScopeRule("user:write"),
 	"DELETE /api/user/:id":                             accessTokenScopeRule("user:write"),
 	"DELETE /api/user/:id/reset_passkey":               accessTokenScopeRule("user:write"),
+	"GET /api/user/:id/access_tokens":                  accessTokenScopeRule("user:read"),
+	"POST /api/user/:id/access_tokens/revoke":          accessTokenScopeRule("user:write"),
+	"DELETE /api/user/:id/access_tokens/restriction":   accessTokenScopeRule("user:write"),
 	"GET /api/user/2fa/stats":                          accessTokenScopeRule("user:read"),
 	"DELETE /api/user/:id/2fa":                         accessTokenScopeRule("user:write"),
 

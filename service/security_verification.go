@@ -52,9 +52,16 @@ const (
 	VerificationScopeSubAccountManage = "supplier.sub_account.manage"
 )
 
+// Access token risk control actions of the admin.user.manage scope.
+const (
+	AdminUserActionRevokeAccessTokens = "revoke_access_tokens"
+	AdminUserActionAllowAccessTokens  = "allow_access_tokens"
+)
+
 // adminUserManageActions are the ManageUser actions that change a user's
-// status or role. Quota adjustments are not gated and deletion has its own scope.
-var adminUserManageActions = []string{"disable", "enable", "promote", "demote"}
+// status or role, and the access token risk control actions. Quota adjustments
+// are not gated and deletion has its own scope.
+var adminUserManageActions = []string{"disable", "enable", "promote", "demote", AdminUserActionRevokeAccessTokens, AdminUserActionAllowAccessTokens}
 
 // SubAccountManageActions are the actions a top-level supplier may take on
 // one of its sub-accounts.

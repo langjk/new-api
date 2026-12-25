@@ -17,6 +17,12 @@ func SetRelayRouter(router *gin.Engine) {
 	router.Use(middleware.BodyStorageCleanup()) // 清理请求体存储
 	router.Use(middleware.StatsMiddleware())
 	relayCORS := middleware.CORS()
+	// Group middleware only runs for registered routes, so a browser preflight
+	// needs OPTIONS routes. relayCORS answers it before authentication; /api is
+	// left out on purpose.
+	for _, prefix := range []string{"/v1", "/v1beta", "/mj", "/:mode/mj"} {
+		router.OPTIONS(prefix+"/*path", relayCORS, controller.RelayNotFound)
+	}
 	// https://platform.openai.com/docs/api-reference/introduction
 	modelsRouter := router.Group("/v1/models")
 	modelsRouter.Use(relayCORS)

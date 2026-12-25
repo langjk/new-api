@@ -27,6 +27,8 @@ var (
 	ErrAccessTokenNotFound      = errors.New("access token not found")
 	ErrAccessTokenLimit         = errors.New("access token limit reached")
 	ErrAccessTokenExpired       = errors.New("access token has expired")
+	ErrAccessTokenRevoked       = errors.New("access token was revoked by an administrator")
+	ErrAccessTokenRestricted    = errors.New("access tokens are restricted for this account")
 	ErrLegacyAccessTokenRetired = errors.New("legacy access token has been retired")
 	errLegacyRetireAtReadOnly   = errors.New("LegacyAccessTokenRetireAt is managed by the server")
 )
@@ -49,6 +51,19 @@ type UserAccessToken struct {
 	LastUsedAt int64  `json:"last_used_at" gorm:"type:bigint"`
 	LastUsedIp string `json:"last_used_ip" gorm:"type:varchar(64)"`
 	CreatedAt  int64  `json:"created_at" gorm:"type:bigint"`
+	// RevokedAt is set when an administrator revokes the token for risk
+	// control. The row is kept so the owner can see RevokeReason.
+	RevokedAt    int64  `json:"revoked_at" gorm:"type:bigint;not null;default:0"`
+	RevokeReason string `json:"revoke_reason" gorm:"type:varchar(255);not null;default:''"`
+}
+
+// UserAccessTokenRestriction blocks an account, and the sub-accounts below it,
+// from creating access tokens or widening their grants until root lifts it.
+type UserAccessTokenRestriction struct {
+	UserId    int    `json:"-" gorm:"primaryKey;autoIncrement:false"`
+	Reason    string `json:"reason" gorm:"type:varchar(255);not null"`
+	CreatedBy int    `json:"-" gorm:"not null"`
+	CreatedAt int64  `json:"created_at" gorm:"type:bigint;not null"`
 }
 
 func (UserAccessToken) TableName() string {
@@ -75,6 +90,11 @@ func (token *UserAccessToken) SetScopes(scopes []string) error {
 	}
 	token.Scopes = string(data)
 	return nil
+}
+
+// Revoked reports whether an administrator revoked the token.
+func (token *UserAccessToken) Revoked() bool {
+	return token.RevokedAt > 0
 }
 
 // Expired reports whether the token has an absolute expiry at or before now.
@@ -123,8 +143,15 @@ func CreateUserAccessToken(userID int, token *UserAccessToken, limit int) error 
 	}
 	return DB.Transaction(func(tx *gorm.DB) error {
 		var user User
-		if err := lockForUpdate(tx).Select("id").First(&user, userID).Error; err != nil {
+		if err := lockForUpdate(tx).Select("id", "parent_id").First(&user, userID).Error; err != nil {
 			return err
+		}
+		restriction, err := findAccessTokenRestriction(tx, user.Id, user.ParentId)
+		if err != nil {
+			return err
+		}
+		if restriction != nil {
+			return ErrAccessTokenRestricted
 		}
 		var count int64
 		if err := tx.Model(&UserAccessToken{}).Where("user_id = ?", userID).Count(&count).Error; err != nil {
@@ -143,7 +170,8 @@ func CreateUserAccessToken(userID int, token *UserAccessToken, limit int) error 
 }
 
 // UpdateUserAccessToken renames one token owned by userID and, when scopes is
-// not nil, replaces its grant.
+// not nil, replaces its grant. A revoked token can no longer be changed, and a
+// restricted account cannot change a grant.
 func UpdateUserAccessToken(userID, id int, name string, scopes []string) (*UserAccessToken, error) {
 	updates := map[string]any{"name": name}
 	if scopes != nil {
@@ -153,27 +181,53 @@ func UpdateUserAccessToken(userID, id int, name string, scopes []string) (*UserA
 		}
 		updates["scopes"] = grant.Scopes
 	}
-	result := DB.Model(&UserAccessToken{}).Where("id = ? AND user_id = ?", id, userID).Updates(updates)
-	if result.Error != nil {
-		return nil, result.Error
-	}
-	token, err := GetUserAccessToken(userID, id)
-	if err != nil {
-		return nil, err
-	}
-	return token, nil
-}
-
-// DeleteUserAccessToken hard-deletes one token owned by userID and returns the
-// deleted row for auditing.
-func DeleteUserAccessToken(userID, id int) (*UserAccessToken, error) {
 	var token UserAccessToken
 	err := DB.Transaction(func(tx *gorm.DB) error {
+		restriction, err := lockAccessTokenRestriction(tx, userID)
+		if err != nil {
+			return err
+		}
 		if err := lockForUpdate(tx).Where("id = ? AND user_id = ?", id, userID).First(&token).Error; err != nil {
 			if errors.Is(err, gorm.ErrRecordNotFound) {
 				return ErrAccessTokenNotFound
 			}
 			return err
+		}
+		if token.Revoked() {
+			return ErrAccessTokenRevoked
+		}
+		if scopes != nil && restriction != nil {
+			return ErrAccessTokenRestricted
+		}
+		if err := tx.Model(&UserAccessToken{}).Where("id = ? AND user_id = ?", id, userID).Updates(updates).Error; err != nil {
+			return err
+		}
+		return tx.Where("id = ? AND user_id = ?", id, userID).First(&token).Error
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &token, nil
+}
+
+// DeleteUserAccessToken hard-deletes one token owned by userID and returns the
+// deleted row for auditing. While the account is restricted, its revoked
+// tokens stay as a record of the revocation.
+func DeleteUserAccessToken(userID, id int) (*UserAccessToken, error) {
+	var token UserAccessToken
+	err := DB.Transaction(func(tx *gorm.DB) error {
+		restriction, err := lockAccessTokenRestriction(tx, userID)
+		if err != nil {
+			return err
+		}
+		if err := lockForUpdate(tx).Where("id = ? AND user_id = ?", id, userID).First(&token).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return ErrAccessTokenNotFound
+			}
+			return err
+		}
+		if token.Revoked() && restriction != nil {
+			return ErrAccessTokenRevoked
 		}
 		return tx.Where("id = ? AND user_id = ?", id, userID).Delete(&UserAccessToken{}).Error
 	})
@@ -181,6 +235,92 @@ func DeleteUserAccessToken(userID, id int) (*UserAccessToken, error) {
 		return nil, err
 	}
 	return &token, nil
+}
+
+func findAccessTokenRestriction(tx *gorm.DB, userID, parentID int) (*UserAccessTokenRestriction, error) {
+	ids := []int{userID}
+	if parentID > 0 {
+		ids = append(ids, parentID)
+	}
+	var restrictions []UserAccessTokenRestriction
+	if err := tx.Where("user_id IN ?", ids).Find(&restrictions).Error; err != nil {
+		return nil, err
+	}
+	var found *UserAccessTokenRestriction
+	for i := range restrictions {
+		// The account's own restriction explains more than its parent's.
+		if found == nil || restrictions[i].UserId == userID {
+			found = &restrictions[i]
+		}
+	}
+	return found, nil
+}
+
+// lockAccessTokenRestriction holds the owner's users row, which every access
+// token change locks first, and returns the restriction that applies to it.
+func lockAccessTokenRestriction(tx *gorm.DB, userID int) (*UserAccessTokenRestriction, error) {
+	var user User
+	if err := lockForUpdate(tx).Select("id", "parent_id").First(&user, userID).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, ErrAccessTokenNotFound
+		}
+		return nil, err
+	}
+	return findAccessTokenRestriction(tx, user.Id, user.ParentId)
+}
+
+// GetAccessTokenRestriction returns the restriction that applies to userID,
+// its own or its parent account's, or nil.
+func GetAccessTokenRestriction(userID int) (*UserAccessTokenRestriction, error) {
+	var user User
+	if err := DB.Select("id", "parent_id").First(&user, userID).Error; err != nil {
+		return nil, err
+	}
+	return findAccessTokenRestriction(DB, user.Id, user.ParentId)
+}
+
+// RestrictUserAccessTokens revokes every access token of userID, the legacy
+// one included, and blocks new ones until LiftAccessTokenRestriction. Tokens
+// revoked earlier keep their original time and reason.
+func RestrictUserAccessTokens(userID, operatorID int, reason string) (int64, error) {
+	now := common.GetTimestamp()
+	var revoked int64
+	err := DB.Transaction(func(tx *gorm.DB) error {
+		var user User
+		if err := lockForUpdate(tx).Select("id", "access_token").First(&user, userID).Error; err != nil {
+			return err
+		}
+		restriction := UserAccessTokenRestriction{UserId: userID, Reason: reason, CreatedBy: operatorID, CreatedAt: now}
+		if err := tx.Clauses(clause.OnConflict{
+			Columns:   []clause.Column{{Name: "user_id"}},
+			DoUpdates: clause.AssignmentColumns([]string{"reason", "created_by", "created_at"}),
+		}).Create(&restriction).Error; err != nil {
+			return err
+		}
+		result := tx.Model(&UserAccessToken{}).Where("user_id = ? AND revoked_at = 0", userID).
+			Updates(map[string]any{"revoked_at": now, "revoke_reason": reason})
+		if result.Error != nil {
+			return result.Error
+		}
+		revoked = result.RowsAffected
+		if user.GetAccessToken() == "" {
+			return nil
+		}
+		revoked++
+		return tx.Model(&User{}).Where("id = ?", userID).
+			Updates(map[string]any{"access_token": nil, "access_token_created_at": nil}).Error
+	})
+	if err != nil {
+		return 0, err
+	}
+	return revoked, nil
+}
+
+// LiftAccessTokenRestriction lets userID create access tokens again and
+// reports whether a restriction existed. Revoked tokens stay revoked.
+func LiftAccessTokenRestriction(userID int) (bool, error) {
+	result := DB.Where("user_id = ?", userID).Delete(&UserAccessTokenRestriction{})
+	return result.RowsAffected > 0, result.Error
 }
 
 func DeleteUserAccessTokensWithTx(tx *gorm.DB, userID int) (int64, error) {
@@ -199,12 +339,13 @@ func TouchUserAccessToken(id int, ip string, now int64) error {
 }
 
 // DeleteExpiredUserAccessTokens removes tokens that expired before the cutoff.
-// Tokens that never expire are kept.
+// Tokens that never expire are kept, and so are tokens an administrator
+// revoked, because their owner must still see the reason.
 func DeleteExpiredUserAccessTokens(before int64) error {
 	for {
 		var ids []int
 		if err := DB.Model(&UserAccessToken{}).
-			Where("expires_at > 0 AND expires_at < ?", before).
+			Where("expires_at > 0 AND expires_at < ? AND revoked_at = 0", before).
 			Order("id").Limit(userAccessTokenCleanupBatchSize).Pluck("id", &ids).Error; err != nil {
 			return err
 		}
@@ -300,7 +441,7 @@ func checkAccessTokenIdentity(tx *gorm.DB, tokenID int, identity AuthSessionIden
 		}
 		return err
 	}
-	if token.Expired(time.Now().Unix()) {
+	if token.Revoked() || token.Expired(time.Now().Unix()) {
 		return ErrUserSessionInactive
 	}
 	return nil

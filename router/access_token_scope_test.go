@@ -37,7 +37,6 @@ var accessTokenExemptRoutes = []string{
 	"GET /api/about",
 	"GET /api/home_page_content",
 	"GET /api/ratio_config",
-	"GET /api/user/groups",
 
 	// Anonymous account entry points.
 	"GET /api/verification",
@@ -151,7 +150,7 @@ func TestAccessTokenRouteRulesCoverEveryDashboardRoute(t *testing.T) {
 
 func TestDashboardPerfMetricsRequiresAdminReadAccess(t *testing.T) {
 	setupRelayRouterTestDB(t)
-	require.NoError(t, model.DB.AutoMigrate(&model.UserAccessToken{}, &model.AuditLog{}, &model.PerfMetric{}))
+	require.NoError(t, model.DB.AutoMigrate(&model.UserAccessToken{}, &model.UserAccessTokenRestriction{}, &model.AuditLog{}, &model.PerfMetric{}))
 	engine := gin.New()
 	SetApiRouter(engine)
 	for _, tc := range []struct {
@@ -246,7 +245,7 @@ func TestAccessTokenVerificationScopesAreAllListed(t *testing.T) {
 func TestP0ManagementRoutesRequireRoot(t *testing.T) {
 	setupRelayRouterTestDB(t)
 	require.NoError(t, model.DB.AutoMigrate(
-		&model.UserAccessToken{},
+		&model.UserAccessToken{}, &model.UserAccessTokenRestriction{},
 		&model.AuditLog{},
 		&model.TopUp{},
 		&model.Redemption{},
@@ -333,7 +332,7 @@ func TestP0ManagementRoutesRequireRoot(t *testing.T) {
 func TestP1GlobalLogAndDataRoutesRequireRoot(t *testing.T) {
 	setupRelayRouterTestDB(t)
 	require.NoError(t, model.DB.AutoMigrate(
-		&model.UserAccessToken{},
+		&model.UserAccessToken{}, &model.UserAccessTokenRestriction{},
 		&model.AuditLog{},
 		&model.Log{},
 		&model.QuotaData{},
@@ -430,7 +429,7 @@ func TestP1GlobalLogAndDataRoutesRequireRoot(t *testing.T) {
 func TestP2GlobalConfigAndChannelDeleteRequireRoot(t *testing.T) {
 	setupRelayRouterTestDB(t)
 	require.NoError(t, model.DB.AutoMigrate(
-		&model.UserAccessToken{},
+		&model.UserAccessToken{}, &model.UserAccessTokenRestriction{},
 		&model.AuditLog{},
 		&model.Model{},
 		&model.Vendor{},
@@ -527,7 +526,7 @@ func TestP2GlobalConfigAndChannelDeleteRequireRoot(t *testing.T) {
 func TestP3OpsAndAuditRoutesRequireRoot(t *testing.T) {
 	setupRelayRouterTestDB(t)
 	require.NoError(t, model.DB.AutoMigrate(
-		&model.UserAccessToken{},
+		&model.UserAccessToken{}, &model.UserAccessTokenRestriction{},
 		&model.AuditLog{},
 		&model.CasbinRule{},
 	))
@@ -671,7 +670,7 @@ func TestAPITokenAndPlaygroundRoutesRequireRoot(t *testing.T) {
 	require.NoError(t, i18n.Init())
 	setupRelayRouterTestDB(t)
 	require.NoError(t, model.DB.AutoMigrate(
-		&model.UserAccessToken{},
+		&model.UserAccessToken{}, &model.UserAccessTokenRestriction{},
 		&model.UserSession{},
 		&model.AuditLog{},
 		&model.CasbinRule{},

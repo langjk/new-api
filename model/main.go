@@ -376,6 +376,7 @@ func migrateDB() error {
 		&CasbinRule{},
 		&AuthzRole{},
 		&UserAccessToken{},
+		&UserAccessTokenRestriction{},
 		&DispatchRequest{},
 		&DispatchBindingRequest{},
 		&DispatchMapping{},

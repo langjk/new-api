@@ -181,3 +181,40 @@ func setupRelayRouterTestDB(t *testing.T) {
 		}
 	})
 }
+
+// Browsers send a preflight without credentials before calling the relay with
+// an Authorization header. Dashboard routes must not answer one.
+func TestRelayRoutesAnswerCORSPreflight(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	engine := gin.New()
+	SetApiRouter(engine)
+	SetDashboardRouter(engine)
+	SetRelayRouter(engine)
+	SetVideoRouter(engine)
+	SetTaskRouter(engine)
+
+	preflight := func(path string) *httptest.ResponseRecorder {
+		request := httptest.NewRequest(http.MethodOptions, path, nil)
+		request.Header.Set("Origin", "https://client.example")
+		request.Header.Set("Access-Control-Request-Method", http.MethodPost)
+		request.Header.Set("Access-Control-Request-Headers", "authorization,content-type")
+		response := httptest.NewRecorder()
+		engine.ServeHTTP(response, request)
+		return response
+	}
+	for _, path := range []string{
+		"/v1/chat/completions", "/v1/messages", "/v1/models", "/v1/tasks/example", "/v1/video/generations",
+		"/v1beta/models/gemini:generateContent", "/mj/submit/imagine", "/fast/mj/submit/imagine",
+	} {
+		t.Run(path, func(t *testing.T) {
+			response := preflight(path)
+			assert.Equal(t, http.StatusNoContent, response.Code)
+			assert.Equal(t, "*", response.Header().Get("Access-Control-Allow-Origin"))
+			assert.Contains(t, response.Header().Get("Access-Control-Allow-Headers"), "Authorization")
+			assert.Empty(t, response.Header().Get("Access-Control-Allow-Credentials"))
+		})
+	}
+	for _, path := range []string{"/api/option/", "/api/user/login"} {
+		assert.Empty(t, preflight(path).Header().Get("Access-Control-Allow-Origin"), path)
+	}
+}

@@ -95,9 +95,12 @@ export function AccessTokensCard(props: AccessTokensCardProps) {
     [catalog]
   )
   const atLimit = !!list && !!catalog && list.items.length >= catalog.max_tokens
+  const restriction = list?.restriction ?? null
   const twoFARequired = !props.twoFALoading && !props.twoFAEnabled
   const createDisabled =
     !catalog ||
+    !list ||
+    restriction !== null ||
     atLimit ||
     access.pending ||
     Boolean(props.twoFALoading) ||
@@ -202,6 +205,7 @@ export function AccessTokensCard(props: AccessTokensCardProps) {
                   now={now}
                   disabled={access.pending}
                   canEdit={!!catalog}
+                  restricted={restriction !== null}
                   onEdit={setEditTarget}
                   onShowRecords={(target) =>
                     setRecords({ tokenRef: target.token_ref })
@@ -243,6 +247,24 @@ export function AccessTokensCard(props: AccessTokensCardProps) {
           </CardAction>
         </CardHeader>
         <CardContent className='space-y-2'>
+          {restriction && (
+            <Alert variant='destructive'>
+              <ShieldAlert aria-hidden='true' />
+              <AlertTitle>
+                {t('Access tokens restricted by risk control')}
+              </AlertTitle>
+              <AlertDescription className='space-y-1'>
+                <p className='break-words'>
+                  {t('Reason: {{reason}}', { reason: restriction.reason })}
+                </p>
+                <p>
+                  {t(
+                    'You cannot create access tokens until an administrator lifts the restriction.'
+                  )}
+                </p>
+              </AlertDescription>
+            </Alert>
+          )}
           {twoFARequired && (
             <Alert>
               <ShieldAlert aria-hidden='true' />

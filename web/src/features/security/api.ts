@@ -36,6 +36,15 @@ export interface AccessTokenItem {
   last_used_at: number
   last_used_ip: string
   created_at: number
+  /** Unix seconds of a risk control revocation; 0 when not revoked. */
+  revoked_at: number
+  revoke_reason: string
+}
+
+/** Blocks new access tokens until an administrator lifts it. */
+export interface AccessTokenRestriction {
+  reason: string
+  created_at: number
 }
 
 export interface LegacyAccessToken {
@@ -51,6 +60,7 @@ export interface LegacyAccessToken {
 export interface AccessTokenList {
   items: AccessTokenItem[]
   legacy: LegacyAccessToken | null
+  restriction: AccessTokenRestriction | null
 }
 
 export type AccessTokenGroup = 'personal' | 'admin' | 'system'

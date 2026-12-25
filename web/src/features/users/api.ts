@@ -18,6 +18,10 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import type { AxiosRequestConfig } from 'axios'
 
+import type {
+  AccessTokenItem,
+  AccessTokenRestriction,
+} from '@/features/security/api'
 import type { PermissionCatalog } from '@/lib/admin-permissions'
 import { api } from '@/lib/api'
 import type { CustomOAuthBinding } from '@/lib/oauth'
@@ -198,6 +202,55 @@ export async function resetUserTwoFA(
 ): Promise<ApiResponse> {
   const res = await api.delete(
     `/api/user/${id}/2fa`,
+    securityProofConfig(proofToken)
+  )
+  return res.data
+}
+
+export interface UserAccessTokens {
+  items: AccessTokenItem[]
+  restriction: AccessTokenRestriction | null
+  /** True when only the parent account is restricted. */
+  inherited: boolean
+}
+
+/**
+ * List a user's access tokens, never their values
+ */
+export async function getUserAccessTokens(
+  id: number
+): Promise<UserAccessTokens> {
+  const res = await api.get(`/api/user/${id}/access_tokens`)
+  requireServerSuccess(res.data)
+  return res.data.data
+}
+
+/**
+ * Revoke every access token of a user and block new ones; requires an
+ * `admin.user.manage` proof. The user sees the reason.
+ */
+export async function revokeUserAccessTokens(
+  id: number,
+  reason: string,
+  proofToken: string
+): Promise<ApiResponse<{ revoked: number }>> {
+  const res = await api.post(
+    `/api/user/${id}/access_tokens/revoke`,
+    { reason },
+    securityProofConfig(proofToken)
+  )
+  return res.data
+}
+
+/**
+ * Let a user create access tokens again; requires an `admin.user.manage` proof
+ */
+export async function allowUserAccessTokens(
+  id: number,
+  proofToken: string
+): Promise<ApiResponse> {
+  const res = await api.delete(
+    `/api/user/${id}/access_tokens/restriction`,
     securityProofConfig(proofToken)
   )
   return res.data

@@ -40,6 +40,8 @@ interface AccessTokenItemProps {
   disabled: boolean
   /** False while the permission catalog needed for editing is unavailable. */
   canEdit: boolean
+  /** True while the account may not remove its revoked tokens. */
+  restricted: boolean
   onEdit: (token: AccessToken) => void
   onShowRecords: (token: AccessToken) => void
   onRevoke: (token: AccessToken) => void
@@ -63,7 +65,14 @@ export function AccessTokenItem(props: AccessTokenItemProps) {
       {t('Expires {{time}}', { time: props.formatTime(token.expires_at) })}
     </span>
   )
-  if (token.expires_at === 0) {
+  const revoked = token.revoked_at > 0
+  if (revoked) {
+    expiry = (
+      <span className='text-destructive'>
+        {t('Revoked {{time}}', { time: props.formatTime(token.revoked_at) })}
+      </span>
+    )
+  } else if (token.expires_at === 0) {
     expiry = <span className='text-warning'>{t('Never expires')}</span>
   } else if (token.expires_at * 1000 <= props.now) {
     expiry = <span className='text-destructive'>{t('Expired')}</span>
@@ -84,7 +93,15 @@ export function AccessTokenItem(props: AccessTokenItemProps) {
           <code className='text-muted-foreground text-xs'>
             nap_…{token.token_hint}
           </code>
+          {revoked && (
+            <Badge variant='destructive'>{t('Revoked by risk control')}</Badge>
+          )}
         </div>
+        {revoked && (
+          <p className='text-destructive text-sm break-words'>
+            {t('Reason: {{reason}}', { reason: token.revoke_reason })}
+          </p>
+        )}
         <div className='flex flex-wrap gap-1'>
           {labels.slice(0, VISIBLE_RESOURCE_BADGES).map((label) => (
             <Badge key={label} variant='secondary'>
@@ -105,7 +122,7 @@ export function AccessTokenItem(props: AccessTokenItemProps) {
       </div>
       <DataTableRowActionMenu ariaLabel={t('Open menu')}>
         <DropdownMenuItem
-          disabled={props.disabled || !props.canEdit}
+          disabled={props.disabled || !props.canEdit || revoked}
           onClick={() => props.onEdit(token)}
         >
           {t('Edit')}
@@ -121,11 +138,11 @@ export function AccessTokenItem(props: AccessTokenItemProps) {
         </DropdownMenuItem>
         <DropdownMenuSeparator />
         <DropdownMenuItem
-          disabled={props.disabled}
+          disabled={props.disabled || (revoked && props.restricted)}
           className='text-destructive focus:text-destructive'
           onClick={() => props.onRevoke(token)}
         >
-          {t('Revoke')}
+          {revoked ? t('Delete') : t('Revoke')}
           <DropdownMenuShortcut>
             <Trash2 size={16} />
           </DropdownMenuShortcut>

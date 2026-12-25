@@ -13,7 +13,8 @@ func CORS() gin.HandlerFunc {
 	config.AllowAllOrigins = true
 	config.AllowCredentials = false
 	config.AllowMethods = []string{"GET", "POST", "PUT", "DELETE", "OPTIONS"}
-	config.AllowHeaders = []string{"*"}
+	// The wildcard does not cover Authorization in the Fetch standard.
+	config.AllowHeaders = []string{"*", "Authorization"}
 	return cors.New(config)
 }
 

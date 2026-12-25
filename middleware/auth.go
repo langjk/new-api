@@ -300,6 +300,9 @@ func classifyDashboardCredential(c *gin.Context) (*model.UserBase, service.AuthI
 		if errors.Is(lookup.err, model.ErrAccessTokenExpired) {
 			setAccessTokenAuditParam(c, "failure_reason", "expired")
 		}
+		if errors.Is(lookup.err, model.ErrAccessTokenRevoked) {
+			setAccessTokenAuditParam(c, "failure_reason", "revoked")
+		}
 		return nil, service.AuthIdentity{}, dashboardCredentialPAT, lookup.err
 	}
 	if lookup.user == nil {
@@ -307,6 +310,12 @@ func classifyDashboardCredential(c *gin.Context) (*model.UserBase, service.AuthI
 	}
 	return lookup.user, service.AuthIdentity{UserID: lookup.user.Id, UserAuthVersion: lookup.user.AuthVersion}, dashboardCredentialPAT, nil
 }
+
+// accessTokenRevokedError carries the reason shown to the token's holder.
+type accessTokenRevokedError struct{ reason string }
+
+func (accessTokenRevokedError) Error() string { return model.ErrAccessTokenRevoked.Error() }
+func (accessTokenRevokedError) Unwrap() error { return model.ErrAccessTokenRevoked }
 
 // accessTokenLookup is the per-request result of resolving an opaque dashboard
 // credential. A nil user with a nil err means the value is not a PAT.
@@ -344,6 +353,9 @@ func lookupAccessToken(c *gin.Context, raw string) *accessTokenLookup {
 	}
 	lookup.token = token
 	lookup.user, lookup.err = model.GetUserCache(token.UserId)
+	if lookup.err == nil && token.Revoked() {
+		lookup.err = accessTokenRevokedError{reason: token.RevokeReason}
+	}
 	if lookup.err == nil && token.Expired(common.GetTimestamp()) {
 		// Keep the owner so the rejected attempt is still audited.
 		lookup.err = model.ErrAccessTokenExpired
@@ -457,6 +469,10 @@ func abortWithWebMessage(c *gin.Context, status int, code string, message *commo
 }
 
 func writeDashboardAuthError(c *gin.Context, err error) {
+	if revoked, ok := errors.AsType[accessTokenRevokedError](err); ok {
+		abortWithWebMessage(c, http.StatusUnauthorized, "ACCESS_TOKEN_REVOKED", common.NewMessage("Unauthorized, the access token was revoked by risk control: {{reason}}", map[string]any{"reason": revoked.reason}))
+		return
+	}
 	if errors.Is(err, model.ErrAccessTokenExpired) {
 		abortWithWebMessage(c, http.StatusUnauthorized, "ACCESS_TOKEN_EXPIRED", common.NewMessage("Unauthorized, the access token has expired"))
 		return

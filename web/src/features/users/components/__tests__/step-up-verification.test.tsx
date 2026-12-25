@@ -198,3 +198,56 @@ it('disabling a user from the row menu binds the proof to the user and action', 
     expect.anything()
   )
 })
+
+it('revoking access tokens needs a reason and a proof bound to that action', async () => {
+  const proof = mockVerification('admin.user.manage', 'revoke-proof')
+  const get = vi.mocked(api.get)
+  const verificationGet = get.getMockImplementation()
+  get.mockImplementation(async (url, config) => {
+    if (url === '/api/user/2/access_tokens') {
+      return {
+        data: {
+          success: true,
+          data: { items: [], restriction: null, inherited: false },
+        },
+      }
+    }
+    return verificationGet?.(url, config)
+  })
+  const post = vi.spyOn(api, 'post').mockImplementation(async (url) => {
+    if (url === '/api/verify') return proof
+    return { data: { success: true, data: { revoked: 1 } } }
+  })
+  renderInProvider(
+    <DataTableRowActions row={{ original: target } as Row<User>} />
+  )
+  await userEvent.click(screen.getByRole('button', { name: 'Open menu' }))
+  await userEvent.click(
+    await screen.findByRole('menuitem', { name: 'Manage access tokens' })
+  )
+  const reason = await screen.findByLabelText('Revocation reason')
+  const revoke = screen.getByRole('button', {
+    name: 'Revoke all access tokens',
+  })
+  expect(revoke).toBeDisabled()
+  await userEvent.type(reason, ' Probed admin routes ')
+  await userEvent.click(revoke)
+  await completeTwoFactorVerification()
+  await waitFor(() =>
+    expect(post).toHaveBeenCalledWith(
+      '/api/user/2/access_tokens/revoke',
+      { reason: 'Probed admin routes' },
+      expect.objectContaining({
+        headers: { 'X-Security-Proof': 'revoke-proof' },
+        singleUseAuthorization: true,
+      })
+    )
+  )
+  expect(post).toHaveBeenCalledWith(
+    '/api/verify',
+    expect.objectContaining({
+      context: { user_id: 2, action: 'revoke_access_tokens' },
+    }),
+    expect.anything()
+  )
+})

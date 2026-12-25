@@ -49,6 +49,8 @@ var auditContentTemplates = map[string]string{
 	"user.email_binding_resend":  "Email confirmation code resend",
 	"user.passkey_delete":        "Deleted a passkey",
 	"user.reset_passkey":         "Reset the user passkey",
+	"user.access_token_revoke":   "Revoked ${count} access tokens of user ${username} (ID: ${id}): ${reason}",
+	"user.access_token_allow":    "Allowed user ${username} (ID: ${id}) to create access tokens again",
 	"option.update":              "Updated system setting ${key}",
 
 	"option.passkey_domains":           "Updated Passkey domains: removed ${domains}; affected ${known}; unknown ${unknown}",

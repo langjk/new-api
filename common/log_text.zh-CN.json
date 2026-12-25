@@ -551,6 +551,7 @@
   "failed to query log stat: %s": "查询日志统计失败: %s",
   "failed to query rpm/tpm stat: %s": "查询 rpm/tpm 统计失败: %s",
   "failed to read TTS response body: %v": "读取 TTS 响应体失败: %v",
+  "failed to read login session networks: %s": "读取登录会话的网络失败: %s",
   "failed to read sync topics: %v": "读取节点同步状态失败: %v",
   "failed to record log: %s": "记录日志失败: %s",
   "failed to record task billing log: %s": "记录任务计费日志失败: %s",

@@ -495,6 +495,10 @@ const AUDIT_TEMPLATES: Record<string, string> = {
   'user.passkey_delete': 'Deleted a passkey',
   'user.topup_complete': 'Completed top-up order for the user',
   'user.reset_passkey': 'Reset the user passkey',
+  'user.access_token_revoke':
+    'Revoked {{count}} access tokens of user {{username}} (ID: {{id}}): {{reason}}',
+  'user.access_token_allow':
+    'Allowed user {{username}} (ID: {{id}}) to create access tokens again',
   'user.oauth_unbind': 'Removed an OAuth binding for the user',
   // Supplier sub-accounts
   'sub_account.create': 'Created sub-account {{username}} (ID: {{id}})',

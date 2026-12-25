@@ -171,6 +171,7 @@ OAuth state、2FA pending、Passkey ceremony、Telegram bind 等临时状态存�
 
 - `admin.user.delete`（`{"user_id"}`）：`DELETE /api/user/:id` 与 `POST /api/user/manage` 的 `delete`；
 - `admin.user.manage`（`{"user_id","action"}`，action 为 `disable` / `enable` / `promote` / `demote`）：`POST /api/user/manage`；额度调整 `add_quota` 不要求 Proof；
+- `admin.user.manage` 的 action 为 `revoke_access_tokens`：`POST /api/user/:id/access_tokens/revoke`（`{"reason"}`），吊销该用户全部访问令牌并禁止新建；action 为 `allow_access_tokens`：`DELETE /api/user/:id/access_tokens/restriction`，解除限制，已吊销的令牌不恢复。被吊销的令牌返回 401 `ACCESS_TOKEN_REVOKED` 和原因；限制同时作用于其子账号的新建和扩权；
 - `admin.user.update`（`{"user_id"}`）：`PUT /api/user/` 在请求包含新密码或 `admin_permissions` 时要求；仅修改显示名、分组、备注不要求；
 - `admin.user.create`（`{"role"}`）：`POST /api/user/` 创建管理员角色时要求；创建普通用户不要求；
 - `admin.user.passkey.reset`（`{"user_id"}`）：`DELETE /api/user/:id/reset_passkey`；
@@ -197,3 +198,10 @@ Proof 同时绑定用户、登录会话、用户鉴权版本、会话版本和 s
 - 旧版 PAT 保留在 `users.access_token` 中，自新版首次启动起 30 天内照常可用，之后自动停用并返回 401 `ACCESS_TOKEN_LEGACY_RETIRED`。停用日期记录在 `options` 表的 `LegacyAccessTokenRetireAt`，由服务端写入，不能通过设置接口修改。过渡期内不能再生成旧版令牌，但可以撤销。
 - 删除了 `/api/user/token*` 接口，改为 `/api/user/access_tokens`。
 - 降级到旧版本后，新令牌不可用；未撤销的旧版令牌会重新可用，因为旧版本不认停用日期。
+
+## 密码登录防爆破
+
+计数窗口为 15 分钟，超限时返回与密码错误相同的提示，审计记录为 `account_rate_limited`：
+
+- 同一账号在同一网络（IPv4 地址或 IPv6 /64）失败 10 次后，该网络不能再尝试该账号；
+- 同一账号在所有网络累计失败 100 次后，只允许保留有该账号登录会话的网络继续尝试，避免他人故意锁定账号，同时限制分布式爆破。

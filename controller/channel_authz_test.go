@@ -347,7 +347,7 @@ func TestChannelKeyRootOnlyAndOwnerReadIsolation(t *testing.T) {
 	// Deleting the sub-account transfers creator_id to parent 2 so it can edit
 	// non-sensitive metadata, while keeping stored proxy/override/settings
 	// credentials redacted on both read and update responses.
-	require.NoError(t, db.AutoMigrate(&model.UserAccessToken{}, &model.UserSession{}))
+	require.NoError(t, db.AutoMigrate(&model.UserAccessToken{}, &model.UserAccessTokenRestriction{}, &model.UserSession{}))
 	_, err := sub.DeleteSubAccount()
 	require.NoError(t, err)
 	require.NoError(t, db.First(&saved, subChannel.Id).Error)
