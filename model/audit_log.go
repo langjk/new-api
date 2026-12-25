@@ -396,6 +396,56 @@ func LatestRecentUserLoginAt(userId int, ip, userAgent string, since int64) (int
 	return createdAt[0], nil
 }
 
+// CountHighRiskAuditEvents counts the high and critical events since a time.
+func CountHighRiskAuditEvents(since int64) (int64, error) {
+	if LOG_DB == nil {
+		return 0, errors.New("log database unavailable")
+	}
+	var count int64
+	err := LOG_DB.Model(&AuditLog{}).
+		Where("severity IN ? AND created_at >= ?", []string{AuditSeverityHigh, AuditSeverityCritical}, since).
+		Count(&count).Error
+	return count, err
+}
+
+// AccessTokenUsedFromNetwork reports whether an audited request in
+// [since, before) used the token from an address matching the LIKE pattern.
+func AccessTokenUsedFromNetwork(ctx context.Context, tokenRef, ipPattern string, since, before int64) (bool, error) {
+	if LOG_DB == nil {
+		return false, errors.New("log database unavailable")
+	}
+	var createdAt []int64
+	err := LOG_DB.WithContext(ctx).Model(&AuditLog{}).
+		Where("token_ref = ? AND created_at >= ? AND created_at < ? AND ip LIKE ?", tokenRef, since, before, ipPattern).
+		Order("created_at DESC").
+		Limit(1).
+		Pluck("created_at", &createdAt).Error
+	return len(createdAt) > 0, err
+}
+
+// LoginOrigin is an address and browser a user signed in from.
+type LoginOrigin struct {
+	Ip          string
+	UserAgent   string
+	FirstSeenAt int64
+}
+
+// ListUserLoginOrigins returns where the user signed in from in [since, before).
+func ListUserLoginOrigins(ctx context.Context, userId int, since, before int64) ([]LoginOrigin, error) {
+	if LOG_DB == nil {
+		return nil, errors.New("log database unavailable")
+	}
+	var origins []LoginOrigin
+	err := LOG_DB.WithContext(ctx).Model(&AuditLog{}).
+		Select("ip, user_agent, MIN(created_at) AS first_seen_at").
+		Where("category = ? AND user_id = ? AND action = ? AND success = ? AND created_at >= ? AND created_at < ?",
+			AuditCategoryLogin, userId, "login", true, since, before).
+		Group("ip, user_agent").
+		Limit(1000).
+		Scan(&origins).Error
+	return origins, err
+}
+
 // UserAccessTokenStatus describes the legacy users.access_token credential.
 //
 // Deprecated: 旧版面板访问令牌，仅在升级后的过渡期内使用；删除 users.access_token 列时一并移除。

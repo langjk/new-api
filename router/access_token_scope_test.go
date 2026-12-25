@@ -889,3 +889,42 @@ func TestAPITokenAndPlaygroundRoutesRequireRoot(t *testing.T) {
 		assert.Len(t, granted, 3)
 	})
 }
+
+func TestAnonymousProbeMonitorRecordsScansOnce(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	previousLogDB := model.LOG_DB
+	model.LOG_DB = nil
+	var events []model.AuditLog
+	model.RegisterAuditLogHook(func(entry model.AuditLog) { events = append(events, entry) })
+	t.Cleanup(func() {
+		model.RegisterAuditLogHook(nil)
+		model.LOG_DB = previousLogDB
+	})
+
+	engine := gin.New()
+	engine.Use(middleware.AnonymousProbeMonitor())
+	engine.GET("/api/item/:id", func(c *gin.Context) { c.Status(http.StatusUnauthorized) })
+	engine.GET("/api/member/:id/:page", func(c *gin.Context) {
+		c.Set("id", 10)
+		c.Status(http.StatusForbidden)
+	})
+	send := func(ip, path string) {
+		request := httptest.NewRequest(http.MethodGet, path, nil)
+		request.RemoteAddr = ip + ":1234"
+		engine.ServeHTTP(httptest.NewRecorder(), request)
+	}
+	for i := range 40 {
+		send("203.0.113.61", fmt.Sprintf("/api/item/%d", i))
+		send("203.0.113.61", fmt.Sprintf("/api/member/%d/%d", i, i))
+		send("203.0.113.61", fmt.Sprintf("/page/%d", i))
+	}
+	assert.Empty(t, events, "one route, signed-in callers and pages are not a scan")
+	for i := range 40 {
+		send("203.0.113.61", fmt.Sprintf("/api/unknown-%d?token=secret", i))
+	}
+	require.Len(t, events, 1)
+	assert.Equal(t, model.AuditActionAnonymousProbe, events[0].Action)
+	assert.Equal(t, model.AuditSeverityHigh, events[0].Severity)
+	assert.Equal(t, "203.0.113.61", events[0].Ip)
+	assert.NotContains(t, events[0].Content+fmt.Sprint(events[0].Other.Op.Params), "secret")
+}

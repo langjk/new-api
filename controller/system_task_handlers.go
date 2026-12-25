@@ -23,6 +23,7 @@ func RegisterScheduledSystemTasks() {
 	service.RegisterSystemTaskHandler(midjourneyPollHandler{})
 	service.RegisterSystemTaskHandler(asyncTaskPollHandler{})
 	service.RegisterSystemTaskHandler(systemTaskCleanupHandler{})
+	service.RegisterSystemTaskHandler(securityAlertHeartbeatHandler{})
 }
 
 // systemTaskCleanupHandler deletes, once a day, the finished system tasks
@@ -45,6 +46,27 @@ func (systemTaskCleanupHandler) Run(ctx context.Context, task *model.SystemTask,
 		status = model.SystemTaskStatusFailed
 	}
 	finishSystemTaskHandler(task, runnerID, status, map[string]int64{"deleted_count": deleted}, err)
+}
+
+// securityAlertHeartbeatHandler tells the security webhook once a day that
+// alerting works, so that its silence is noticed.
+type securityAlertHeartbeatHandler struct{}
+
+func (securityAlertHeartbeatHandler) Type() string { return model.SystemTaskTypeAlertHeartbeat }
+
+func (securityAlertHeartbeatHandler) Enabled() bool { return service.SecurityAlertHeartbeatEnabled() }
+
+func (securityAlertHeartbeatHandler) Interval() time.Duration { return 24 * time.Hour }
+
+func (securityAlertHeartbeatHandler) NewPayload() any { return nil }
+
+func (securityAlertHeartbeatHandler) Run(ctx context.Context, task *model.SystemTask, runnerID string) {
+	highRisk, undelivered, err := service.SendSecurityAlertHeartbeat()
+	status := model.SystemTaskStatusSucceeded
+	if err != nil {
+		status = model.SystemTaskStatusFailed
+	}
+	finishSystemTaskHandler(task, runnerID, status, map[string]int64{"high_risk_events": highRisk, "undelivered_alerts": undelivered}, err)
 }
 
 // channelTestHandler runs the scheduled "test all channels" job. Enablement and

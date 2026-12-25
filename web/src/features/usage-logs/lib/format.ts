@@ -598,6 +598,8 @@ const AUDIT_TEMPLATES: Record<string, string> = {
   'security.root_cooldown':
     'Entered a {{cooldown_minutes}}-minute write cooldown after {{count}} high-risk operations within {{window_minutes}} minutes',
   // Security monitoring & auth failures
+  'security.anonymous_probe':
+    'Detected an anonymous API scan ({{count}} within {{window_minutes}} minutes)',
   'login.failed': 'Failed sign-in attempt via {{method}}',
   'user.security_verify_failed': 'Failed security verification ({{scope}})',
   'authz.denied': 'Denied unauthorized access to {{method}} {{route}}',

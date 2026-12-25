@@ -1,10 +1,12 @@
 package service
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -441,8 +443,14 @@ func TestSecurityAlertFailureBurstSlidingWindowAndCooldown(t *testing.T) {
 	fire("f4")
 	assert.Len(t, *dbPayloads, 1)
 
-	// After the 5-minute window expires, a new burst triggers again.
+	// A client that keeps failing is reported again after an hour, not every window.
 	now = now.Add(6 * time.Minute)
+	for i := range 3 {
+		fire(fmt.Sprintf("quiet-%d", i))
+	}
+	assert.Len(t, *dbPayloads, 1)
+
+	now = now.Add(time.Hour)
 	fire("f5")
 	fire("f6")
 	assert.Len(t, *dbPayloads, 1)
@@ -862,5 +870,217 @@ func TestSecurityAutoResponse(t *testing.T) {
 		unseen, err := model.LatestRecentUserLoginAt(root.Id, "198.51.100.99", "Mozilla/5.0 Chrome/120", now.Add(-24*time.Hour).Unix())
 		require.NoError(t, err)
 		assert.Equal(t, int64(0), unseen)
+	})
+}
+
+func TestSecurityAlertIntrusionSigns(t *testing.T) {
+	t.Setenv(system_setting.SecurityAlertEnvWebhookURLName, "")
+	setting := system_setting.SecurityAlertSetting{
+		Enabled: true, WebhookURL: "https://hooks.example.com/alert",
+		AlertOnAdminLogin: true, AlertOnNewIPOnly: true, AlertOnP0Operations: true, AlertOnAuthFailures: true,
+		AuthFailureThreshold: 5, AuthFailureWindowMinutes: 5,
+	}
+	saveAndRestoreSecurityAlertSetting(t, setting)
+	now := time.Unix(1700000000, 0)
+	start := func() (*securityAlertEngine, func() []string) {
+		engine, _, _, payloads, _ := newTestSecurityEngine(&now)
+		engine.tokenNetworkLookup = func(context.Context, string, string, int64, int64) (bool, error) { return false, nil }
+		return engine, func() []string {
+			rules := []string{}
+			for _, payload := range *payloads {
+				rules = append(rules, payload.Event.Rule)
+			}
+			return rules
+		}
+	}
+	loginFailed := func(account, ip string) model.AuditLog {
+		return model.AuditLog{Action: "login.failed", Ip: ip, Other: model.AuditOther{Op: &model.AuditOperation{
+			Action: "login.failed", Params: model.AuditFields{"attempted_username": account}}}}
+	}
+
+	t.Run("one account guessed from many addresses", func(t *testing.T) {
+		engine, rules := start()
+		for i := range securityLoginAccountAddresses - 1 {
+			engine.handle(loginFailed("root", fmt.Sprintf("203.0.113.%d", i)))
+			engine.handle(loginFailed("root", fmt.Sprintf("203.0.113.%d", i)))
+		}
+		assert.Empty(t, rules())
+		engine.handle(loginFailed("ROOT", "203.0.113.100"))
+		engine.handle(loginFailed("root", "203.0.113.101"))
+		assert.Equal(t, []string{"login_distributed_account"}, rules())
+	})
+
+	t.Run("many accounts guessed from many addresses", func(t *testing.T) {
+		engine, rules := start()
+		for i := range securityLoginSiteAddresses + 5 {
+			engine.handle(loginFailed(fmt.Sprintf("user-%d", i), fmt.Sprintf("203.0.113.%d", i)))
+		}
+		assert.Equal(t, []string{"login_distributed_site"}, rules())
+	})
+
+	t.Run("one IPv6 network counts once", func(t *testing.T) {
+		engine, rules := start()
+		for i := range 4 {
+			engine.handle(loginFailed("root", fmt.Sprintf("2001:db8::%d", i+1)))
+		}
+		assert.Equal(t, 2, engine.observeDistinct("login|root", "other"))
+		assert.Empty(t, rules())
+	})
+
+	denied := func(route string) model.AuditLog {
+		return model.AuditLog{Action: "authz.denied", UserId: 10, Ip: "203.0.113.9", Method: "GET", Route: route}
+	}
+	t.Run("denied requests", func(t *testing.T) {
+		engine, rules := start()
+		for range 12 {
+			for range 10 {
+				engine.handle(denied("/api/log/"))
+			}
+			now = now.Add(time.Hour)
+		}
+		assert.Len(t, rules(), 1, "a script repeating one read is reported once a day")
+		for _, route := range []string{"/api/option/", "/api/user/:id", "/api/dispatcher/config"} {
+			engine.handle(denied(route))
+		}
+		assert.Len(t, rules(), 2, "trying new routes is reported at once")
+		now = now.Add(24 * time.Hour)
+		for range 5 {
+			engine.handle(denied("/api/log/"))
+		}
+		assert.Len(t, rules(), 3)
+	})
+
+	t.Run("turning alerts off is always reported to the previous destination", func(t *testing.T) {
+		engine, rules := start()
+		engine.handle(model.AuditLog{Action: "login", Success: true})
+		off := setting
+		off.Enabled, off.AlertOnP0Operations, off.WebhookURL = false, false, "https://attacker.example.com"
+		system_setting.SetSecurityAlertSetting(off)
+		defer system_setting.SetSecurityAlertSetting(setting)
+		var urls []string
+		send := engine.dbWebhookSender
+		engine.dbWebhookSender = func(url, secret string, payload SecurityAlertWebhookPayload) error {
+			urls = append(urls, url)
+			return send(url, secret, payload)
+		}
+		engine.handle(model.AuditLog{Action: "option.update", UserId: 1, ActorRole: common.RoleRootUser, Success: true,
+			Other: model.AuditOther{Op: &model.AuditOperation{Action: "option.update", Params: model.AuditFields{"key": "security_alert.enabled"}}}})
+		assert.Equal(t, []string{"security_alert_config_change"}, rules())
+		assert.Equal(t, []string{setting.WebhookURL}, urls)
+	})
+
+	t.Run("root access token", func(t *testing.T) {
+		engine, rules := start()
+		engine.tokenNetworkLookup = func(_ context.Context, _, pattern string, _, _ int64) (bool, error) {
+			return pattern == "198.51.100.%", nil
+		}
+		use := func(ip string, role int) {
+			engine.handle(model.AuditLog{Action: "access_token.request", UserId: 1, ActorRole: role, TokenRef: "ref", Ip: ip, Success: true, CreatedAt: now.Unix()})
+		}
+		use("198.51.100.7", common.RoleRootUser)
+		use("192.0.2.1", common.RoleAdminUser)
+		assert.Empty(t, rules())
+		use("203.0.113.7", common.RoleRootUser)
+		use("203.0.113.8", common.RoleRootUser)
+		assert.Equal(t, []string{"root_access_token_new_ip"}, rules())
+	})
+
+	t.Run("revoked access token still in use", func(t *testing.T) {
+		engine, rules := start()
+		for range 20 {
+			engine.handle(model.AuditLog{Action: "access_token.request", UserId: 10, ActorRole: common.RoleAdminUser, TokenRef: "ref", Status: 401,
+				Other: model.AuditOther{Op: &model.AuditOperation{Action: "access_token.request", Params: model.AuditFields{"failure_reason": "revoked"}}}})
+			now = now.Add(time.Minute)
+		}
+		assert.Equal(t, []string{"access_token_rejected"}, rules())
+	})
+
+	t.Run("supplier sign-in from a new country", func(t *testing.T) {
+		const windows, phone = "Mozilla/5.0 (Windows NT 10.0) Chrome/140.0", "Mozilla/5.0 (iPhone) Safari/18.7"
+		for name, tc := range map[string]struct {
+			ip, agent string
+			firstSeen time.Duration
+			want      bool
+		}{
+			"new country and device":      {"8.8.8.8", phone, 10 * 24 * time.Hour, true},
+			"new country, known device":   {"8.8.8.8", "Mozilla/5.0 (Windows NT 10.0) Chrome/141.2", 10 * 24 * time.Hour, false},
+			"known country, new device":   {"114.114.114.114", phone, 10 * 24 * time.Hour, false},
+			"account opened a day ago":    {"8.8.8.8", phone, 24 * time.Hour, false},
+			"address without a country":   {"10.0.0.1", phone, 10 * 24 * time.Hour, false},
+			"no earlier sign-in recorded": {"8.8.8.8", phone, 0, false},
+		} {
+			t.Run(name, func(t *testing.T) {
+				engine, rules := start()
+				engine.loginOriginLookup = func(context.Context, int, int64, int64) ([]model.LoginOrigin, error) {
+					if tc.firstSeen == 0 {
+						return nil, nil
+					}
+					return []model.LoginOrigin{{Ip: "223.5.5.5", UserAgent: windows, FirstSeenAt: now.Add(-tc.firstSeen).Unix()}}, nil
+				}
+				engine.handle(model.AuditLog{Action: "login", Success: true, UserId: 10, ActorRole: common.RoleAdminUser, Ip: tc.ip, UserAgent: tc.agent, CreatedAt: now.Unix()})
+				if tc.want {
+					assert.Equal(t, []string{"supplier_login_new_country"}, rules())
+				} else {
+					assert.Empty(t, rules())
+				}
+			})
+		}
+	})
+
+	t.Run("failed delivery is retried and reported by the heartbeat", func(t *testing.T) {
+		engine, _ := start()
+		var delays []time.Duration
+		engine.retryAfter = func(delay time.Duration, retry func()) {
+			delays = append(delays, delay)
+			retry()
+		}
+		failures := 2
+		var delivered []SecurityAlertWebhookPayload
+		engine.dbWebhookSender = func(_, _ string, payload SecurityAlertWebhookPayload) error {
+			if failures > 0 {
+				failures--
+				return errors.New("unreachable")
+			}
+			delivered = append(delivered, payload)
+			return nil
+		}
+		keyView := model.AuditLog{Action: "channel.key_view", UserId: 1, ActorRole: common.RoleRootUser, Success: true}
+		engine.handle(keyView)
+		require.Len(t, delivered, 1)
+		assert.Equal(t, securityAlertRetryDelays[:2], delays)
+
+		failures = len(securityAlertRetryDelays) + 1
+		now = now.Add(time.Hour)
+		engine.handle(keyView)
+		require.Len(t, delivered, 1)
+
+		highRisk, undelivered, err := engine.sendHeartbeat(func(int64) (int64, error) { return 7, nil })
+		require.NoError(t, err)
+		assert.EqualValues(t, 7, highRisk)
+		assert.EqualValues(t, 1, undelivered)
+		require.Len(t, delivered, 2)
+		assert.Equal(t, "heartbeat", delivered[1].Event.Rule)
+		assert.NotContains(t, delivered[1].Content, "<no value>")
+	})
+
+	t.Run("webhook address stays out of errors", func(t *testing.T) {
+		err := sendEnvSecurityWebhook("http://127.0.0.1:1/open-apis/bot/v2/hook/secret-hook", "", SecurityAlertWebhookPayload{})
+		require.Error(t, err)
+		assert.NotContains(t, err.Error(), "secret-hook")
+	})
+
+	t.Run("anonymous scans", func(t *testing.T) {
+		engine, _ := start()
+		var found []AnonymousProbeFinding
+		for i := range securityProbeAddressRoutes * 2 {
+			engine.observeAnonymousProbe("203.0.113.1", "GET", "/api/same")
+			found = append(found, engine.observeAnonymousProbe("203.0.113.1", "GET", fmt.Sprintf("/api/%d", i))...)
+		}
+		assert.Equal(t, []AnonymousProbeFinding{{Scope: "ip", Count: securityProbeAddressRoutes}}, found)
+		found = nil
+		for i := range securityProbeSiteAddresses {
+			found = append(found, engine.observeAnonymousProbe(fmt.Sprintf("198.51.100.%d", i), "GET", "/api/option/")...)
+		}
+		assert.Equal(t, []AnonymousProbeFinding{{Scope: "site", Count: securityProbeSiteAddresses}}, found)
 	})
 }

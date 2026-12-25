@@ -21,6 +21,10 @@ const (
 	// high-risk operations by one account.
 	AuditActionAutoDisable  = "security.auto_disable"
 	AuditActionRootCooldown = "security.root_cooldown"
+
+	// AuditActionAnonymousProbe summarizes rejected anonymous API requests that
+	// together look like a scan.
+	AuditActionAnonymousProbe = "security.anonymous_probe"
 )
 
 func ValidAuditSeverity(severity string) bool {
@@ -208,6 +212,8 @@ func ClassifyAuditOperation(entry AuditLog, action string, params map[string]any
 		return AuditSeverityCritical, "security_auto_disable", true
 	case AuditActionRootCooldown:
 		return AuditSeverityCritical, "security_root_cooldown", true
+	case AuditActionAnonymousProbe:
+		return AuditSeverityHigh, "anonymous_probe", true
 
 	// Supplier (non-root admin) channel changes that alter what downstream
 	// sites receive: replaced credentials, model substitution through a model

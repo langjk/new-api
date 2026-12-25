@@ -3,6 +3,7 @@ package middleware
 import (
 	"bytes"
 	"fmt"
+	"net/http"
 	"strconv"
 	"strings"
 	"sync"
@@ -384,6 +385,49 @@ func AccessTokenAudit() gin.HandlerFunc {
 			}
 		}
 		c.Next()
+	}
+}
+
+const staleDashboardSessionContextKey = "stale_dashboard_session"
+
+// AnonymousProbeMonitor counts API requests rejected without an identified
+// caller and records one audit event when they add up to a scan. Requests of a
+// session that merely ended are ignored: its token was signed by this server.
+func AnonymousProbeMonitor() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		c.Next()
+		if !strings.HasPrefix(c.Request.URL.Path, "/api/") {
+			return
+		}
+		switch c.Writer.Status() {
+		case http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusMethodNotAllowed:
+		default:
+			return
+		}
+		if _, audited := c.Get(accessTokenAuditContextKey); audited || c.GetInt("id") > 0 || c.GetBool(staleDashboardSessionContextKey) {
+			return
+		}
+		path := c.FullPath()
+		if path == "" {
+			path = c.Request.URL.Path
+		}
+		for _, finding := range service.ObserveAnonymousProbe(c.ClientIP(), c.Request.Method, path) {
+			params := map[string]any{
+				"scope":          finding.Scope,
+				"count":          finding.Count,
+				"window_minutes": service.AnonymousProbeWindowMinutes(),
+			}
+			content := fmt.Sprintf("Anonymous scan: one IP was refused on %d API routes within %d minutes", finding.Count, service.AnonymousProbeWindowMinutes())
+			if finding.Scope == "site" {
+				content = fmt.Sprintf("Anonymous scan: %d IPs were refused by the API within %d minutes", finding.Count, service.AnonymousProbeWindowMinutes())
+			}
+			model.RecordAuditLog(c, model.AuditLog{
+				Category: model.AuditCategorySecurity,
+				Action:   model.AuditActionAnonymousProbe,
+				Content:  content,
+				Other:    model.AuditOther{Op: &model.AuditOperation{Action: model.AuditActionAnonymousProbe, Params: params}},
+			})
+		}
 	}
 }
 

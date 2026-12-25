@@ -100,6 +100,7 @@ const AUDIT_SEVERITY_REASON_LABEL_KEYS: Record<string, string> = {
   security_auto_disable:
     'Account auto-disabled for repeated high-risk operations',
   security_root_cooldown: 'Super administrator entered security cooldown',
+  anonymous_probe: 'Anonymous API scan detected',
   admin_login: 'Administrator login',
   login_failed: 'Login attempt failed',
   security_verify_failed: 'Security verification failed',

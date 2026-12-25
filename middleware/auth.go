@@ -482,10 +482,12 @@ func writeDashboardAuthError(c *gin.Context, err error) {
 		return
 	}
 	if errors.Is(err, service.ErrAuthTokenExpired) {
+		c.Set(staleDashboardSessionContextKey, true)
 		abortWithWebMessage(c, http.StatusUnauthorized, "AUTH_TOKEN_EXPIRED", common.NewMessage("Unauthorized, not logged in and no access token provided"))
 		return
 	}
 	if errors.Is(err, service.ErrLoginSessionRevoked) || errors.Is(err, gorm.ErrRecordNotFound) {
+		c.Set(staleDashboardSessionContextKey, true)
 		abortWithWebMessage(c, http.StatusUnauthorized, "AUTH_SESSION_REVOKED", common.NewMessage("Unauthorized, not logged in and no access token provided"))
 		return
 	}

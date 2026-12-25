@@ -1158,6 +1158,7 @@ func TestAuditDatabaseMatrix(t *testing.T) {
 					require.NoError(t, err)
 					assert.EqualValues(t, 3, total)
 					verifyAuditRoleStorage(t)
+					verifyAuditOriginQueries(t)
 					verifyAuditJSONStorage(t)
 					require.NoError(t, authz.Init(model.DB))
 					assert.False(t, authz.Can(1, common.RoleAdminUser, authz.AuditRead))
@@ -1232,6 +1233,7 @@ func TestIndependentAuditLogStores(t *testing.T) {
 				require.NoError(t, model.DB.Model(&model.AuditLog{}).Count(&mainCount).Error)
 				assert.Zero(t, mainCount)
 				verifyAuditRoleStorage(t)
+				verifyAuditOriginQueries(t)
 				verifyAuditJSONStorage(t)
 				if tc.kind == "clickhouse" {
 					var create string
@@ -1400,4 +1402,35 @@ func TestAuditLogSeverityAndExcludeCategoryFilters(t *testing.T) {
 	assert.Contains(t, badSeverity.Body.String(), `"Invalid audit severity"`)
 	badExclude := auditRequest(router, http.MethodGet, "/api/audit/self?exclude_category=bogus", token)
 	assert.Contains(t, badExclude.Body.String(), `"Invalid audit filters"`)
+}
+
+func verifyAuditOriginQueries(t *testing.T) {
+	t.Helper()
+	ctx := context.Background()
+	now := time.Now().Unix()
+	before, err := model.CountHighRiskAuditEvents(now - 100)
+	require.NoError(t, err)
+	for i, ip := range []string{"198.51.100.7", "198.51.100.7", "2001:db8::1"} {
+		model.RecordAuditLog(nil, model.AuditLog{UserId: 77, Username: "origin", ActorRole: common.RoleAdminUser, Category: model.AuditCategoryLogin,
+			Action: "login", Success: true, Ip: ip, UserAgent: "browser", TokenRef: "origin-ref", Severity: model.AuditSeverityHigh, CreatedAt: now - 50 + int64(i)})
+	}
+	after, err := model.CountHighRiskAuditEvents(now - 100)
+	require.NoError(t, err)
+	assert.EqualValues(t, 3, after-before)
+
+	for pattern, want := range map[string]bool{"198.51.100.%": true, "198.51.10.%": false, "2001:db8::1": true} {
+		used, err := model.AccessTokenUsedFromNetwork(ctx, "origin-ref", pattern, now-100, now)
+		require.NoError(t, err)
+		assert.Equal(t, want, used, pattern)
+	}
+	used, err := model.AccessTokenUsedFromNetwork(ctx, "origin-ref", "198.51.100.%", now-100, now-50)
+	require.NoError(t, err)
+	assert.False(t, used, "the current request must not count as history")
+
+	origins, err := model.ListUserLoginOrigins(ctx, 77, now-100, now)
+	require.NoError(t, err)
+	assert.ElementsMatch(t, []model.LoginOrigin{
+		{Ip: "198.51.100.7", UserAgent: "browser", FirstSeenAt: now - 50},
+		{Ip: "2001:db8::1", UserAgent: "browser", FirstSeenAt: now - 48},
+	}, origins)
 }

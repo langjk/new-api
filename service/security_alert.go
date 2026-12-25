@@ -2,6 +2,7 @@ package service
 
 import (
 	"bytes"
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
@@ -14,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -36,6 +38,10 @@ const (
 	securityKnownLoginRetentionDays = 30
 	securityAlertOperationCooldown  = 10 * time.Minute
 )
+
+// securityAlertRetryDelays spaces the retries of an undelivered webhook. They
+// end within the hour for which Feishu accepts the signed event timestamp.
+var securityAlertRetryDelays = []time.Duration{10 * time.Second, time.Minute, 5 * time.Minute, 15 * time.Minute}
 
 // SecurityAlertEvent is the sanitized, secret-free structured security event
 // emitted to out-of-band webhooks and the structured JSON log stream.
@@ -86,6 +92,14 @@ type securityAlertEngine struct {
 	cooldowns   map[string]time.Time
 	nowFunc     func() time.Time
 
+	distinct     map[string]map[string]time.Time
+	quietUntil   map[string]time.Time
+	denied       map[string]*securityDeniedActor
+	knownOrigins map[string]time.Time
+	// lastEnabledCfg still reaches the previous destination when a change
+	// turns the console alerts off or points them elsewhere.
+	lastEnabledCfg *system_setting.SecurityAlertSetting
+
 	queue      chan securityAlertTask
 	workerOnce sync.Once
 
@@ -95,6 +109,21 @@ type securityAlertEngine struct {
 	dbWebhookSender   func(webhookURL, secret string, payload SecurityAlertWebhookPayload) error
 	adminNotifySender func(render func(lang string) (string, string)) int
 	syncDelivery      bool
+
+	tokenNetworkLookup func(ctx context.Context, tokenRef, ipPattern string, since, before int64) (bool, error)
+	loginOriginLookup  func(ctx context.Context, userID int, since, before int64) ([]model.LoginOrigin, error)
+	retryAfter         func(delay time.Duration, retry func())
+	pendingRetries     atomic.Int64
+	undelivered        atomic.Int64
+}
+
+// securityAlertDecision is the outcome of the alert rules for one audit event.
+type securityAlertDecision struct {
+	severity  string
+	rule      string
+	count     int
+	windowMin int
+	notify    bool
 }
 
 type securityAlertTask struct {
@@ -118,6 +147,14 @@ func newSecurityAlertEngine() *securityAlertEngine {
 		envWebhookSender:  sendEnvSecurityWebhook,
 		dbWebhookSender:   sendProtectedSecurityWebhook,
 		adminNotifySender: NotifySecurityAlertWatchers,
+
+		distinct:           make(map[string]map[string]time.Time),
+		quietUntil:         make(map[string]time.Time),
+		denied:             make(map[string]*securityDeniedActor),
+		knownOrigins:       make(map[string]time.Time),
+		tokenNetworkLookup: model.AccessTokenUsedFromNetwork,
+		loginOriginLookup:  model.ListUserLoginOrigins,
+		retryAfter:         func(delay time.Duration, retry func()) { time.AfterFunc(delay, retry) },
 	}
 }
 
@@ -148,20 +185,17 @@ func (e *securityAlertEngine) startWorker() {
 
 func (e *securityAlertEngine) handle(entry model.AuditLog) {
 	cfg := system_setting.GetSecurityAlertSetting()
-	envURL, envSecret := system_setting.EnvSecurityAlertWebhook()
-	envForced := envURL != ""
-
 	action := model.ResolveAuditAction(entry)
 	params := sanitizeAuditParams(entry.Other.Op)
-	severity, rule, burstCount, windowMin, shouldAlert := e.evaluate(entry, action, params, cfg)
+	decision := e.evaluate(entry, action, params, cfg)
 
 	event := SecurityAlertEvent{
 		EventID:    entry.EventId,
 		RequestID:  entry.RequestId,
 		Timestamp:  entry.CreatedAt,
 		Node:       common.NodeName,
-		Rule:       rule,
-		Severity:   severity,
+		Rule:       decision.rule,
+		Severity:   decision.severity,
 		Category:   entry.Category,
 		Action:     action,
 		UserID:     entry.UserId,
@@ -175,8 +209,8 @@ func (e *securityAlertEngine) handle(entry model.AuditLog) {
 		Status:     entry.Status,
 		Success:    entry.Success,
 		Summary:    entry.Content,
-		Count:      burstCount,
-		WindowMin:  windowMin,
+		Count:      decision.count,
+		WindowMin:  decision.windowMin,
 		Params:     params,
 	}
 
@@ -184,13 +218,40 @@ func (e *securityAlertEngine) handle(entry model.AuditLog) {
 		e.emitStructuredLog(event)
 	}
 
-	if !shouldAlert {
+	if decision.rule == "security_alert_config_change" {
+		e.mu.Lock()
+		if e.lastEnabledCfg != nil {
+			cfg = *e.lastEnabledCfg
+		}
+		e.mu.Unlock()
+	}
+	e.rememberEnabledSetting()
+
+	if decision.notify {
+		e.dispatch(event, cfg)
 		return
 	}
-	if !envForced && !cfg.Enabled {
+	e.checkOrigin(entry, action, event, cfg)
+}
+
+func (e *securityAlertEngine) rememberEnabledSetting() {
+	current := system_setting.GetSecurityAlertSetting()
+	if !current.Enabled {
 		return
 	}
-	if !e.allowAlertDelivery(rule, severity, action, params, entry.UserId, entry.Ip) {
+	e.mu.Lock()
+	e.lastEnabledCfg = &current
+	e.mu.Unlock()
+}
+
+// dispatch queues one alert for delivery unless no destination is active or
+// the same alert was sent moments ago.
+func (e *securityAlertEngine) dispatch(event SecurityAlertEvent, cfg system_setting.SecurityAlertSetting) {
+	envURL, envSecret := system_setting.EnvSecurityAlertWebhook()
+	if envURL == "" && !cfg.Enabled {
+		return
+	}
+	if !e.allowAlertDelivery(event.Rule, event.Severity, event.Action, event.Params, event.UserID, event.IP) {
 		return
 	}
 
@@ -208,7 +269,8 @@ func (e *securityAlertEngine) handle(entry model.AuditLog) {
 	select {
 	case e.queue <- task:
 	default:
-		common.SysError(common.LogText("security alert queue full, dropping alert for action=%s event_id=%s", action, entry.EventId))
+		e.undelivered.Add(1)
+		common.SysError(common.LogText("security alert queue full, dropping alert for action=%s event_id=%s", event.Action, event.EventID))
 	}
 }
 
@@ -228,44 +290,78 @@ func (e *securityAlertEngine) evaluate(
 	action string,
 	params map[string]any,
 	cfg system_setting.SecurityAlertSetting,
-) (severity string, rule string, burstCount int, windowMin int, shouldAlert bool) {
-	// 1. Failure burst detection (login failures, step-up failures, 403 probes, invalid payment webhooks).
+) securityAlertDecision {
+	// 1. Failure bursts (login failures, step-up failures, 403 probes, invalid
+	// payment webhooks) and password guessing spread over many addresses.
 	if model.IsBurstMonitoredAuditFailure(action, entry.Success) {
-		count, triggered := e.recordFailureAndCheckBurst(action, entry.Ip, cfg.AuthFailureThreshold, cfg.AuthFailureWindowMinutes)
-		if cfg.AlertOnAuthFailures && triggered {
-			return SecuritySeverityHigh, "failure_burst", count, cfg.AuthFailureWindowMinutes, true
+		if action == "login.failed" {
+			account := model.AuditParamString(params["attempted_username"])
+			if account == "" {
+				account = entry.Username
+			}
+			if decision, found := e.checkDistributedLogin(entry.Ip, account); found && cfg.AlertOnAuthFailures {
+				return decision
+			}
 		}
-		return SecuritySeverityMedium, "security_failure", count, cfg.AuthFailureWindowMinutes, false
+		var count int
+		var triggered bool
+		if action == "authz.denied" {
+			actor := "ip:" + entry.Ip
+			if entry.UserId > 0 {
+				actor = strconv.Itoa(entry.UserId)
+			}
+			count, triggered = e.checkDeniedRequests(actor, entry.Method, entry.Route, cfg.AuthFailureThreshold, time.Duration(cfg.AuthFailureWindowMinutes)*time.Minute)
+		} else {
+			count, triggered = e.recordFailureAndCheckBurst(action, entry.Ip, cfg.AuthFailureThreshold, cfg.AuthFailureWindowMinutes)
+		}
+		if cfg.AlertOnAuthFailures && triggered {
+			return securityAlertDecision{SecuritySeverityHigh, "failure_burst", count, cfg.AuthFailureWindowMinutes, true}
+		}
+		return securityAlertDecision{SecuritySeverityMedium, "security_failure", count, cfg.AuthFailureWindowMinutes, false}
 	}
 
-	// 2. Root login monitoring with new-IP / new-device detection. Non-root
-	// supplier logins remain recorded in audit logs and JSON streams without
-	// generating real-time notifications.
+	// 2. Root login monitoring with new-IP / new-device detection. Supplier
+	// logins only alert through checkOrigin.
 	if action == "login" && entry.Success && entry.ActorRole >= common.RoleAdminUser {
 		if entry.ActorRole < common.RoleRootUser {
-			return SecuritySeverityMedium, "admin_login", 0, 0, false
+			return securityAlertDecision{severity: SecuritySeverityMedium, rule: "admin_login"}
 		}
 		isNew := e.checkAndRecordAdminLogin(entry.UserId, entry.Ip, entry.UserAgent)
-		sev := SecuritySeverityMedium
-		loginRule := "admin_login"
+		decision := securityAlertDecision{severity: SecuritySeverityMedium, rule: "admin_login"}
 		if isNew {
-			sev = SecuritySeverityHigh
-			loginRule = "admin_login_new_ip"
+			decision.severity, decision.rule = SecuritySeverityHigh, "admin_login_new_ip"
 		}
-		if cfg.AlertOnAdminLogin && (!cfg.AlertOnNewIPOnly || isNew) {
-			return sev, loginRule, 0, 0, true
-		}
-		return sev, loginRule, 0, 0, false
+		decision.notify = cfg.AlertOnAdminLogin && (!cfg.AlertOnNewIPOnly || isNew)
+		return decision
 	}
 
-	// 3. P0 sensitive operations. Medium-severity supplier events stay in audit
+	// 3. A revoked or expired access token that keeps being tried.
+	if action == "access_token.request" && entry.TokenRef != "" {
+		if reason := model.AuditParamString(params["failure_reason"]); reason == "revoked" || reason == "expired" {
+			count, _ := e.recordFailureAndCheckBurst("access_token.rejected", entry.TokenRef, cfg.AuthFailureThreshold, cfg.AuthFailureWindowMinutes)
+			notify := cfg.AlertOnAuthFailures && count >= cfg.AuthFailureThreshold &&
+				e.claimAlert("rejected|"+entry.TokenRef, securityRejectedTokenQuiet)
+			return securityAlertDecision{SecuritySeverityMedium, "access_token_rejected", count, cfg.AuthFailureWindowMinutes, notify}
+		}
+	}
+
+	// 4. P0 sensitive operations. Medium-severity supplier events stay in audit
 	// logs and structured JSON logs without triggering real-time alerts.
 	if sev, p0Rule, ok := model.ClassifyAuditOperation(entry, action, params, cfg.QuotaAlertThreshold); ok {
-		shouldNotify := cfg.AlertOnP0Operations && (sev == SecuritySeverityHigh || sev == SecuritySeverityCritical)
-		return sev, p0Rule, 0, 0, shouldNotify
+		decision := securityAlertDecision{severity: sev, rule: p0Rule}
+		switch p0Rule {
+		case "security_alert_config_change":
+			// Turning alerts off must not silence the alert about doing so.
+			decision.notify = true
+		case "anonymous_probe":
+			decision.notify = cfg.AlertOnAuthFailures
+		default:
+			decision.notify = cfg.AlertOnP0Operations && (sev == SecuritySeverityHigh || sev == SecuritySeverityCritical)
+		}
+		return decision
 	}
 
-	return SecuritySeverityInfo, "audit", 0, 0, false
+	return securityAlertDecision{severity: SecuritySeverityInfo, rule: "audit"}
 }
 
 func (e *securityAlertEngine) recordFailureAndCheckBurst(action, ip string, threshold, windowMinutes int) (int, bool) {
@@ -308,8 +404,13 @@ func (e *securityAlertEngine) recordFailureAndCheckBurst(action, ip string, thre
 	kept = append(kept, now)
 	bucket.timestamps = kept
 
+	quiet := window
+	if action == "login.failed" {
+		// A misconfigured client retries for hours; remind hourly at most.
+		quiet = max(window, securityLoginBurstQuiet)
+	}
 	count := len(bucket.timestamps)
-	if count >= threshold && (bucket.lastAlertAt.IsZero() || now.Sub(bucket.lastAlertAt) >= window) {
+	if count >= threshold && (bucket.lastAlertAt.IsZero() || now.Sub(bucket.lastAlertAt) >= quiet) {
 		bucket.lastAlertAt = now
 		return count, true
 	}
@@ -368,7 +469,8 @@ func (e *securityAlertEngine) allowAlertDelivery(rule, severity, action string, 
 	// rules that already enforce their own deduplication window.
 	switch rule {
 	case "security_auto_disable", "security_root_cooldown", "security_alert_config_change",
-		"failure_burst", "admin_login_new_ip":
+		"failure_burst", "admin_login_new_ip", "login_distributed_account", "login_distributed_site",
+		"anonymous_probe", "access_token_rejected", "root_access_token_new_ip", "supplier_login_new_country":
 		return true
 	}
 
@@ -419,9 +521,7 @@ func (e *securityAlertEngine) deliver(task securityAlertTask) {
 
 	// 1. Environment-enforced webhook ALWAYS delivers when configured, regardless of DB/UI settings.
 	if task.envWebhookURL != "" && e.envWebhookSender != nil {
-		if err := e.envWebhookSender(task.envWebhookURL, task.envWebhookSecret, payload); err != nil {
-			common.SysError(common.LogText("failed to deliver env security alert webhook: %s", err.Error()))
-		}
+		e.sendWithRetry("env", e.envWebhookSender, task.envWebhookURL, task.envWebhookSecret, payload, 0)
 	}
 
 	if !task.cfg.Enabled {
@@ -430,15 +530,47 @@ func (e *securityAlertEngine) deliver(task securityAlertTask) {
 
 	// 2. DB-configured webhook (SSRF-protected).
 	if task.cfg.WebhookURL != "" && e.dbWebhookSender != nil {
-		if err := e.dbWebhookSender(task.cfg.WebhookURL, task.cfg.WebhookSecret, payload); err != nil {
-			common.SysError(common.LogText("failed to deliver security alert webhook: %s", err.Error()))
-		}
+		e.sendWithRetry("console", e.dbWebhookSender, task.cfg.WebhookURL, task.cfg.WebhookSecret, payload, 0)
 	}
 
 	// 3. Root user notification channels (Email/Webhook/Bark/Gotify).
 	if task.cfg.NotifyAdmins && e.adminNotifySender != nil {
 		e.adminNotifySender(render)
 	}
+}
+
+// sendWithRetry delivers to one webhook and retries failures in the background
+// so that a temporary outage does not lose an alert or hold up later ones.
+func (e *securityAlertEngine) sendWithRetry(
+	destination string,
+	send func(webhookURL, secret string, payload SecurityAlertWebhookPayload) error,
+	webhookURL, secret string,
+	payload SecurityAlertWebhookPayload,
+	attempt int,
+) {
+	err := send(webhookURL, secret, payload)
+	if err == nil {
+		return
+	}
+	common.SysError(common.LogText("failed to deliver %s security alert webhook (attempt %d, event_id=%s): %s", destination, attempt+1, payload.Event.EventID, err.Error()))
+	if attempt >= len(securityAlertRetryDelays) || e.pendingRetries.Load() >= securityAlertQueueCapacity {
+		e.undelivered.Add(1)
+		return
+	}
+	e.pendingRetries.Add(1)
+	e.retryAfter(securityAlertRetryDelays[attempt], func() {
+		e.pendingRetries.Add(-1)
+		e.sendWithRetry(destination, send, webhookURL, secret, payload, attempt+1)
+	})
+}
+
+// webhookTransportError drops the URL that net/http puts into its errors: a
+// bot webhook URL is itself a credential and must not reach the logs.
+func webhookTransportError(err error) error {
+	if urlErr, ok := errors.AsType[*url.Error](err); ok {
+		return urlErr.Err
+	}
+	return err
 }
 
 func (e *securityAlertEngine) sendTest(actorName, ip string) (int, error) {
@@ -544,6 +676,7 @@ func renderSecurityAlertMessage(lang string, event SecurityAlertEvent) (string, 
 		"RequestID":  event.RequestID,
 		"Count":      event.Count,
 		"Window":     event.WindowMin,
+		"Country":    model.AuditParamString(event.Params["country"]),
 	}
 
 	switch event.Rule {
@@ -556,6 +689,34 @@ func renderSecurityAlertMessage(lang string, event SecurityAlertEvent) (string, 
 	case "admin_login":
 		return i18n.Translate(lang, i18n.MsgSecurityAlertAdminLoginTitle, args),
 			i18n.Translate(lang, i18n.MsgSecurityAlertContent, args)
+	case "login_distributed_account":
+		return i18n.Translate(lang, i18n.MsgSecurityAlertAccountGuessSubject, args),
+			i18n.Translate(lang, i18n.MsgSecurityAlertGuessContent, args)
+	case "login_distributed_site":
+		return i18n.Translate(lang, i18n.MsgSecurityAlertSiteGuessSubject, args),
+			i18n.Translate(lang, i18n.MsgSecurityAlertGuessContent, args)
+	case "anonymous_probe":
+		args["Count"] = event.Params["count"]
+		args["Window"] = event.Params["window_minutes"]
+		if model.AuditParamString(event.Params["scope"]) == "site" {
+			return i18n.Translate(lang, i18n.MsgSecurityAlertSiteProbeSubject, args),
+				i18n.Translate(lang, i18n.MsgSecurityAlertSiteProbeContent, args)
+		}
+		return i18n.Translate(lang, i18n.MsgSecurityAlertProbeSubject, args),
+			i18n.Translate(lang, i18n.MsgSecurityAlertProbeContent, args)
+	case "access_token_rejected":
+		return i18n.Translate(lang, i18n.MsgSecurityAlertRejectedTokenSubject, args),
+			i18n.Translate(lang, i18n.MsgSecurityAlertBurstContent, args)
+	case "root_access_token_new_ip":
+		return i18n.Translate(lang, i18n.MsgSecurityAlertRootTokenSubject, args),
+			i18n.Translate(lang, i18n.MsgSecurityAlertContent, args)
+	case "supplier_login_new_country":
+		return i18n.Translate(lang, i18n.MsgSecurityAlertNewCountrySubject, args),
+			i18n.Translate(lang, i18n.MsgSecurityAlertContent, args)
+	case "heartbeat":
+		args["Undelivered"] = event.Params["undelivered"]
+		return i18n.Translate(lang, i18n.MsgSecurityAlertHeartbeatSubject, args),
+			i18n.Translate(lang, i18n.MsgSecurityAlertHeartbeatContent, args)
 	default:
 		return i18n.Translate(lang, i18n.MsgSecurityAlertSubject, args),
 			i18n.Translate(lang, i18n.MsgSecurityAlertContent, args)
@@ -735,7 +896,7 @@ func sendProtectedSecurityWebhook(webhookURL, secret string, payload SecurityAle
 	}
 	resp, err := GetSSRFProtectedHTTPClient().Do(req)
 	if err != nil {
-		return fmt.Errorf("failed to send security alert webhook: %w", err)
+		return fmt.Errorf("failed to send security alert webhook: %w", webhookTransportError(err))
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
@@ -771,7 +932,7 @@ func sendEnvSecurityWebhook(webhookURL, secret string, payload SecurityAlertWebh
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return fmt.Errorf("failed to send env security alert webhook: %w", err)
+		return fmt.Errorf("failed to send env security alert webhook: %w", webhookTransportError(err))
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
