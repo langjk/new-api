@@ -58,6 +58,7 @@ import { cn } from '@/lib/utils'
 
 import {
   getDispatchRemoteChannel,
+  restoreDispatchRemoteChannel,
   updateDispatchRemoteChannel,
   type DispatchRemoteChannelDetail,
 } from '../../api'
@@ -114,6 +115,7 @@ export function RemoteChannelEditDialog(props: RemoteChannelEditDialogProps) {
       ? `${props.initialTarget.ds}:${props.initialTarget.rid}`
       : ''
   )
+  const [restoredKeys, setRestoredKeys] = useState<string[]>([])
 
   const activeTarget =
     props.targets.find((item) => `${item.ds}:${item.rid}` === selectedKey) ??
@@ -189,12 +191,51 @@ export function RemoteChannelEditDialog(props: RemoteChannelEditDialogProps) {
     },
   })
 
-  const isBusy = detailQuery.isLoading || updateMutation.isPending
+  const restoreMutation = useMutation({
+    mutationFn: async () => {
+      if (!activeTarget) {
+        return null
+      }
+      return restoreDispatchRemoteChannel(
+        props.channelId,
+        activeTarget.ds,
+        activeTarget.rid
+      )
+    },
+    onSuccess: (updated: DispatchRemoteChannelDetail | null) => {
+      if (!updated) return
+      const key = `${updated.downstream}:${updated.remote_channel_id}`
+      setRestoredKeys((prev) => (prev.includes(key) ? prev : [...prev, key]))
+      queryClient.setQueryData(remoteQueryKey, updated)
+      form.reset(toRemoteChannelFormValues(updated))
+      toast.success(t('Enabled status restored'))
+      void queryClient.invalidateQueries({
+        queryKey: channelsQueryKeys.lists(),
+      })
+    },
+    onError: (error: unknown) => {
+      handleServerError(error, t('Failed to restore enabled status'))
+    },
+  })
+
+  const isMutating = updateMutation.isPending || restoreMutation.isPending
+  const isBusy = detailQuery.isLoading || isMutating
   const isDirty = form.formState.isDirty
   const canSave = Boolean(loadedDetail) && isDirty && !isBusy
 
+  const activeKey = activeTarget ? `${activeTarget.ds}:${activeTarget.rid}` : ''
+  const isLocalDead =
+    activeTarget?.st === 'dead' && !restoredKeys.includes(activeKey)
+  const isRemoteDisabled =
+    loadedDetail !== undefined && loadedDetail.status !== 1
+  const showRestoreButton =
+    Boolean(activeTarget) &&
+    !detailQuery.isLoading &&
+    !detailQuery.isError &&
+    (isLocalDead || isRemoteDisabled)
+
   const handleSelectTarget = (target: EditableRemoteDispatchTarget) => {
-    if (updateMutation.isPending) return
+    if (isMutating) return
     const nextKey = `${target.ds}:${target.rid}`
     if (nextKey === `${activeTarget?.ds}:${activeTarget?.rid}`) return
     setSelectedKey(nextKey)
@@ -225,7 +266,7 @@ export function RemoteChannelEditDialog(props: RemoteChannelEditDialogProps) {
     <Dialog
       open={props.open}
       onOpenChange={(nextOpen) => {
-        if (!nextOpen && updateMutation.isPending) return
+        if (!nextOpen && isMutating) return
         props.onOpenChange(nextOpen)
       }}
       contentClassName='sm:max-w-xl'
@@ -255,7 +296,7 @@ export function RemoteChannelEditDialog(props: RemoteChannelEditDialogProps) {
             <Button
               type='button'
               variant='outline'
-              disabled={updateMutation.isPending}
+              disabled={isMutating}
               onClick={() => props.onOpenChange(false)}
             >
               {t('Cancel')}
@@ -307,7 +348,7 @@ export function RemoteChannelEditDialog(props: RemoteChannelEditDialogProps) {
                     aria-selected={isActive}
                     size='sm'
                     variant={isActive ? 'secondary' : 'outline'}
-                    disabled={updateMutation.isPending}
+                    disabled={isMutating}
                     className={cn(
                       'h-auto gap-1.5 px-2.5 py-1.5 text-xs',
                       isActive && 'border-primary/40 ring-primary/20 ring-1'
@@ -372,24 +413,64 @@ export function RemoteChannelEditDialog(props: RemoteChannelEditDialogProps) {
                   />
                 )}
               </div>
-              <Button
-                type='button'
-                variant='ghost'
-                size='icon-xs'
-                aria-label={t('Refresh')}
-                title={t('Refresh')}
-                disabled={detailQuery.isFetching || updateMutation.isPending}
-                onClick={() => void detailQuery.refetch()}
-              >
-                <RefreshCw
-                  className={cn(
-                    'size-3.5',
-                    detailQuery.isFetching && 'animate-spin'
-                  )}
+              <div className='flex items-center gap-1.5'>
+                {showRestoreButton && (
+                  <Button
+                    type='button'
+                    variant='outline'
+                    size='sm'
+                    disabled={detailQuery.isFetching || isMutating}
+                    className='border-success/50 bg-success/10 text-success hover:bg-success/15 h-7 gap-1.5 px-2.5 text-xs'
+                    onClick={() => restoreMutation.mutate()}
+                  >
+                    {restoreMutation.isPending ? (
+                      <Loader2
+                        className='size-3.5 animate-spin'
+                        aria-hidden='true'
+                      />
+                    ) : (
+                      <Power className='size-3.5' aria-hidden='true' />
+                    )}
+                    <span>
+                      {restoreMutation.isPending
+                        ? t('Restoring...')
+                        : t('Restore Enabled Status')}
+                    </span>
+                  </Button>
+                )}
+                <Button
+                  type='button'
+                  variant='ghost'
+                  size='icon-xs'
+                  aria-label={t('Refresh')}
+                  title={t('Refresh')}
+                  disabled={detailQuery.isFetching || isMutating}
+                  onClick={() => void detailQuery.refetch()}
+                >
+                  <RefreshCw
+                    className={cn(
+                      'size-3.5',
+                      detailQuery.isFetching && 'animate-spin'
+                    )}
+                    aria-hidden='true'
+                  />
+                </Button>
+              </div>
+            </div>
+
+            {isLocalDead && loadedDetail?.status === 1 && (
+              <div className='border-info/30 bg-info/5 text-foreground flex items-start gap-2 rounded-md border px-2.5 py-2 text-xs'>
+                <Info
+                  className='text-info mt-0.5 size-3.5 shrink-0'
                   aria-hidden='true'
                 />
-              </Button>
-            </div>
+                <span>
+                  {t(
+                    'Customer site is already enabled while local cache is disabled. Restore to sync status and usage.'
+                  )}
+                </span>
+              </div>
+            )}
 
             {loadedDetail &&
               loadedDetail.status !== 1 &&
@@ -466,7 +547,7 @@ export function RemoteChannelEditDialog(props: RemoteChannelEditDialogProps) {
                         <Input
                           {...field}
                           maxLength={191}
-                          disabled={updateMutation.isPending}
+                          disabled={isMutating}
                           placeholder={t('Enter channel name on customer site')}
                         />
                       </FormControl>
@@ -497,7 +578,7 @@ export function RemoteChannelEditDialog(props: RemoteChannelEditDialogProps) {
                             variant={
                               field.value === 1 ? 'secondary' : 'outline'
                             }
-                            disabled={updateMutation.isPending}
+                            disabled={isMutating}
                             className={cn(
                               'h-9 justify-center gap-1.5 text-xs',
                               field.value === 1 &&
@@ -515,7 +596,7 @@ export function RemoteChannelEditDialog(props: RemoteChannelEditDialogProps) {
                             variant={
                               field.value === 2 ? 'secondary' : 'outline'
                             }
-                            disabled={updateMutation.isPending}
+                            disabled={isMutating}
                             className={cn(
                               'h-9 justify-center gap-1.5 text-xs',
                               field.value === 2 &&
@@ -534,7 +615,7 @@ export function RemoteChannelEditDialog(props: RemoteChannelEditDialogProps) {
                               variant={
                                 field.value === 3 ? 'secondary' : 'outline'
                               }
-                              disabled={updateMutation.isPending}
+                              disabled={isMutating}
                               className={cn(
                                 'h-9 justify-center gap-1.5 text-xs',
                                 field.value === 3 &&
@@ -573,7 +654,7 @@ export function RemoteChannelEditDialog(props: RemoteChannelEditDialogProps) {
                           <Input
                             {...field}
                             inputMode='numeric'
-                            disabled={updateMutation.isPending}
+                            disabled={isMutating}
                             placeholder='0'
                           />
                         </FormControl>
@@ -595,7 +676,7 @@ export function RemoteChannelEditDialog(props: RemoteChannelEditDialogProps) {
                           <Input
                             {...field}
                             inputMode='numeric'
-                            disabled={updateMutation.isPending}
+                            disabled={isMutating}
                             placeholder='0'
                           />
                         </FormControl>
@@ -626,7 +707,7 @@ export function RemoteChannelEditDialog(props: RemoteChannelEditDialogProps) {
                       <FormControl>
                         <Switch
                           checked={field.value}
-                          disabled={updateMutation.isPending}
+                          disabled={isMutating}
                           onCheckedChange={field.onChange}
                         />
                       </FormControl>

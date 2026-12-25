@@ -77,6 +77,7 @@ func registerChannelRoutes(apiRouter *gin.RouterGroup) {
 var rootOnlyChannelRoutes = []string{
 	http.MethodGet + " /:id/dispatch-channels/:downstream/:remote_id",
 	http.MethodPut + " /:id/dispatch-channels/:downstream/:remote_id",
+	http.MethodPost + " /:id/dispatch-channels/:downstream/:remote_id/restore",
 	http.MethodPost + " /:id/dispatch-bindings",
 	http.MethodGet + " /:id/dispatch-bindings",
 	http.MethodPost + " /:id/repush",
@@ -122,6 +123,7 @@ var channelRateLimitedRoutes = map[string]string{
 var channelPermissionRoutes = []permissionRoute{
 	{method: http.MethodGet, path: "/:id/dispatch-channels/:downstream/:remote_id", permission: authz.ChannelRead, handler: controller.GetDispatchRemoteChannel},
 	{method: http.MethodPut, path: "/:id/dispatch-channels/:downstream/:remote_id", permission: authz.ChannelWrite, handler: controller.UpdateDispatchRemoteChannel},
+	{method: http.MethodPost, path: "/:id/dispatch-channels/:downstream/:remote_id/restore", permission: authz.ChannelWrite, handler: controller.RestoreDispatchRemoteChannel},
 	{method: http.MethodPost, path: "/:id/dispatch-bindings", permission: authz.ChannelSensitiveWrite, handler: controller.BindChannelDispatch},
 	{method: http.MethodGet, path: "/:id/dispatch-bindings", permission: authz.ChannelRead, handler: controller.GetChannelDispatchBindings},
 	{method: http.MethodPost, path: "/:id/preflight", permission: authz.ChannelOperate, handler: controller.PreflightChannel},

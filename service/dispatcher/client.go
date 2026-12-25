@@ -371,7 +371,7 @@ func parseSupplierUsage(data map[string]any) (*int64, bool, *int64) {
 	}
 	start, okStart := parseJSONInt64(quotaObj["from_ms"])
 	snapshot, okSnap := parseJSONInt64(quotaObj["snapshot_at_ms"])
-	if !okStart || start < 1 || !okSnap || snapshot < start {
+	if !okStart || start < 0 || !okSnap || snapshot <= 0 || snapshot < start {
 		return nil, false, nil
 	}
 	if start > 1 {
@@ -393,8 +393,13 @@ func parseSupplierUsage(data map[string]any) (*int64, bool, *int64) {
 	if err != nil || used < 0 {
 		return nil, false, &snapshot
 	}
-	pending, okPending := parseJSONInt64(quotaObj["pending_count"])
-	final := status == "ready" && okPending && pending == 0
+	rawPending, hasPending := quotaObj["pending_count"]
+	pendingZero := !hasPending || rawPending == nil
+	if !pendingZero {
+		pending, okPending := parseJSONInt64(rawPending)
+		pendingZero = okPending && pending == 0
+	}
+	final := status == "ready" && pendingZero
 	return &used, final, &snapshot
 }
 

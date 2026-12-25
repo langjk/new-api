@@ -172,62 +172,62 @@ func dispatchInfoContainsRemoteTarget(raw string, downstream string, remoteID in
 	return false
 }
 
-func resolveDispatchRemoteClient(c *gin.Context) (int, string, int, *dispatcher.DownstreamClient, bool) {
+func resolveDispatchRemoteClient(c *gin.Context) (int, string, int, *dispatcher.DownstreamClient, float64, bool) {
 	if c.GetInt("role") < common.RoleRootUser {
 		common.ApiErrorT(c, "Unauthorized, insufficient privileges")
-		return 0, "", 0, nil, false
+		return 0, "", 0, nil, 0, false
 	}
 	channelID, err := strconv.Atoi(c.Param("id"))
 	if err != nil || channelID <= 0 {
 		common.ApiErrorT(c, "Invalid parameters")
-		return 0, "", 0, nil, false
+		return 0, "", 0, nil, 0, false
 	}
 	downstream := strings.TrimSpace(c.Param("downstream"))
 	if downstream == "" || len(downstream) > 64 {
 		common.ApiErrorT(c, "Invalid parameters")
-		return 0, "", 0, nil, false
+		return 0, "", 0, nil, 0, false
 	}
 	remoteID, err := strconv.Atoi(c.Param("remote_id"))
 	if err != nil || remoteID <= 0 || remoteID > 2147483647 {
 		common.ApiErrorT(c, "Invalid parameters")
-		return 0, "", 0, nil, false
+		return 0, "", 0, nil, 0, false
 	}
 	channel, err := model.GetChannelById(channelID, false)
 	if err != nil {
 		common.ApiErrorT(c, "Channel not found")
-		return 0, "", 0, nil, false
+		return 0, "", 0, nil, 0, false
 	}
 	linked, err := model.HasDispatchRemoteTarget(channelID, downstream, remoteID)
 	if err != nil {
 		common.ApiError(c, err)
-		return 0, "", 0, nil, false
+		return 0, "", 0, nil, 0, false
 	}
 	if !linked && !dispatchInfoContainsRemoteTarget(channel.DispatchInfo, downstream, remoteID) {
 		common.ApiErrorT(c, "Downstream channel target not found")
-		return 0, "", 0, nil, false
+		return 0, "", 0, nil, 0, false
 	}
 	cfg, err := model.GetDispatchConfig()
 	if err != nil {
 		common.ApiErrorT(c, "Failed to load dispatcher configuration")
-		return 0, "", 0, nil, false
+		return 0, "", 0, nil, 0, false
 	}
 	dsCfg, exists := cfg.DownstreamMap()[downstream]
 	if !exists {
 		common.ApiErrorT(c, "Downstream site is not configured")
-		return 0, "", 0, nil, false
+		return 0, "", 0, nil, 0, false
 	}
 	client, err := dispatcher.NewDownstreamClient(dsCfg)
 	if err != nil {
 		common.ApiError(c, common.NewMessage(dispatcher.SafeFailure(err)))
-		return 0, "", 0, nil, false
+		return 0, "", 0, nil, 0, false
 	}
-	return channelID, downstream, remoteID, client, true
+	return channelID, downstream, remoteID, client, float64(cfg.QuotaPerUnit), true
 }
 
 // GetDispatchRemoteChannel loads live basic fields of a pushed customer-site
 // channel for root operators without exposing remote secrets or credentials.
 func GetDispatchRemoteChannel(c *gin.Context) {
-	channelID, downstream, remoteID, client, ok := resolveDispatchRemoteClient(c)
+	channelID, downstream, remoteID, client, _, ok := resolveDispatchRemoteClient(c)
 	if !ok {
 		return
 	}
@@ -253,7 +253,7 @@ func GetDispatchRemoteChannel(c *gin.Context) {
 // customer site (name, status, priority, weight, auto_ban) without altering
 // the master channel's configuration.
 func UpdateDispatchRemoteChannel(c *gin.Context) {
-	channelID, downstream, remoteID, client, ok := resolveDispatchRemoteClient(c)
+	channelID, downstream, remoteID, client, quotaPerUnit, ok := resolveDispatchRemoteClient(c)
 	if !ok {
 		return
 	}
@@ -353,6 +353,26 @@ func UpdateDispatchRemoteChannel(c *gin.Context) {
 	}
 
 	after, _, fetchErr := client.GetRemoteChannelBasic(ctx, remoteID)
+	if fetchErr == nil && after != nil &&
+		update.Status != nil && *update.Status == common.ChannelStatusEnabled &&
+		before.Status == common.ChannelStatusAutoDisabled &&
+		after.Status == common.ChannelStatusManuallyDisabled {
+		// Some downstream sites (e.g. noahgrape) step status 3 -> 2 on the first enable PUT;
+		// send a second status-only enable to reach status 1.
+		enabled := common.ChannelStatusEnabled
+		retryRes := client.UpdateRemoteChannelBasic(ctx, remoteID, dispatcher.RemoteChannelBasicUpdate{
+			Status: &enabled,
+		})
+		if !retryRes.OK {
+			errMsg := strings.TrimSpace(retryRes.Message)
+			if errMsg == "" {
+				errMsg = "Failed to update downstream channel"
+			}
+			common.ApiError(c, common.NewMessage(errMsg))
+			return
+		}
+		after, _, fetchErr = client.GetRemoteChannelBasic(ctx, remoteID)
+	}
 	if fetchErr != nil || after == nil {
 		fallback := *before
 		if update.Name != nil {
@@ -388,6 +408,8 @@ func UpdateDispatchRemoteChannel(c *gin.Context) {
 		&after.Status,
 		after.BanReason,
 		after.BanTime,
+		after.UsedQuota,
+		quotaPerUnit,
 	); syncErr != nil {
 		common.SysError(common.LogText("failed to sync local dispatch state after remote edit: %s", syncErr.Error()))
 	}
@@ -399,5 +421,109 @@ func UpdateDispatchRemoteChannel(c *gin.Context) {
 		"changed_fields":    changedFields,
 		"changes":           changes,
 	})
+	common.ApiSuccess(c, buildDispatchRemoteChannelResponse(channelID, downstream, after))
+}
+
+// RestoreDispatchRemoteChannel ensures a customer-site channel is enabled and
+// immediately reconciles local dispatch status, settlement state, and usage.
+// When the customer site is already enabled, no remote mutation is sent; when
+// it is disabled, the channel is enabled (handling 3 -> 2 -> 1 transitions)
+// before refreshing the local hub state.
+func RestoreDispatchRemoteChannel(c *gin.Context) {
+	channelID, downstream, remoteID, client, quotaPerUnit, ok := resolveDispatchRemoteClient(c)
+	if !ok {
+		return
+	}
+	defer client.Close()
+
+	ctx := c.Request.Context()
+	before, notFound, err := client.GetRemoteChannelBasic(ctx, remoteID)
+	if err != nil {
+		if errMsg := strings.TrimSpace(dispatcher.SafeFailure(err)); errMsg != "" {
+			common.ApiError(c, common.NewMessage(errMsg))
+			return
+		}
+		if notFound {
+			common.ApiErrorT(c, "Downstream channel not found")
+			return
+		}
+		common.ApiErrorT(c, "Failed to load downstream channel")
+		return
+	}
+
+	after := before
+	remoteMutated := false
+	if before.Status != common.ChannelStatusEnabled {
+		enabled := common.ChannelStatusEnabled
+		res := client.UpdateRemoteChannelBasic(ctx, remoteID, dispatcher.RemoteChannelBasicUpdate{
+			Status: &enabled,
+		})
+		if !res.OK {
+			errMsg := strings.TrimSpace(res.Message)
+			if errMsg == "" {
+				errMsg = "Failed to restore enabled status on downstream channel"
+			}
+			common.ApiError(c, common.NewMessage(errMsg))
+			return
+		}
+		remoteMutated = true
+		var fetchErr error
+		after, _, fetchErr = client.GetRemoteChannelBasic(ctx, remoteID)
+		if fetchErr == nil && after != nil && after.Status == common.ChannelStatusManuallyDisabled {
+			retryRes := client.UpdateRemoteChannelBasic(ctx, remoteID, dispatcher.RemoteChannelBasicUpdate{
+				Status: &enabled,
+			})
+			if !retryRes.OK {
+				errMsg := strings.TrimSpace(retryRes.Message)
+				if errMsg == "" {
+					errMsg = "Failed to restore enabled status on downstream channel"
+				}
+				common.ApiError(c, common.NewMessage(errMsg))
+				return
+			}
+			after, _, fetchErr = client.GetRemoteChannelBasic(ctx, remoteID)
+		}
+		if fetchErr != nil || after == nil {
+			fallback := *before
+			fallback.Status = common.ChannelStatusEnabled
+			fallback.BanReason = nil
+			fallback.BanTime = nil
+			after = &fallback
+		}
+	}
+
+	if syncErr := model.SyncDispatchRemoteChannelLocalState(
+		channelID,
+		downstream,
+		remoteID,
+		after.Name,
+		&after.Status,
+		after.BanReason,
+		after.BanTime,
+		after.UsedQuota,
+		quotaPerUnit,
+	); syncErr != nil {
+		common.SysError(common.LogText("failed to sync local dispatch state after remote restore: %s", syncErr.Error()))
+		common.ApiErrorT(c, "Failed to sync local dispatch state")
+		return
+	}
+
+	if after.Status != common.ChannelStatusEnabled {
+		common.ApiErrorT(c, "Downstream channel remained disabled after enable request")
+		return
+	}
+
+	auditParams := map[string]any{
+		"id":                channelID,
+		"downstream":        downstream,
+		"remote_channel_id": remoteID,
+		"before_status":     before.Status,
+		"after_status":      after.Status,
+		"remote_mutated":    remoteMutated,
+	}
+	if after.UsedQuota != nil {
+		auditParams["used_quota"] = *after.UsedQuota
+	}
+	recordManageAudit(c, "channel.dispatch_remote_restore", auditParams)
 	common.ApiSuccess(c, buildDispatchRemoteChannelResponse(channelID, downstream, after))
 }

@@ -998,3 +998,20 @@ export async function updateDispatchRemoteChannel(
   )
   return requireServerSuccess(response.data).data
 }
+
+export async function restoreDispatchRemoteChannel(
+  channelId: number,
+  downstream: string,
+  remoteId: number
+): Promise<DispatchRemoteChannelDetail> {
+  const response = await api.post<{
+    success: boolean
+    message?: string
+    data: DispatchRemoteChannelDetail
+  }>(
+    `/api/channel/${channelId}/dispatch-channels/${encodeURIComponent(downstream)}/${remoteId}/restore`,
+    undefined,
+    channelActionConfig()
+  )
+  return requireServerSuccess(response.data).data
+}

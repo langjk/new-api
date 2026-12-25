@@ -165,9 +165,11 @@ func TestManualDispatchBindingRoutes(t *testing.T) {
 	}
 	assertChannelRoutePermission(t, http.MethodGet, "/:id/dispatch-channels/:downstream/:remote_id", authz.ChannelRead, controller.GetDispatchRemoteChannel)
 	assertChannelRoutePermission(t, http.MethodPut, "/:id/dispatch-channels/:downstream/:remote_id", authz.ChannelWrite, controller.UpdateDispatchRemoteChannel)
+	assertChannelRoutePermission(t, http.MethodPost, "/:id/dispatch-channels/:downstream/:remote_id/restore", authz.ChannelWrite, controller.RestoreDispatchRemoteChannel)
 	for _, method := range []string{http.MethodGet, http.MethodPut} {
 		assert.Contains(t, rootOnlyChannelRoutes, method+" /:id/dispatch-channels/:downstream/:remote_id")
 	}
+	assert.Contains(t, rootOnlyChannelRoutes, http.MethodPost+" /:id/dispatch-channels/:downstream/:remote_id/restore")
 	gin.SetMode(gin.TestMode)
 	engine := gin.New()
 	registerChannelRoutes(engine.Group("/api"))
@@ -176,6 +178,7 @@ func TestManualDispatchBindingRoutes(t *testing.T) {
 		{http.MethodPost, "/api/channel/42/dispatch-bindings"},
 		{http.MethodGet, "/api/channel/42/dispatch-channels/noahgrape/777"},
 		{http.MethodPut, "/api/channel/42/dispatch-channels/noahgrape/777"},
+		{http.MethodPost, "/api/channel/42/dispatch-channels/noahgrape/777/restore"},
 	} {
 		recorder := httptest.NewRecorder()
 		engine.ServeHTTP(recorder, httptest.NewRequest(route.method, route.path, nil))

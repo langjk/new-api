@@ -17,7 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { useMutation, useQueryClient } from '@tanstack/react-query'
-import { Pencil, RotateCw } from 'lucide-react'
+import { Loader2, Pencil, Power, RotateCw } from 'lucide-react'
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
@@ -37,7 +37,7 @@ import { ROLE } from '@/lib/roles'
 import { createServerError } from '@/lib/server-error-message'
 import { useAuthStore } from '@/stores/auth-store'
 
-import { repushChannelDispatch } from '../api'
+import { repushChannelDispatch, restoreDispatchRemoteChannel } from '../api'
 import { channelsQueryKeys } from '../lib'
 import {
   dispatchBadgeVariant,
@@ -64,6 +64,35 @@ export function DispatchInfoCell(props: {
   const [target, setTarget] = useState<DispatchEntry | null>(null)
   const [editTarget, setEditTarget] =
     useState<EditableRemoteDispatchTarget | null>(null)
+  const [restoringKey, setRestoringKey] = useState<string | null>(null)
+  const restoreMutation = useMutation({
+    mutationFn: async (entry: EditableRemoteDispatchTarget) => {
+      return restoreDispatchRemoteChannel(props.channelId, entry.ds, entry.rid)
+    },
+    onMutate: (entry) => {
+      setRestoringKey(`${entry.ds}:${entry.rid}`)
+    },
+    onSuccess: (updated) => {
+      toast.success(t('Enabled status restored'))
+      queryClient.setQueryData(
+        [
+          'channel-dispatch-remote',
+          props.channelId,
+          updated.downstream,
+          updated.remote_channel_id,
+        ],
+        updated
+      )
+      void queryClient.invalidateQueries({
+        queryKey: channelsQueryKeys.lists(),
+      })
+    },
+    onError: (error: unknown) =>
+      handleServerError(error, t('Failed to restore enabled status')),
+    onSettled: () => {
+      setRestoringKey(null)
+    },
+  })
   const mutation = useMutation({
     mutationFn: async (entry: DispatchEntry) => {
       const res = await repushChannelDispatch(
@@ -191,6 +220,34 @@ export function DispatchInfoCell(props: {
                 </TooltipProvider>
               ) : (
                 badge
+              )}
+              {canEditRemote && st === 'dead' && (
+                <Button
+                  variant='ghost'
+                  size='icon-xs'
+                  aria-label={t('Restore Enabled Status')}
+                  title={t('Restore Enabled Status')}
+                  disabled={restoreMutation.isPending}
+                  className='text-success hover:text-success shrink-0'
+                  onClick={(event) => {
+                    event.stopPropagation()
+                    if (restoreMutation.isPending) return
+                    restoreMutation.mutate({
+                      ds: e.ds,
+                      rid: e.rid,
+                      g: e.g,
+                      st: e.st,
+                      name: e.name,
+                      old: e.old,
+                    })
+                  }}
+                >
+                  {restoringKey === `${e.ds}:${e.rid}` ? (
+                    <Loader2 className='animate-spin' aria-hidden='true' />
+                  ) : (
+                    <Power aria-hidden='true' />
+                  )}
+                </Button>
               )}
               {canEditRemote && (
                 <Button

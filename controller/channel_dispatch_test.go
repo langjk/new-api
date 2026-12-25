@@ -207,21 +207,23 @@ func TestDispatchRemoteChannelBasicEdit(t *testing.T) {
 	))
 
 	type remoteState struct {
-		name           string
-		status         int
-		priority       int64
-		weight         uint
-		autoBan        int
-		splitAPI       bool
-		lifecycleAPI   bool
-		putCalls       int
-		stCalls        int
-		lifecycleCalls int
-		lastAction     string
+		name             string
+		status           int
+		priority         int64
+		weight           uint
+		autoBan          int
+		usedQuota        int64
+		splitAPI         bool
+		lifecycleAPI     bool
+		stepAutoToManual bool
+		putCalls         int
+		stCalls          int
+		lifecycleCalls   int
+		lastAction       string
 	}
-	classic := &remoteState{name: "mang-classic-1", status: 1, priority: 10, weight: 5, autoBan: 1}
-	split := &remoteState{name: "mang-split-2", status: 3, priority: 0, weight: 1, autoBan: 1, splitAPI: true}
-	lifecycle := &remoteState{name: "mang-lifecycle-3", status: 2, priority: 10, weight: 10, autoBan: 1, splitAPI: true, lifecycleAPI: true}
+	classic := &remoteState{name: "mang-classic-1", status: 1, priority: 10, weight: 5, autoBan: 1, usedQuota: 500000}
+	split := &remoteState{name: "mang-split-2", status: 3, priority: 0, weight: 1, autoBan: 1, usedQuota: 500000, splitAPI: true}
+	lifecycle := &remoteState{name: "mang-lifecycle-3", status: 2, priority: 10, weight: 10, autoBan: 1, usedQuota: 500000, splitAPI: true, lifecycleAPI: true}
 
 	makeMockDownstream := func(state *remoteState) *httptest.Server {
 		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -230,7 +232,7 @@ func TestDispatchRemoteChannelBasicEdit(t *testing.T) {
 			case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/api/channel/"):
 				var id int
 				_, _ = fmt.Sscanf(r.URL.Path, "/api/channel/%d", &id)
-				if id != 777 && id != 888 && id != 990 {
+				if id != 777 && id != 778 && id != 888 && id != 990 {
 					w.WriteHeader(http.StatusNotFound)
 					_, _ = w.Write([]byte(`{"success":false,"message":"channel not found"}`))
 					return
@@ -246,7 +248,7 @@ func TestDispatchRemoteChannelBasicEdit(t *testing.T) {
 						"priority":   state.priority,
 						"weight":     state.weight,
 						"auto_ban":   state.autoBan,
-						"used_quota": 500000,
+						"used_quota": state.usedQuota,
 						"key":        "super-secret-remote-key",
 						"setting":    `{"proxy":"socks5://u:pass@1.2.3.4:1080"}`,
 					},
@@ -267,7 +269,12 @@ func TestDispatchRemoteChannelBasicEdit(t *testing.T) {
 					state.name = v
 				}
 				if v, ok := body["status"].(float64); ok {
-					state.status = int(v)
+					nextStatus := int(v)
+					if state.stepAutoToManual && state.status == common.ChannelStatusAutoDisabled && nextStatus == common.ChannelStatusEnabled {
+						state.status = common.ChannelStatusManuallyDisabled
+					} else {
+						state.status = nextStatus
+					}
 				}
 				if v, ok := body["priority"].(float64); ok {
 					state.priority = int64(v)
@@ -289,7 +296,12 @@ func TestDispatchRemoteChannelBasicEdit(t *testing.T) {
 				var body map[string]any
 				require.NoError(t, common.DecodeJson(r.Body, &body))
 				if v, ok := body["status"].(float64); ok {
-					state.status = int(v)
+					nextStatus := int(v)
+					if state.stepAutoToManual && state.status == common.ChannelStatusAutoDisabled && nextStatus == common.ChannelStatusEnabled {
+						state.status = common.ChannelStatusManuallyDisabled
+					} else {
+						state.status = nextStatus
+					}
 				}
 				_, _ = w.Write([]byte(`{"success":true,"message":""}`))
 			case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/lifecycle"):
@@ -481,6 +493,99 @@ func TestDispatchRemoteChannelBasicEdit(t *testing.T) {
 			rec := callHandler(http.MethodPut, "classic", 777, body, UpdateDispatchRemoteChannel)
 			assert.Contains(t, rec.Body.String(), `"success":false`, body)
 		}
+	})
+
+	t.Run("restore reconciles already-enabled historical leg, clears settlement, and updates usage", func(t *testing.T) {
+		classic.status = common.ChannelStatusEnabled
+		classic.usedQuota = 2_500_000
+		classic.putCalls = 0
+		staleQuota := int64(1_000_000)
+		banReason := "[手动禁用]"
+		completedAt := int64(1700000000)
+		require.NoError(t, db.Create(&model.DispatchHistory{
+			ChannelId:       master.Id,
+			Downstream:      "classic",
+			DownstreamGroup: "azure",
+			Status:          "dead",
+			RemoteChannelId: 778,
+			UsedQuota:       &staleQuota,
+			BanReason:       &banReason,
+			RetiredAt:       1700000000,
+		}).Error)
+		require.NoError(t, db.Create(&model.DispatchUsageSettlement{
+			Downstream:      "classic",
+			RemoteChannelId: 778,
+			DueAt:           completedAt,
+			CompletedAt:     &completedAt,
+			StableSince:     &completedAt,
+		}).Error)
+		require.NoError(t, db.Model(&master).Update("dispatch_info",
+			`[{"ds":"classic","g":"azure","rid":778,"st":"dead","old":1,"usd":2,"rsn":"[手动禁用]"}]`,
+		).Error)
+
+		rec := callHandler(http.MethodPost, "classic", 778, "", RestoreDispatchRemoteChannel)
+		require.Contains(t, rec.Body.String(), `"success":true`)
+		assert.Equal(t, 0, classic.putCalls, "already-enabled downstream should not be mutated")
+
+		var hist model.DispatchHistory
+		require.NoError(t, db.Where("downstream = ? AND remote_channel_id = ?", "classic", 778).First(&hist).Error)
+		assert.Equal(t, "ok", hist.Status)
+		assert.Nil(t, hist.BanReason)
+		require.NotNil(t, hist.UsedQuota)
+		assert.Equal(t, int64(2_500_000), *hist.UsedQuota)
+
+		var settlementCount int64
+		require.NoError(t, db.Model(&model.DispatchUsageSettlement{}).
+			Where("downstream = ? AND remote_channel_id = ?", "classic", 778).
+			Count(&settlementCount).Error)
+		assert.Equal(t, int64(0), settlementCount)
+
+		var reloadedMaster model.Channel
+		require.NoError(t, db.First(&reloadedMaster, master.Id).Error)
+		assert.Contains(t, reloadedMaster.DispatchInfo, `"st":"ok"`)
+		assert.Contains(t, reloadedMaster.DispatchInfo, `"usd":5`)
+		assert.NotContains(t, reloadedMaster.DispatchInfo, `"rsn"`)
+		assert.Greater(t, reloadedMaster.LastSyncTime, int64(0))
+	})
+
+	t.Run("restore and update complete two-step 3->2->1 enable on downstream sites", func(t *testing.T) {
+		classic.stepAutoToManual = true
+		defer func() { classic.stepAutoToManual = false }()
+
+		classic.status = common.ChannelStatusAutoDisabled
+		classic.putCalls = 0
+		require.NoError(t, db.Model(&model.DispatchMapping{}).
+			Where("downstream = ? AND remote_channel_id = ?", "classic", 777).
+			Update("status", "dead").Error)
+		require.NoError(t, db.Model(&master).Update("dispatch_info",
+			`[{"ds":"classic","g":"azure","rid":777,"st":"dead","usd":1}]`,
+		).Error)
+
+		rec := callHandler(http.MethodPost, "classic", 777, "", RestoreDispatchRemoteChannel)
+		require.Contains(t, rec.Body.String(), `"success":true`)
+		assert.Equal(t, common.ChannelStatusEnabled, classic.status)
+		assert.Equal(t, 2, classic.putCalls)
+
+		var mapping model.DispatchMapping
+		require.NoError(t, db.Where("downstream = ? AND remote_channel_id = ?", "classic", 777).First(&mapping).Error)
+		assert.Equal(t, "ok", mapping.Status)
+
+		// Also verify PUT with status:1 + auto_ban:0 completes 3->2->1 in one user click.
+		classic.status = common.ChannelStatusAutoDisabled
+		classic.autoBan = 1
+		classic.putCalls = 0
+		require.NoError(t, db.Model(&model.DispatchMapping{}).
+			Where("downstream = ? AND remote_channel_id = ?", "classic", 777).
+			Update("status", "dead").Error)
+
+		recPut := callHandler(http.MethodPut, "classic", 777, `{"status":1,"auto_ban":0}`, UpdateDispatchRemoteChannel)
+		require.Contains(t, recPut.Body.String(), `"success":true`)
+		assert.Equal(t, common.ChannelStatusEnabled, classic.status)
+		assert.Equal(t, 0, classic.autoBan)
+		assert.Equal(t, 2, classic.putCalls)
+
+		require.NoError(t, db.Where("downstream = ? AND remote_channel_id = ?", "classic", 777).First(&mapping).Error)
+		assert.Equal(t, "ok", mapping.Status)
 	})
 }
 

@@ -4090,3 +4090,122 @@ func TestBuildPayloadDownstreamRPMLimitAdaptation(t *testing.T) {
 		}
 	})
 }
+
+func TestParseSupplierUsage(t *testing.T) {
+	int64Ptr := func(v int64) *int64 { return &v }
+	const snap int64 = 1798182026117
+
+	tests := []struct {
+		name      string
+		data      map[string]any
+		wantQuota *int64
+		wantFinal bool
+		wantSnap  *int64
+	}{
+		{
+			name: "ready with from_ms 0 and null pending_count",
+			data: map[string]any{
+				"created_time": float64(1798100000),
+				"channel_display_quota": map[string]any{
+					"status":          "ready",
+					"from_ms":         float64(0),
+					"snapshot_at_ms":  float64(snap),
+					"confirmed_quota": "50510128",
+					"pending_count":   nil,
+				},
+			},
+			wantQuota: int64Ptr(50510128),
+			wantFinal: true,
+			wantSnap:  int64Ptr(snap),
+		},
+		{
+			name: "ready with legacy from_ms 1 and zero pending_count",
+			data: map[string]any{
+				"created_time": float64(1798100000),
+				"channel_display_quota": map[string]any{
+					"status":          "ready",
+					"from_ms":         float64(1),
+					"snapshot_at_ms":  float64(snap),
+					"confirmed_quota": "313230",
+					"pending_count":   float64(0),
+				},
+			},
+			wantQuota: int64Ptr(313230),
+			wantFinal: true,
+			wantSnap:  int64Ptr(snap),
+		},
+		{
+			name: "ready with positive pending_count is not final",
+			data: map[string]any{
+				"created_time": float64(1798100000),
+				"channel_display_quota": map[string]any{
+					"status":          "ready",
+					"from_ms":         float64(0),
+					"snapshot_at_ms":  float64(snap),
+					"confirmed_quota": "100",
+					"pending_count":   float64(2),
+				},
+			},
+			wantQuota: int64Ptr(100),
+			wantFinal: false,
+			wantSnap:  int64Ptr(snap),
+		},
+		{
+			name: "unavailable status returns nil quota",
+			data: map[string]any{
+				"created_time": float64(1798100000),
+				"channel_display_quota": map[string]any{
+					"status":          "unavailable",
+					"from_ms":         float64(0),
+					"snapshot_at_ms":  float64(snap),
+					"confirmed_quota": nil,
+					"pending_count":   nil,
+				},
+			},
+			wantQuota: nil,
+			wantFinal: false,
+			wantSnap:  nil,
+		},
+		{
+			name: "negative from_ms or zero snapshot rejected",
+			data: map[string]any{
+				"created_time": float64(1798100000),
+				"channel_display_quota": map[string]any{
+					"status":          "ready",
+					"from_ms":         float64(-1),
+					"snapshot_at_ms":  float64(snap),
+					"confirmed_quota": "100",
+					"pending_count":   nil,
+				},
+			},
+			wantQuota: nil,
+			wantFinal: false,
+			wantSnap:  nil,
+		},
+		{
+			name: "zero snapshot rejected",
+			data: map[string]any{
+				"created_time": float64(1798100000),
+				"channel_display_quota": map[string]any{
+					"status":          "ready",
+					"from_ms":         float64(0),
+					"snapshot_at_ms":  float64(0),
+					"confirmed_quota": "100",
+					"pending_count":   nil,
+				},
+			},
+			wantQuota: nil,
+			wantFinal: false,
+			wantSnap:  nil,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			gotQuota, gotFinal, gotSnap := parseSupplierUsage(tc.data)
+			assert.Equal(t, tc.wantQuota, gotQuota)
+			assert.Equal(t, tc.wantFinal, gotFinal)
+			assert.Equal(t, tc.wantSnap, gotSnap)
+		})
+	}
+}

@@ -2741,8 +2741,9 @@ func HasDispatchRemoteTarget(channelID int, downstream string, remoteID int) (bo
 }
 
 // SyncDispatchRemoteChannelLocalState refreshes cached remote display state
-// (remote name, mapping/history status, downstream health, and the master
-// channel's dispatch_info badge cache) after a direct customer-site edit.
+// (remote name, mapping/history status, observed usage + ledger, downstream
+// health, master channel used_quota/last_sync_time, and dispatch_info badge
+// cache) after a direct customer-site edit or status restore.
 func SyncDispatchRemoteChannelLocalState(
 	channelID int,
 	downstream string,
@@ -2751,12 +2752,41 @@ func SyncDispatchRemoteChannelLocalState(
 	status *int,
 	banReason *string,
 	banTime *int64,
+	usedQuota *int64,
+	quotaPerUnit float64,
 ) error {
 	if DB == nil || downstream == "" || remoteID <= 0 {
 		return nil
 	}
 	trimmedName := strings.TrimSpace(name)
 	now := time.Now().Unix()
+	qpu := quotaPerUnit
+	if qpu <= 0 {
+		qpu = 500000
+	}
+
+	effectiveReason := banReason
+	if status != nil && (*status == 2 || *status == 3) && effectiveReason == nil && *status == 2 {
+		defaultReason := "[手动禁用]"
+		effectiveReason = &defaultReason
+	} else if status != nil && *status == 1 {
+		effectiveReason = nil
+		banTime = nil
+	}
+
+	if usedQuota != nil && channelID > 0 {
+		if _, obsErr := ApplyDispatchUsageObservation(DispatchUsageObservation{
+			SyncedAt:        now,
+			ChannelId:       channelID,
+			Downstream:      downstream,
+			RemoteChannelId: remoteID,
+			UsedQuota:       usedQuota,
+			BanReason:       effectiveReason,
+			BanTime:         banTime,
+		}); obsErr != nil && !errors.Is(obsErr, gorm.ErrRecordNotFound) {
+			return obsErr
+		}
+	}
 
 	err := silentDB().Transaction(func(tx *gorm.DB) error {
 		if trimmedName != "" {
@@ -2791,19 +2821,14 @@ func SyncDispatchRemoteChannelLocalState(
 					return err
 				}
 			case 2, 3:
-				reason := banReason
-				if reason == nil && *status == 2 {
-					defaultReason := "[手动禁用]"
-					reason = &defaultReason
-				}
 				if err := tx.Model(&DispatchMapping{}).
 					Where("downstream = ? AND remote_channel_id = ? AND status IN ?", downstream, remoteID, []string{"ok", "dead"}).
-					Updates(map[string]any{"status": "dead", "ban_reason": reason, "ban_time": banTime, "updated_at": now}).Error; err != nil {
+					Updates(map[string]any{"status": "dead", "ban_reason": effectiveReason, "ban_time": banTime, "updated_at": now}).Error; err != nil {
 					return err
 				}
 				if err := tx.Model(&DispatchHistory{}).
 					Where("downstream = ? AND remote_channel_id = ? AND status IN ?", downstream, remoteID, []string{"ok", "dead"}).
-					Updates(map[string]any{"status": "dead", "ban_reason": reason, "ban_time": banTime}).Error; err != nil {
+					Updates(map[string]any{"status": "dead", "ban_reason": effectiveReason, "ban_time": banTime}).Error; err != nil {
 					return err
 				}
 			}
@@ -2825,6 +2850,10 @@ func SyncDispatchRemoteChannelLocalState(
 							entry["name"] = trimmedName
 							changed = true
 						}
+						if usedQuota != nil {
+							entry["usd"] = math.Round((float64(*usedQuota)/qpu)*100) / 100
+							changed = true
+						}
 						if status != nil {
 							switch *status {
 							case 1:
@@ -2834,10 +2863,8 @@ func SyncDispatchRemoteChannelLocalState(
 								changed = true
 							case 2, 3:
 								entry["st"] = "dead"
-								if banReason != nil && *banReason != "" {
-									entry["rsn"] = *banReason
-								} else if *status == 2 {
-									entry["rsn"] = "[手动禁用]"
+								if effectiveReason != nil && *effectiveReason != "" {
+									entry["rsn"] = *effectiveReason
 								}
 								if banTime != nil && *banTime > 0 {
 									entry["t"] = *banTime
@@ -2869,6 +2896,16 @@ func SyncDispatchRemoteChannelLocalState(
 			Status:          status,
 			CheckedAtMs:     time.Now().UnixMilli(),
 		}})
+	}
+	if channelID > 0 {
+		if usedQuota != nil {
+			if quotaUpdates, _, qErr := DispatchChannelTotalQuotasBatch([]int{channelID}); qErr == nil && len(quotaUpdates) > 0 {
+				_, _ = UpdateChannelUsedQuotaBatch(quotaUpdates)
+			}
+		}
+		if usedQuota != nil || status != nil {
+			_, _ = UpdateChannelLastSyncTimeBatch(map[int]int64{channelID: now})
+		}
 	}
 	return nil
 }

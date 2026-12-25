@@ -86,6 +86,9 @@ test('non-root admin cannot see customer site edit buttons or open the dialog', 
   expect(
     screen.queryByRole('button', { name: 'Edit Customer Site Channel' })
   ).not.toBeInTheDocument()
+  expect(
+    screen.queryByRole('button', { name: 'Restore Enabled Status' })
+  ).not.toBeInTheDocument()
   await user.click(screen.getByText('noahgrape/azure #123:ok $1.5'))
   expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
   expect(get).not.toHaveBeenCalled()
@@ -340,4 +343,130 @@ test('fetch error renders retry state and downgrading role closes the open edito
       .auth.setUser({ id: 2, username: 'admin', role: ROLE.ADMIN })
   })
   expect(screen.queryByRole('dialog')).not.toBeInTheDocument()
+})
+
+test('root restores enabled status directly from dead badge button in dispatch cell', async () => {
+  useAuthStore
+    .getState()
+    .auth.setUser({ id: 1, username: 'root', role: ROLE.SUPER_ADMIN })
+
+  const post = vi.spyOn(api, 'post').mockResolvedValueOnce({
+    data: {
+      success: true,
+      data: {
+        channel_id: 42,
+        downstream: 'shangliu',
+        remote_channel_id: 456,
+        name: 'mang-shangliu-456',
+        type: 3,
+        status: 1,
+        group: 'openai',
+        priority: 0,
+        weight: 1,
+        auto_ban: 1,
+        used_quota: 2500000,
+      },
+    },
+  })
+
+  const user = userEvent.setup()
+  render(
+    <DispatchInfoCell
+      channelId={42}
+      channelName='master-az'
+      raw={multiTargetRaw}
+    />
+  )
+
+  const restoreButtons = screen.getAllByRole('button', {
+    name: 'Restore Enabled Status',
+  })
+  expect(restoreButtons).toHaveLength(1)
+
+  await user.click(restoreButtons[0])
+
+  expect(post).toHaveBeenCalledOnce()
+  expect(post).toHaveBeenCalledWith(
+    '/api/channel/42/dispatch-channels/shangliu/456/restore',
+    undefined,
+    expect.any(Object)
+  )
+})
+
+test('dialog offers Restore Enabled Status when local cache is dead but customer site is already enabled', async () => {
+  useAuthStore
+    .getState()
+    .auth.setUser({ id: 1, username: 'root', role: ROLE.SUPER_ADMIN })
+
+  vi.spyOn(api, 'get').mockResolvedValueOnce({
+    data: {
+      success: true,
+      data: {
+        channel_id: 42,
+        downstream: 'shangliu',
+        remote_channel_id: 456,
+        name: 'mang-shangliu-456',
+        type: 3,
+        status: 1,
+        group: 'openai',
+        priority: 10,
+        weight: 5,
+        auto_ban: 0,
+        used_quota: 4604621365,
+      },
+    },
+  })
+  const post = vi.spyOn(api, 'post').mockResolvedValueOnce({
+    data: {
+      success: true,
+      data: {
+        channel_id: 42,
+        downstream: 'shangliu',
+        remote_channel_id: 456,
+        name: 'mang-shangliu-456',
+        type: 3,
+        status: 1,
+        group: 'openai',
+        priority: 10,
+        weight: 5,
+        auto_ban: 0,
+        used_quota: 4604621365,
+      },
+    },
+  })
+
+  const user = userEvent.setup()
+  render(
+    <DispatchInfoCell
+      channelId={42}
+      channelName='master-az'
+      raw={multiTargetRaw}
+    />
+  )
+
+  await user.click(
+    screen.getAllByRole('button', { name: 'Edit Customer Site Channel' })[1]
+  )
+  const dialog = await screen.findByRole('dialog')
+
+  expect(
+    await within(dialog).findByText(
+      'Customer site is already enabled while local cache is disabled. Restore to sync status and usage.'
+    )
+  ).toBeVisible()
+
+  const restoreBtn = within(dialog).getByRole('button', {
+    name: 'Restore Enabled Status',
+  })
+  await user.click(restoreBtn)
+
+  expect(post).toHaveBeenCalledOnce()
+  expect(post).toHaveBeenCalledWith(
+    '/api/channel/42/dispatch-channels/shangliu/456/restore',
+    undefined,
+    expect.any(Object)
+  )
+  expect(
+    within(dialog).queryByRole('button', { name: 'Restore Enabled Status' })
+  ).not.toBeInTheDocument()
 })

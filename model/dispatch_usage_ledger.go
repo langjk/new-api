@@ -202,10 +202,13 @@ func ApplyDispatchUsageObservation(obs DispatchUsageObservation) (*int64, error)
 			target := any(&DispatchMapping{})
 			for _, table := range []any{&DispatchMapping{}, &DispatchHistory{}} {
 				target = table
-				err := lockForUpdate(tx).Model(table).Select("id", "used_quota").
-					Where("channel_id = ? AND downstream = ? AND downstream_group = ? AND remote_channel_id = ?",
-						obs.ChannelId, obs.Downstream, obs.DownstreamGroup, obs.RemoteChannelId).
-					Order("id DESC").Limit(1).Scan(&row).Error
+				query := lockForUpdate(tx).Model(table).Select("id", "used_quota").
+					Where("channel_id = ? AND downstream = ? AND remote_channel_id = ?",
+						obs.ChannelId, obs.Downstream, obs.RemoteChannelId)
+				if obs.DownstreamGroup != "" {
+					query = query.Where("downstream_group = ?", obs.DownstreamGroup)
+				}
+				err := query.Order("id DESC").Limit(1).Scan(&row).Error
 				if err != nil {
 					return err
 				}
